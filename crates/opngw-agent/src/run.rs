@@ -1,0 +1,812 @@
+//! `opngw-agent run`: the runner node (M18, ADR-0053). Receives signed assignments from the
+//! control plane, keeps the managed Docker containers in line with them and reports their state.
+//!
+//! Static stability: the last verified assignment is kept in the state directory, so a restarted
+//! runner keeps its containers while the control plane is unreachable. Nothing is changed before
+//! a verified assignment exists.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use opngw_core::workload::{Assignment, Workload, WorkloadKind, repository};
+use opngw_proto::runner::runner_client::RunnerClient;
+use opngw_proto::runner::{
+    BuildJob, BuildReport, BuildsRequest, Container, LogAnswer, LogLine, LogQuery, RunnerReport,
+    SecretsRequest, WatchRequest,
+};
+use opngw_proto::sync::RotateRequest;
+use opngw_proto::sync::sync_client::SyncClient;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, watch};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+
+use crate::docker::{Docker, FINGERPRINT, Listed, REPLICA, WORKLOAD};
+use crate::reconcile::{self, Action, Observed};
+
+const ASSIGNMENT_FILE: &str = "assignment.json";
+const SIGNATURE_FILE: &str = "assignment.sig";
+/// How often containers are checked and reported without a new assignment.
+const TICK: Duration = Duration::from_secs(10);
+/// How long a new container must be ready before the one it replaces is removed; covers the
+/// next report and the gateway update.
+const DRAIN: Duration = Duration::from_secs(30);
+const ROTATE: Duration = Duration::from_secs(3600);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Settings of `opngw-agent run`.
+#[derive(Debug)]
+pub struct Options {
+    pub endpoint: String,
+    pub ca: PathBuf,
+    pub state_dir: PathBuf,
+    pub docker_socket: PathBuf,
+    /// Private address published ports are bound to (where the gateway reaches the runner).
+    pub publish_address: IpAddr,
+    /// Address pool of application networks (ADR-0072).
+    pub tenant_subnets: crate::docker::SubnetPool,
+    /// Image repositories the runner pulls from (prefixes of `registry/path`).
+    pub allow_registries: Vec<String>,
+    /// JSON file `{ "<registry>": { "username": "…", "password": "…" } }`.
+    pub registry_auth: Option<PathBuf>,
+    /// `BuildKit` for image builds (ADR-0058); without it the runner takes no builds.
+    pub builder: Option<crate::build::Builder>,
+}
+
+/// Verified assignments: the bytes and the parsed form.
+struct Verifier {
+    key: Vec<u8>,
+}
+
+impl Verifier {
+    fn open(&self, bytes: &[u8], signature: &[u8]) -> Result<Assignment, String> {
+        UnparsedPublicKey::new(&ED25519, &self.key)
+            .verify(bytes, signature)
+            .map_err(|_| "invalid assignment signature".to_owned())?;
+        Assignment::from_json(bytes)
+    }
+}
+
+/// Whether `image` comes from one of the allowed repositories.
+fn allowed(image: &str, prefixes: &[String]) -> bool {
+    let repository = repository(image);
+    prefixes.iter().any(|prefix| {
+        let prefix = prefix.trim_end_matches('/');
+        repository == prefix
+            || repository
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+pub(crate) fn authorized<T>(message: T, token: &str) -> Result<tonic::Request<T>, String> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {token}")
+            .parse()
+            .map_err(|_| "node token contains invalid characters")?,
+    );
+    Ok(request)
+}
+
+pub(crate) fn read_trimmed(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.trim().to_owned())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn persist(dir: &Path, bytes: &[u8], signature: &[u8]) -> Result<(), String> {
+    // Signature first: a crash between both writes leaves a mismatch that is rejected on load.
+    crate::write_secret(&dir.join(SIGNATURE_FILE), signature)?;
+    crate::write_secret(&dir.join(ASSIGNMENT_FILE), bytes)
+}
+
+fn load(dir: &Path, verifier: &Verifier) -> Option<Assignment> {
+    let bytes = std::fs::read(dir.join(ASSIGNMENT_FILE)).ok()?;
+    let signature = std::fs::read(dir.join(SIGNATURE_FILE)).ok()?;
+    match verifier.open(&bytes, &signature) {
+        Ok(assignment) => Some(assignment),
+        Err(error) => {
+            tracing::warn!(error, "ignoring the stored assignment");
+            None
+        }
+    }
+}
+
+/// Runs until the process is stopped.
+///
+/// # Errors
+///
+/// Returns an error if the local setup is invalid (state directory, CA, Docker socket).
+pub async fn run(options: Options) -> Result<(), String> {
+    if options.publish_address.is_unspecified() {
+        return Err(
+            "--publish-address must be a private address: an unspecified one would publish \
+             every container on all interfaces"
+                .into(),
+        );
+    }
+    if options.allow_registries.is_empty() {
+        tracing::warn!("no --allow-registry given: every image is refused");
+    }
+    let token = Arc::new(RwLock::new(read_trimmed(
+        &options.state_dir.join("node.token"),
+    )?));
+    let key = STANDARD
+        .decode(read_trimmed(&options.state_dir.join("signing.key"))?)
+        .map_err(|e| format!("signing.key: {e}"))?;
+    if key.len() != 32 {
+        return Err("signing.key is not an Ed25519 public key".into());
+    }
+    let verifier = Arc::new(Verifier { key });
+    let auth: BTreeMap<String, Value> = match &options.registry_auth {
+        Some(path) => serde_json::from_str(
+            &std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?,
+        None => BTreeMap::new(),
+    };
+    let docker = Docker::new(&options.docker_socket);
+    let version = docker.version().await?;
+    tracing::info!(docker = version, "connected to the Docker Engine");
+
+    let ca = std::fs::read(&options.ca).map_err(|e| format!("{}: {e}", options.ca.display()))?;
+    let channel = Endpoint::from_shared(options.endpoint.clone())
+        .map_err(|e| format!("invalid endpoint: {e}"))?
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .map_err(|e| format!("invalid TLS configuration: {e}"))?
+        .connect_timeout(Duration::from_secs(10))
+        .connect_lazy();
+
+    let stored = load(&options.state_dir, &verifier);
+    if let Some(assignment) = &stored {
+        tracing::info!(
+            version = assignment.version,
+            "applying the stored assignment"
+        );
+    }
+    let (assigned, mut updates) = watch::channel(stored.map(Arc::new));
+    tokio::spawn(watch_assignments(
+        channel.clone(),
+        Arc::clone(&token),
+        Arc::clone(&verifier),
+        options.state_dir.clone(),
+        assigned,
+    ));
+    spawn_side_tasks(&channel, &token, &options, &auth)?;
+    tokio::spawn(crate::pgbackup::run(
+        channel.clone(),
+        Arc::clone(&token),
+        Docker::new(&options.docker_socket),
+        updates.clone(),
+        options.state_dir.clone(),
+    ));
+
+    let mut client = RunnerClient::new(channel.clone());
+    let mut runner = Runner {
+        channel,
+        state_dir: options.state_dir.clone(),
+        docker,
+        publish: options.publish_address.to_string(),
+        subnets: options.tenant_subnets,
+        allow: options.allow_registries,
+        auth,
+        health: HashMap::new(),
+        ready_since: HashMap::new(),
+        control: client.clone(),
+        token: Arc::clone(&token),
+    };
+    loop {
+        let current = updates.borrow_and_update().clone();
+        if let Some(assignment) = current {
+            let report = runner.reconcile(&assignment).await;
+            let request = authorized(report, &token.read().await)?;
+            if let Err(status) = client.report(request).await {
+                tracing::warn!(
+                    error = status.message(),
+                    "cannot report to the control plane"
+                );
+            }
+        }
+        tokio::select! {
+            changed = updates.changed() => if changed.is_err() { return Ok(()) },
+            () = tokio::time::sleep(TICK) => {}
+        }
+    }
+}
+
+/// Keeps the Watch stream open and passes on every verified assignment.
+async fn watch_assignments(
+    channel: Channel,
+    token: Arc<RwLock<String>>,
+    verifier: Arc<Verifier>,
+    state_dir: PathBuf,
+    assigned: watch::Sender<Option<Arc<Assignment>>>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let known = assigned.borrow().as_ref().map_or(0, |a| a.version);
+        let mut client = RunnerClient::new(channel.clone());
+        let request = WatchRequest {
+            known_version: known,
+            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        let result = match authorized(request, &token.read().await) {
+            Ok(request) => client.watch(request).await,
+            Err(error) => {
+                tracing::error!(error, "cannot authenticate");
+                return;
+            }
+        };
+        match result {
+            Ok(response) => {
+                tracing::info!(known_version = known, "watching assignments");
+                backoff = Duration::from_secs(1);
+                let mut stream = response.into_inner();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(message)) => {
+                            match verifier.open(&message.assignment, &message.signature) {
+                                Ok(assignment) if assignment.version == message.version => {
+                                    if let Err(error) =
+                                        persist(&state_dir, &message.assignment, &message.signature)
+                                    {
+                                        tracing::error!(error, "cannot store the assignment");
+                                    }
+                                    tracing::info!(
+                                        version = assignment.version,
+                                        workloads = assignment.workloads.len(),
+                                        "new assignment"
+                                    );
+                                    assigned.send_replace(Some(Arc::new(assignment)));
+                                }
+                                Ok(_) => tracing::error!("assignment version mismatch"),
+                                Err(error) => tracing::error!(error, "assignment rejected"),
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(status) => {
+                            tracing::warn!(error = status.message(), "watch stream ended");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(status) => {
+                tracing::warn!(error = status.message(), code = ?status.code(), "cannot watch");
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Token rotation, log answers and (with `BuildKit`) builds, next to the reconcile loop.
+fn spawn_side_tasks(
+    channel: &Channel,
+    token: &Arc<RwLock<String>>,
+    options: &Options,
+    auth: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    tokio::spawn(rotate(
+        channel.clone(),
+        Arc::clone(token),
+        options.state_dir.clone(),
+    ));
+    tokio::spawn(answer_logs(
+        channel.clone(),
+        Arc::clone(token),
+        Docker::new(&options.docker_socket),
+    ));
+    if let Some(builder) = options.builder.clone() {
+        write_docker_config(&builder.docker_config, auth)?;
+        tokio::spawn(take_builds(
+            channel.clone(),
+            Arc::clone(token),
+            builder,
+            options.state_dir.join("builds"),
+        ));
+    }
+    Ok(())
+}
+
+/// Answers the control plane's log queries with the output of a workload's containers.
+async fn answer_logs(channel: Channel, token: Arc<RwLock<String>>, docker: Docker) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let (tx, rx) = tokio::sync::mpsc::channel::<LogAnswer>(16);
+        let mut client = RunnerClient::new(channel.clone());
+        let Ok(request) = authorized(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            &token.read().await,
+        ) else {
+            return;
+        };
+        match client.logs(request).await {
+            Ok(response) => {
+                backoff = Duration::from_secs(1);
+                let mut queries = response.into_inner();
+                while let Ok(Some(query)) = queries.message().await {
+                    let answer = log_answer(&docker, query).await;
+                    if tx.send(answer).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(status) => tracing::warn!(error = status.message(), "cannot answer log queries"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn log_answer(docker: &Docker, query: LogQuery) -> LogAnswer {
+    let containers = match docker.containers().await {
+        Ok(containers) => containers,
+        Err(error) => {
+            return LogAnswer {
+                id: query.id,
+                lines: Vec::new(),
+                error,
+            };
+        }
+    };
+    let mut lines = Vec::new();
+    for container in containers
+        .iter()
+        .filter(|c| c.labels.get(WORKLOAD) == Some(&query.workload))
+    {
+        let replica = container
+            .labels
+            .get(REPLICA)
+            .and_then(|r| r.parse().ok())
+            .unwrap_or_default();
+        match docker.logs(&container.id, query.tail.min(1000)).await {
+            Ok(entries) => lines.extend(entries.into_iter().map(|e| LogLine {
+                replica,
+                stream: e.stream.to_owned(),
+                time: e.time,
+                text: e.text,
+            })),
+            Err(error) => tracing::warn!(error, "cannot read container logs"),
+        }
+    }
+    LogAnswer {
+        id: query.id,
+        lines,
+        error: String::new(),
+    }
+}
+
+/// Docker `config.json` with the registry logins, for pushes by `buildctl`.
+fn write_docker_config(dir: &Path, auth: &BTreeMap<String, Value>) -> Result<(), String> {
+    let auths: serde_json::Map<String, Value> = auth
+        .iter()
+        .map(|(registry, login)| {
+            let pair = format!(
+                "{}:{}",
+                login["username"].as_str().unwrap_or_default(),
+                login["password"].as_str().unwrap_or_default()
+            );
+            (registry.clone(), json!({ "auth": STANDARD.encode(pair) }))
+        })
+        .collect();
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::write_secret(
+        &dir.join("config.json"),
+        json!({ "auths": auths }).to_string().as_bytes(),
+    )
+}
+
+/// Takes builds from the control plane one at a time and reports each result.
+async fn take_builds(
+    channel: Channel,
+    token: Arc<RwLock<String>>,
+    builder: crate::build::Builder,
+    work: PathBuf,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let mut client = RunnerClient::new(channel.clone());
+        let Ok(request) = authorized(BuildsRequest {}, &token.read().await) else {
+            return;
+        };
+        match client.builds(request).await {
+            Ok(response) => {
+                backoff = Duration::from_secs(1);
+                let mut stream = response.into_inner();
+                while let Ok(Some(job)) = stream.message().await {
+                    let report = build_one(&builder, &work, job).await;
+                    let Ok(request) = authorized(report, &token.read().await) else {
+                        return;
+                    };
+                    if let Err(status) = client.build_result(request).await {
+                        tracing::warn!(error = status.message(), "cannot report a build");
+                    }
+                }
+            }
+            Err(status) => tracing::warn!(error = status.message(), "cannot take builds"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn build_one(builder: &crate::build::Builder, work: &Path, job: BuildJob) -> BuildReport {
+    tracing::info!(build = job.id, image = job.image, "building");
+    let spec = crate::build::Job {
+        repository: job.repository,
+        reference: job.reference,
+        context: job.context,
+        dockerfile: job.dockerfile,
+        dockerfile_text: String::new(),
+        args: job.args.into_iter().collect(),
+        image: job.image,
+        git_token: Some(job.git_token).filter(|t| !t.is_empty()),
+    };
+    let outcome = builder.build(&spec, work).await;
+    if let Some(error) = &outcome.error {
+        tracing::warn!(build = job.id, error, "build failed");
+    }
+    BuildReport {
+        id: job.id,
+        digest: outcome.digest.unwrap_or_default(),
+        error: outcome.error.unwrap_or_default(),
+        log: outcome.log,
+    }
+}
+
+/// Replaces the node token when the control plane rotates it.
+pub(crate) async fn rotate(channel: Channel, token: Arc<RwLock<String>>, state_dir: PathBuf) {
+    let mut client = SyncClient::new(channel);
+    loop {
+        tokio::time::sleep(ROTATE).await;
+        let Ok(request) = authorized(RotateRequest {}, &token.read().await) else {
+            return;
+        };
+        match client.rotate(request).await {
+            Ok(response) => {
+                let next = response.into_inner().token;
+                if next.is_empty() {
+                    continue;
+                }
+                if let Err(error) =
+                    crate::write_secret(&state_dir.join("node.token"), next.as_bytes())
+                {
+                    tracing::error!(error, "cannot store the rotated node token");
+                    continue;
+                }
+                *token.write().await = next;
+                tracing::info!("node token rotated");
+            }
+            Err(status) => tracing::warn!(error = status.message(), "token rotation failed"),
+        }
+    }
+}
+
+/// Last readiness check of a container.
+struct Probe {
+    at: Instant,
+    ok: bool,
+}
+
+struct Runner {
+    docker: Docker,
+    publish: String,
+    subnets: crate::docker::SubnetPool,
+    allow: Vec<String>,
+    auth: BTreeMap<String, Value>,
+    health: HashMap<String, Probe>,
+    /// Since when each container has been ready.
+    ready_since: HashMap<String, Instant>,
+    /// For secret values at container creation.
+    control: RunnerClient<Channel>,
+    channel: Channel,
+    state_dir: PathBuf,
+    token: Arc<RwLock<String>>,
+}
+
+/// The managed container's workload, replica and fingerprint from its labels.
+fn identity(container: &Listed) -> Option<(String, u32, String)> {
+    Some((
+        container.labels.get(WORKLOAD)?.clone(),
+        container.labels.get(REPLICA)?.parse().ok()?,
+        container.labels.get(FINGERPRINT)?.clone(),
+    ))
+}
+
+impl Runner {
+    /// One pass: check, plan, act, and build the report.
+    async fn reconcile(&mut self, assignment: &Assignment) -> RunnerReport {
+        let mut errors: Vec<String> = Vec::new();
+        let mut failed: BTreeMap<(String, u32), String> = BTreeMap::new();
+        let frozen: BTreeSet<String> = assignment
+            .workloads
+            .iter()
+            .filter(|w| !allowed(&w.image, &self.allow))
+            .map(|w| {
+                errors.push(format!(
+                    "{}: image repository not allowed on this runner",
+                    w.id
+                ));
+                w.id.clone()
+            })
+            .collect();
+        let listed = match self.docker.containers().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                return RunnerReport {
+                    version: assignment.version,
+                    error: error.chars().take(1024).collect(),
+                    containers: Vec::new(),
+                };
+            }
+        };
+        self.check_health(&assignment.workloads, &listed).await;
+        let observed = self.observe(&assignment.workloads, &listed);
+        for action in reconcile::plan(&assignment.workloads, &frozen, &observed) {
+            let result = match &action {
+                Action::Create { workload, replica } => {
+                    let workload = &assignment.workloads[*workload];
+                    let result = self.create(workload, *replica).await;
+                    if let Err(error) = &result {
+                        failed.insert((workload.id.clone(), *replica), error.clone());
+                    }
+                    result
+                }
+                Action::Start { id } => self.docker.start(id).await,
+                Action::Remove { id } => {
+                    self.health.remove(id);
+                    self.docker.remove(id).await
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(?action, error, "action failed");
+                errors.push(error);
+            }
+        }
+        self.remove_unused_networks(&assignment.workloads).await;
+        let containers = self.report(&assignment.workloads, failed).await;
+        let error: String = errors.join("; ").chars().take(1024).collect();
+        RunnerReport {
+            version: assignment.version,
+            error,
+            containers,
+        }
+    }
+
+    /// Containers with their readiness. A container counts as ready only after it has been
+    /// running (and passing its readiness check) for [`DRAIN`], so the control plane can point
+    /// the gateway at it before the container it replaces goes.
+    fn observe(&mut self, desired: &[Workload], listed: &[Listed]) -> Vec<Observed> {
+        let now = Instant::now();
+        let mut observed = Vec::with_capacity(listed.len());
+        for c in listed {
+            let Some((workload, replica, fingerprint)) = identity(c) else {
+                continue;
+            };
+            let checked = desired
+                .iter()
+                .find(|w| w.id == workload)
+                .is_some_and(|w| w.health.is_some());
+            let up =
+                c.state == "running" && (!checked || self.health.get(&c.id).is_some_and(|p| p.ok));
+            let ready = if up {
+                let since = *self.ready_since.entry(c.id.clone()).or_insert(now);
+                now.duration_since(since) >= DRAIN
+            } else {
+                self.ready_since.remove(&c.id);
+                false
+            };
+            observed.push(Observed {
+                id: c.id.clone(),
+                workload,
+                replica,
+                fingerprint,
+                state: c.state.clone(),
+                ready,
+            });
+        }
+        let present: BTreeSet<&str> = listed.iter().map(|c| c.id.as_str()).collect();
+        self.ready_since
+            .retain(|id, _| present.contains(id.as_str()));
+        observed
+    }
+
+    /// Probes running containers whose readiness check is due.
+    async fn check_health(&mut self, desired: &[Workload], listed: &[Listed]) {
+        for container in listed.iter().filter(|c| c.state == "running") {
+            let Some((id, ..)) = identity(container) else {
+                continue;
+            };
+            let Some(health) = desired
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.health.as_ref())
+            else {
+                continue;
+            };
+            let Some(port) = container.published else {
+                continue;
+            };
+            let due = self.health.get(&container.id).is_none_or(|p| {
+                p.at.elapsed() >= Duration::from_secs(u64::from(health.interval_seconds))
+            });
+            if !due {
+                continue;
+            }
+            let address = format!("{}:{port}", self.publish);
+            let timeout = Duration::from_secs(u64::from(health.timeout_seconds));
+            let ok = crate::docker::probe(&address, &health.path, timeout)
+                .await
+                .is_ok();
+            self.health.insert(
+                container.id.clone(),
+                Probe {
+                    at: Instant::now(),
+                    ok,
+                },
+            );
+        }
+    }
+
+    async fn create(&self, workload: &Workload, replica: u32) -> Result<(), String> {
+        self.docker
+            .ensure_network(&reconcile::network_name(workload), &self.subnets)
+            .await?;
+        for mount in &workload.volumes {
+            self.docker
+                .ensure_volume(&reconcile::volume_name(&mount.name))
+                .await?;
+        }
+        if !self.docker.has_image(&workload.image).await? {
+            let registry = repository(&workload.image)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let auth = self.auth.get(&registry).map(|login| {
+                json!({
+                    "username": login["username"],
+                    "password": login["password"],
+                    "serveraddress": registry,
+                })
+            });
+            tracing::info!(image = workload.image, "pulling");
+            self.docker.pull(&workload.image, auth.as_ref()).await?;
+        }
+        let name = reconcile::container_name(workload, replica);
+        let secrets = if workload.secrets.is_empty() {
+            HashMap::new()
+        } else {
+            let request = SecretsRequest {
+                workload: workload.id.clone(),
+            };
+            let request = authorized(request, &self.token.read().await)?;
+            self.control
+                .clone()
+                .secrets(request)
+                .await
+                .map_err(|status| format!("secrets: {}", status.message()))?
+                .into_inner()
+                .values
+        };
+        // A requested PostgreSQL restore rebuilds the data directory first (ADR-0070).
+        crate::pgbackup::restore_if_requested(
+            &self.docker,
+            &self.channel,
+            &self.token,
+            workload,
+            &self.state_dir,
+        )
+        .await?;
+        let config = reconcile::container_config(workload, replica, &self.publish, &secrets);
+        let id = self.docker.create(&name, &config).await?;
+        self.docker.start(&id).await?;
+        tracing::info!(workload = workload.id, replica, "container started");
+        Ok(())
+    }
+
+    async fn remove_unused_networks(&self, desired: &[Workload]) {
+        let wanted: BTreeSet<String> = desired.iter().map(reconcile::network_name).collect();
+        let Ok(networks) = self.docker.networks().await else {
+            return;
+        };
+        for network in networks.iter().filter(|n| !wanted.contains(*n)) {
+            // Fails while containers are still attached; the next pass tries again.
+            let _ = self.docker.remove_network(network).await;
+        }
+    }
+
+    /// State of every managed container, plus replicas that could not be created.
+    async fn report(
+        &self,
+        desired: &[Workload],
+        failed: BTreeMap<(String, u32), String>,
+    ) -> Vec<Container> {
+        let listed = self.docker.containers().await.unwrap_or_default();
+        let mut containers = Vec::with_capacity(listed.len() + failed.len());
+        for c in &listed {
+            let Some((workload, replica, fingerprint)) = identity(c) else {
+                continue;
+            };
+            let spec = desired.iter().find(|w| w.id == workload);
+            let probe = self.health.get(&c.id);
+            let (state, exit_code) = match c.state.as_str() {
+                "running" => match (spec.and_then(|w| w.health.as_ref()), probe) {
+                    (None, _) => ("running", None),
+                    (Some(_), None) => ("starting", None),
+                    (Some(_), Some(p)) if p.ok => ("healthy", None),
+                    (Some(_), Some(_)) => ("unhealthy", None),
+                },
+                "created" => ("starting", None),
+                "exited" | "dead" => {
+                    let code = self.docker.exit_code(&c.id).await.ok().flatten();
+                    let finished = spec.is_some_and(|w| w.kind == WorkloadKind::Release);
+                    if finished && code == Some(0) {
+                        ("exited", code)
+                    } else {
+                        ("failed", code)
+                    }
+                }
+                _ => ("failed", None),
+            };
+            containers.push(Container {
+                workload,
+                replica,
+                state: state.to_owned(),
+                fingerprint,
+                address: c
+                    .published
+                    .map_or_else(String::new, |port| format!("{}:{port}", self.publish)),
+                exit_code,
+                message: if state == "failed" {
+                    c.state.clone()
+                } else {
+                    String::new()
+                },
+            });
+        }
+        for ((workload, replica), message) in failed {
+            let fingerprint = desired
+                .iter()
+                .find(|w| w.id == workload)
+                .map_or_else(String::new, Workload::fingerprint);
+            containers.push(Container {
+                workload,
+                replica,
+                state: "failed".into(),
+                fingerprint,
+                address: String::new(),
+                exit_code: None,
+                message: message.chars().take(512).collect(),
+            });
+        }
+        containers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registries_are_allowed_by_repository_prefix() {
+        let digest = format!("@sha256:{}", "0".repeat(64));
+        let allow = vec![
+            "ghcr.io/acme".to_owned(),
+            "docker.io/library/postgres".to_owned(),
+        ];
+        assert!(allowed(&format!("ghcr.io/acme/web{digest}"), &allow));
+        assert!(allowed(&format!("postgres:18-alpine{digest}"), &allow));
+        assert!(!allowed(&format!("ghcr.io/acme-evil/web{digest}"), &allow));
+        assert!(!allowed(&format!("postgresql{digest}"), &allow));
+        assert!(!allowed(&format!("ghcr.io/acme/web{digest}"), &[]));
+    }
+}

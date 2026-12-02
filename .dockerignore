@@ -1,0 +1,4 @@
+target
+.git
+fuzz/target
+**/.DS_Store

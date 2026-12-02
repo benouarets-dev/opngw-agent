@@ -1,0 +1,39 @@
+[package]
+name = "opngw-agent"
+description = "opngw host agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+containerd-client.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+opngw-core.workspace = true
+opngw-database.workspace = true
+opngw-proto.workspace = true
+opngw-storage.workspace = true
+prost.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+tonic.workspace = true
+tokio-stream.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
