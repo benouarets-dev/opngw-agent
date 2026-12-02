@@ -12,6 +12,9 @@ ARG BUILDKIT_IMAGE=moby/buildkit:v0.20.0
 FROM ${BUILDKIT_IMAGE} AS buildkit
 
 FROM ${RUST_IMAGE} AS build
+# containerd-client generates its gRPC bindings with protoc at build time.
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Small build machines: LTO and a single codegen unit need several GB of memory.
 ARG CARGO_PROFILE_RELEASE_LTO=thin
