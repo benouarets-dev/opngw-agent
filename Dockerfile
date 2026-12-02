@@ -23,8 +23,9 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    jobs=""; if [ "$CARGO_BUILD_JOBS" != "0" ]; then jobs="--jobs $CARGO_BUILD_JOBS"; fi; \
-    cargo build --release --locked $jobs -p opngw-agent \
+    # Cargo reads CARGO_BUILD_JOBS (an ARG is in the environment here) and refuses 0: 0 means all cores.
+    if [ "$CARGO_BUILD_JOBS" = "0" ]; then unset CARGO_BUILD_JOBS; fi; \
+    cargo build --release --locked -p opngw-agent \
     && mkdir -p /out /dirs/var/lib/opngw-agent /dirs/var/lib/opngw-storage \
         /dirs/var/lib/opngw-database \
     && cp target/release/opngw-agent /out/
