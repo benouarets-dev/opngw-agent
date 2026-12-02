@@ -36,6 +36,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cp target/release/opngw-agent /out/
 
 FROM ${RUNTIME_IMAGE}
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw-agent" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/opngw-agent /usr/local/bin/opngw-agent
 COPY --from=buildkit /usr/bin/buildctl /usr/local/bin/buildctl
 COPY --from=build --chown=65532:65532 /dirs/ /
