@@ -36,6 +36,8 @@ const TICK: Duration = Duration::from_secs(10);
 /// How long a new container must be ready before the one it replaces is removed; covers the
 /// next report and the gateway update.
 const DRAIN: Duration = Duration::from_secs(30);
+/// How often a PostgreSQL instance that is not ready yet is asked again.
+const POSTGRES_PROBE: Duration = Duration::from_secs(5);
 const ROTATE: Duration = Duration::from_secs(3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -594,7 +596,7 @@ impl Runner {
             let checked = desired
                 .iter()
                 .find(|w| w.id == workload)
-                .is_some_and(|w| w.health.is_some());
+                .is_some_and(|w| w.health.is_some() || w.postgres_backup);
             let up =
                 c.state == "running" && (!checked || self.health.get(&c.id).is_some_and(|p| p.ok));
             let ready = if up {
@@ -625,11 +627,37 @@ impl Runner {
             let Some((id, ..)) = identity(container) else {
                 continue;
             };
-            let Some(health) = desired
-                .iter()
-                .find(|w| w.id == id)
-                .and_then(|w| w.health.as_ref())
-            else {
+            let Some(workload) = desired.iter().find(|w| w.id == id) else {
+                continue;
+            };
+            // PostgreSQL is ready once it answers on TCP: during the first start it runs initdb
+            // and a socket-only server first, and a release step (migrations) would fail.
+            if workload.postgres_backup && workload.health.is_none() {
+                let due = self
+                    .health
+                    .get(&container.id)
+                    .is_none_or(|p| !p.ok && p.at.elapsed() >= POSTGRES_PROBE);
+                if due {
+                    let ok = self
+                        .docker
+                        .exec_output(
+                            &container.id,
+                            "postgres",
+                            &["pg_isready", "-q", "-h", "127.0.0.1", "-p", "5432"],
+                        )
+                        .await
+                        .is_ok();
+                    self.health.insert(
+                        container.id.clone(),
+                        Probe {
+                            at: Instant::now(),
+                            ok,
+                        },
+                    );
+                }
+                continue;
+            }
+            let Some(health) = workload.health.as_ref() else {
                 continue;
             };
             let Some(port) = container.published else {
@@ -740,6 +768,14 @@ impl Runner {
             let probe = self.health.get(&c.id);
             let (state, exit_code) = match c.state.as_str() {
                 "running" => match (spec.and_then(|w| w.health.as_ref()), probe) {
+                    (None, Some(p)) if spec.is_some_and(|w| w.postgres_backup) => {
+                        if p.ok {
+                            ("healthy", None)
+                        } else {
+                            ("starting", None)
+                        }
+                    }
+                    (None, None) if spec.is_some_and(|w| w.postgres_backup) => ("starting", None),
                     (None, _) => ("running", None),
                     (Some(_), None) => ("starting", None),
                     (Some(_), Some(p)) if p.ok => ("healthy", None),
