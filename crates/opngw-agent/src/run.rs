@@ -263,6 +263,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         token: Arc::clone(&token),
         proxy: options.bindings.as_ref().map(|p| p.container.clone()),
         starting: HashMap::new(),
+        created: false,
         bound,
         networks_created,
     };
@@ -599,6 +600,9 @@ struct Runner {
     /// When each running container was first seen running, until it passes its first readiness
     /// check (or [`STARTUP`] ends).
     starting: HashMap<String, Instant>,
+    /// Whether the last pass created containers: they appear in the next pass's listing only,
+    /// so that pass follows after [`FAST`] instead of [`TICK`].
+    created: bool,
     /// For secret values at container creation.
     control: RunnerClient<Channel>,
     channel: Channel,
@@ -620,6 +624,13 @@ fn probe_due(probe: Option<&Probe>, starting: bool, interval: Duration) -> bool 
         let pace = if starting && !p.ok { FAST } else { interval };
         p.at.elapsed() >= pace
     })
+}
+
+/// Whether the runner reconciles at the [`FAST`] pace: right after it created containers (a
+/// woken environment's are listed and probed only in the next pass, opngw ADR-0085) and while
+/// a container is in its first [`STARTUP`] without having passed its readiness check.
+fn containers_starting(created: bool, starting: &HashMap<String, Instant>) -> bool {
+    created || starting.values().any(|since| since.elapsed() < STARTUP)
 }
 
 /// Networks no assigned workload uses and no environment with bindings needs.
@@ -648,11 +659,7 @@ fn identity(container: &Listed) -> Option<(String, u32, String)> {
 impl Runner {
     /// Whether a container is in its first [`STARTUP`] and not ready yet.
     fn is_starting(&self) -> bool {
-        self.hosts.is_starting()
-            || self
-                .starting
-                .values()
-                .any(|since| since.elapsed() < STARTUP)
+        self.hosts.is_starting() || containers_starting(self.created, &self.starting)
     }
 
     /// One pass: check, plan, act, and build the report.
@@ -723,6 +730,7 @@ impl Runner {
                 errors.push(error);
             }
         }
+        self.created = created;
         if created {
             // New networks get the bindings proxy without waiting for its next pass.
             self.networks_created.notify_one();
@@ -1021,6 +1029,19 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pass_after_creating_containers_comes_fast() {
+        let mut starting = HashMap::new();
+        assert!(!containers_starting(false, &starting));
+        // Created in this pass: not listed yet, but the next pass must not wait a whole tick.
+        assert!(containers_starting(true, &starting));
+        starting.insert("c".to_owned(), Instant::now());
+        assert!(containers_starting(false, &starting));
+        let long_ago = Instant::now().checked_sub(STARTUP * 2).unwrap();
+        starting.insert("c".to_owned(), long_ago);
+        assert!(!containers_starting(false, &starting));
+    }
 
     #[test]
     fn starting_containers_are_probed_fast_until_they_pass() {
