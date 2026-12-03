@@ -358,6 +358,83 @@ impl Docker {
         Ok(names)
     }
 
+    /// Connects a container to a network with these aliases (ADR-0083: the bindings proxy);
+    /// a container that is attached already keeps its endpoint.
+    pub async fn connect(
+        &self,
+        network: &str,
+        container: &str,
+        aliases: &[String],
+    ) -> Result<(), String> {
+        let body = json!({ "Container": container, "EndpointConfig": { "Aliases": aliases } });
+        let (status, bytes) = self
+            .call(
+                Method::POST,
+                &format!("/networks/{}/connect", encode(network)),
+                Some(&body),
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() || String::from_utf8_lossy(&bytes).contains("already exists") {
+            Ok(())
+        } else {
+            Err(engine_error(status, &bytes))
+        }
+    }
+
+    /// Disconnects a container from a network (no-op if it is not attached).
+    pub async fn disconnect(&self, network: &str, container: &str) -> Result<(), String> {
+        let body = json!({ "Container": container, "Force": true });
+        let (status, bytes) = self
+            .call(
+                Method::POST,
+                &format!("/networks/{}/disconnect", encode(network)),
+                Some(&body),
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(engine_error(status, &bytes))
+        }
+    }
+
+    /// The networks a container is attached to: name → (its address with the prefix length,
+    /// e.g. `10.234.3.2/24`, and its aliases there).
+    pub async fn attachments(
+        &self,
+        container: &str,
+    ) -> Result<std::collections::BTreeMap<String, (String, Vec<String>)>, String> {
+        let bytes = self
+            .expect(
+                Method::GET,
+                &format!("/containers/{}/json", encode(container)),
+                None,
+            )
+            .await?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(networks) = value["NetworkSettings"]["Networks"].as_object() {
+            for (name, endpoint) in networks {
+                let address = format!(
+                    "{}/{}",
+                    endpoint["IPAddress"].as_str().unwrap_or_default(),
+                    endpoint["IPPrefixLen"].as_u64().unwrap_or(32)
+                );
+                let aliases = endpoint["Aliases"].as_array().map_or_else(Vec::new, |a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                });
+                out.insert(name.clone(), (address, aliases));
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn remove_network(&self, name: &str) -> Result<(), String> {
         self.expect(Method::DELETE, &format!("/networks/{}", encode(name)), None)
             .await

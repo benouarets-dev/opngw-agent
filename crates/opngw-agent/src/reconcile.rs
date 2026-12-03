@@ -14,6 +14,8 @@ use crate::docker::{FINGERPRINT, MANAGED, REPLICA, WORKLOAD};
 const DROPPED_CAPABILITIES: [&str; 5] =
     ["NET_RAW", "MKNOD", "AUDIT_WRITE", "SETFCAP", "SYS_CHROOT"];
 const PIDS_LIMIT: i64 = 4096;
+/// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083).
+const PASSED: [&str; 2] = ["OPNGW_BINDINGS_URL", "OPNGW_BINDINGS"];
 /// Limits of a component that declares none, so one container cannot take the whole host from
 /// its neighbours: 1 GiB of memory (no swap on top) and one core.
 const DEFAULT_MEMORY: u64 = 1 << 30;
@@ -163,7 +165,9 @@ pub fn container_config<S: std::hash::BuildHasher>(
                 .iter()
                 .filter(|(key, _)| workload.secrets.contains_key(*key)),
         )
-        .filter(|(key, _)| !key.starts_with("OPNGW_"))
+        // The control plane's own variables are set below; only the bindings' SDK endpoint and
+        // description pass (opngw ADR-0083).
+        .filter(|(key, _)| !key.starts_with("OPNGW_") || PASSED.contains(&key.as_str()))
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     env.extend([

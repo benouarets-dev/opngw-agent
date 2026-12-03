@@ -58,6 +58,8 @@ pub struct Options {
     pub registry_auth: Option<PathBuf>,
     /// `BuildKit` for image builds (ADR-0058); without it the runner takes no builds.
     pub builder: Option<crate::build::Builder>,
+    /// The shared bindings proxy of this host (opngw ADR-0083).
+    pub bindings: Option<crate::bindsync::Proxy>,
 }
 
 /// Verified assignments: the bytes and the parsed form.
@@ -126,6 +128,7 @@ fn load(dir: &Path, verifier: &Verifier) -> Option<Assignment> {
 /// # Errors
 ///
 /// Returns an error if the local setup is invalid (state directory, CA, Docker socket).
+#[allow(clippy::too_many_lines)] // the runner's tasks, started in order
 pub async fn run(options: Options) -> Result<(), String> {
     if options.publish_address.is_unspecified() {
         return Err(
@@ -189,6 +192,14 @@ pub async fn run(options: Options) -> Result<(), String> {
         updates.clone(),
         options.state_dir.clone(),
     ));
+    if let Some(proxy) = options.bindings.clone() {
+        tokio::spawn(crate::bindsync::run(
+            channel.clone(),
+            Arc::clone(&token),
+            Docker::new(&options.docker_socket),
+            proxy,
+        ));
+    }
     tokio::spawn(crate::pgjobs::run(
         channel.clone(),
         Arc::clone(&token),
@@ -210,6 +221,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         ready_since: HashMap::new(),
         control: client.clone(),
         token: Arc::clone(&token),
+        proxy: options.bindings.as_ref().map(|p| p.container.clone()),
     };
     loop {
         let current = updates.borrow_and_update().clone();
@@ -519,6 +531,8 @@ struct Runner {
     channel: Channel,
     state_dir: PathBuf,
     token: Arc<RwLock<String>>,
+    /// Container of the bindings proxy, detached from networks before they are removed.
+    proxy: Option<String>,
 }
 
 /// The managed container's workload, replica and fingerprint from its labels.
@@ -754,6 +768,10 @@ impl Runner {
             return;
         };
         for network in networks.iter().filter(|n| !wanted.contains(*n)) {
+            // The bindings proxy leaves first; the runner attaches it again when needed.
+            if let Some(proxy) = &self.proxy {
+                let _ = self.docker.disconnect(network, proxy).await;
+            }
             // Fails while containers are still attached; the next pass tries again.
             let _ = self.docker.remove_network(network).await;
         }

@@ -6,6 +6,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+mod bindings;
+mod bindings_rpc;
+mod bindsync;
 mod build;
 mod database;
 mod docker;
@@ -50,6 +53,26 @@ enum Command {
     Storage(Box<ServiceArgs>),
     /// Serve SQLite databases as a database node (enroll with a `database` setup key first).
     Database(Box<ServiceArgs>),
+    /// The shared bindings proxy of a runner host (opngw ADR-0083); the runner attaches it to the
+    /// environment networks and writes its configuration.
+    Bindings {
+        /// Configuration the runner writes.
+        #[arg(
+            long,
+            env = "OPNGW_BINDINGS_CONFIG",
+            default_value = "/var/lib/opngw-bindings/bindings.json"
+        )]
+        config: PathBuf,
+        /// HTTP listener (S3, SQLite query API, the SDK endpoint).
+        #[arg(long, env = "OPNGW_BINDINGS_HTTP", default_value = "0.0.0.0:80")]
+        http: String,
+        /// PostgreSQL listener.
+        #[arg(long, env = "OPNGW_BINDINGS_POSTGRES", default_value = "0.0.0.0:5432")]
+        postgres: String,
+        /// Log in a human-readable format instead of JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Validate a workload request against an exact image allowlist and safe defaults.
     ValidateWorkload {
         /// JSON workload request.
@@ -161,6 +184,17 @@ struct RunArgs {
         default_value = "/usr/local/bin/buildctl"
     )]
     buildctl: PathBuf,
+    /// Container of the shared bindings proxy on this host (opngw ADR-0083); without it the
+    /// runner takes no bindings.
+    #[arg(long, env = "OPNGW_BINDINGS_CONTAINER")]
+    bindings_container: Option<String>,
+    /// Directory shared with the bindings proxy (its configuration).
+    #[arg(
+        long,
+        env = "OPNGW_BINDINGS_DIR",
+        default_value = "/var/lib/opngw-bindings"
+    )]
+    bindings_dir: PathBuf,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -611,6 +645,8 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         buildkit_addr,
         buildkit_certs,
         buildctl,
+        bindings_container,
+        bindings_dir,
         pretty,
     } = options;
     init_logging(pretty);
@@ -638,6 +674,10 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         allow_registries,
         registry_auth,
         builder,
+        bindings: bindings_container.map(|container| bindsync::Proxy {
+            container,
+            dir: bindings_dir,
+        }),
     })
     .await
 }
@@ -713,6 +753,20 @@ async fn main() -> ExitCode {
         Command::Run(options) => run_command(*options).await,
         Command::Storage(options) => storage_command(*options).await,
         Command::Database(options) => database_command(*options).await,
+        Command::Bindings {
+            config,
+            http,
+            postgres,
+            pretty,
+        } => {
+            init_logging(pretty);
+            bindings::run(bindings::Options {
+                config,
+                http,
+                postgres,
+            })
+            .await
+        }
         Command::ValidateWorkload {
             spec,
             image_allowlist,
