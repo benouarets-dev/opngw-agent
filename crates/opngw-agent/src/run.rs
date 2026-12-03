@@ -84,7 +84,10 @@ impl Verifier {
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
         let (rest, isolates) = crate::workerd::split_assignment(bytes)?;
-        Ok((Assignment::from_json(&rest)?, isolates))
+        Ok((
+            crate::workerd::parse_assignment(&rest, &isolates)?,
+            isolates,
+        ))
     }
 }
 

@@ -147,6 +147,70 @@ pub fn split_assignment(bytes: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, Isola
     Ok((bytes, isolates))
 }
 
+/// Parses an assignment [`split_assignment`] took the isolate settings out of. The opngw tag
+/// the agent depends on checks every workload as a container, and a routed isolate is published
+/// without a port, which that check refuses (together with the whole assignment). Isolate
+/// workloads are therefore checked as if unpublished, everything else as before; their own
+/// settings are checked when they are hosted.
+///
+/// # Errors
+///
+/// Invalid JSON, a workload that fails its check, or a duplicate id.
+pub fn parse_assignment(
+    rest: &[u8],
+    isolates: &BTreeMap<String, Isolate>,
+) -> Result<opngw_core::workload::Assignment, String> {
+    use opngw_core::workload::{Assignment, Workload};
+
+    if isolates.is_empty() {
+        return Assignment::from_json(rest);
+    }
+    let mut value: Value = serde_json::from_slice(rest).map_err(|e| e.to_string())?;
+    let all = value
+        .get_mut("workloads")
+        .and_then(Value::as_array_mut)
+        .map_or_else(Vec::new, std::mem::take);
+    let is_isolate = |w: &Value| {
+        w.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| isolates.contains_key(id))
+    };
+    let (held, containers): (Vec<Value>, Vec<Value>) =
+        all.iter().cloned().partition(|w| is_isolate(w));
+    value["workloads"] = Value::Array(containers);
+    let parsed = Assignment::from_json(&serde_json::to_vec(&value).map_err(|e| e.to_string())?)?;
+    let mut held = held.into_iter().map(|w| {
+        let workload: Workload = serde_json::from_value(w).map_err(|e| e.to_string())?;
+        let mut checked = workload.clone();
+        checked.publish = false;
+        checked
+            .check()
+            .map_err(|e| format!("{}: {e}", workload.id))?;
+        Ok::<_, String>(workload)
+    });
+    // The original order, so a workload's index means the same as in the signed bytes.
+    let mut containers = parsed.workloads.into_iter();
+    let mut workloads = Vec::with_capacity(all.len());
+    for w in &all {
+        let next = if is_isolate(w) {
+            held.next().transpose()?
+        } else {
+            containers.next()
+        };
+        workloads.extend(next);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for w in &workloads {
+        if !ids.insert(w.id.as_str()) {
+            return Err(format!("duplicate workload {}", w.id));
+        }
+    }
+    Ok(Assignment {
+        version: parsed.version,
+        workloads,
+    })
+}
+
 /// How workerd loads a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleKind {

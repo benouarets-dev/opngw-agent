@@ -50,6 +50,46 @@ fn assignments_lose_their_isolate_settings_before_parsing() {
 }
 
 #[test]
+fn routed_isolates_without_a_port_are_accepted() {
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    let container = serde_json::json!({
+        "id": "c-production-web", "tenant": "t", "application": "a",
+        "environment": "production", "component": "web",
+        "image": format!("ghcr.io/acme/web{digest}"), "port": 8080, "publish": true,
+        "replicas": 1, "network": "a-production"
+    });
+    let mut isolate = container.clone();
+    isolate["id"] = "i-production-edge".into();
+    isolate["component"] = "edge".into();
+    isolate["port"] = Value::Null;
+    isolate["isolate"] = serde_json::json!({
+        "main": "index.js", "compatibility_date": "2026-11-01" });
+    let assignment = |workloads: Vec<Value>| {
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({ "version": 4, "workloads": workloads }))
+                .unwrap();
+        let (rest, isolates) = split_assignment(&bytes).unwrap();
+        parse_assignment(&rest, &isolates)
+    };
+    let parsed = assignment(vec![isolate.clone(), container.clone()]).unwrap();
+    assert_eq!(parsed.version, 4);
+    let ids: Vec<&str> = parsed.workloads.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(ids, ["i-production-edge", "c-production-web"]);
+    // Still published: the runner publishes the isolate's socket for the gateway.
+    assert!(parsed.workloads[0].publish && parsed.workloads[0].port.is_none());
+    // A container still needs its port, and an isolate the rest of the checks.
+    let mut portless = container.clone();
+    portless["port"] = Value::Null;
+    assert!(assignment(vec![portless]).is_err());
+    let mut bad = isolate.clone();
+    bad["environment"] = "".into();
+    assert!(assignment(vec![bad]).is_err());
+    let mut twice = container.clone();
+    twice["id"] = isolate["id"].clone();
+    assert!(assignment(vec![isolate, twice]).is_err());
+}
+
+#[test]
 fn bundles_list_the_main_module_first() {
     let dir = std::env::temp_dir().join(format!("opngw-bundle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
