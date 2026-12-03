@@ -210,6 +210,19 @@ async fn attach(
     }
 }
 
+/// The socket of an environment's isolates below the proxy's directory,
+/// `sockets/<tenant>/<network>.sock`; empty if a name is not a plain label.
+fn socket(tenant: &str, network: &str) -> String {
+    let plain = |s: &str| {
+        !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if plain(tenant) && plain(network) {
+        format!("sockets/{tenant}/{network}.sock")
+    } else {
+        String::new()
+    }
+}
+
 /// Aliases of an environment's bindings in its network.
 fn aliases(env: &BindingEnvironment) -> Vec<String> {
     let mut aliases: Vec<String> = env.bindings.iter().map(|b| b.name.clone()).collect();
@@ -252,14 +265,26 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
         }
     }
     let attached = docker.attachments(&proxy.container).await?;
-    let environments = wanted
+    // Every environment of the set: its address in its network where the network exists here,
+    // and a socket for its isolates (opngw ADR-0086).
+    let environments = set
+        .environments
         .iter()
+        .map(|env| (format!("opngw-{}", env.network), env))
         .filter_map(|(network, env)| {
-            let (address, _) = attached.get(network)?;
+            let address = attached
+                .get(&network)
+                .filter(|_| wanted.contains_key(&network))
+                .map_or_else(String::new, |(address, _)| address.clone());
+            let socket = socket(&env.tenant, &env.network);
+            if address.is_empty() && socket.is_empty() {
+                return None;
+            }
             Some(Environment {
+                socket,
                 application: env.application.clone(),
                 environment: env.environment.clone(),
-                address: address.clone(),
+                address,
                 cert_pem: env.cert_pem.clone(),
                 key_pem: env.key_pem.clone(),
                 bindings: env

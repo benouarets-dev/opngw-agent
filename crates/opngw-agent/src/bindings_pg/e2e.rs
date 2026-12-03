@@ -348,6 +348,7 @@ async fn setup() -> (SocketAddr, Arc<Fake>) {
             address: "127.0.0.1/8".into(),
             cert_pem: pki.environment.0.clone(),
             key_pem: pki.environment.1.clone(),
+            socket: String::new(),
             bindings: vec![Binding {
                 name: "db".into(),
                 kind: "postgres".into(),

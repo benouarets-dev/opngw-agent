@@ -26,7 +26,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
 use crate::bindings::{Binding, Served};
 
@@ -57,7 +56,10 @@ pub struct Caller {
 /// # Errors
 ///
 /// The connection failed.
-pub async fn serve(stream: TcpStream, head: Vec<u8>, caller: Arc<Caller>) -> Result<(), String> {
+pub async fn serve<S>(stream: S, head: Vec<u8>, caller: Arc<Caller>) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let io = Prefixed {
         head,
         read: 0,
@@ -413,13 +415,13 @@ where
 }
 
 /// The client connection with the bytes the proxy already read to route it put back in front.
-struct Prefixed {
+struct Prefixed<S> {
     head: Vec<u8>,
     read: usize,
-    inner: TcpStream,
+    inner: S,
 }
 
-impl AsyncRead for Prefixed {
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -436,7 +438,7 @@ impl AsyncRead for Prefixed {
     }
 }
 
-impl AsyncWrite for Prefixed {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

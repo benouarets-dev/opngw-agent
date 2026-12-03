@@ -60,6 +60,10 @@ pub struct Environment {
     pub cert_pem: String,
     pub key_pem: String,
     pub bindings: Vec<Binding>,
+    /// Unix socket of the environment's isolates (opngw ADR-0086), relative to the configuration
+    /// file's directory; the caller is known by the socket. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub socket: String,
 }
 
 /// One binding of an environment.
@@ -105,6 +109,8 @@ pub(crate) struct Served {
 pub(crate) struct State {
     pub(crate) gateway: String,
     pub(crate) by_address: HashMap<IpAddr, Arc<Served>>,
+    /// Environments by their isolates' socket (relative path).
+    pub(crate) by_socket: HashMap<String, Arc<Served>>,
 }
 
 /// Settings of `opngw-agent bindings`.
@@ -134,6 +140,11 @@ pub async fn run(options: Options) -> Result<(), String> {
         "bindings proxy"
     );
     tokio::spawn(reload(options.config.clone(), Arc::clone(&state)));
+    let base = options
+        .config
+        .parent()
+        .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
+    tokio::spawn(sockets(base, Arc::clone(&state)));
     tokio::spawn(accept(http, Arc::clone(&state), Kind::Http));
     accept(postgres, state, Kind::Postgres).await;
     Ok(())
@@ -173,9 +184,18 @@ pub(crate) fn build(config: &Config) -> Result<State, String> {
     }
     let roots = Arc::new(roots);
     let mut by_address = HashMap::new();
+    let mut by_socket = HashMap::new();
     for env in &config.environments {
-        let (address, prefix) = parse_address(&env.address)
-            .ok_or_else(|| format!("invalid address {:?}", env.address))?;
+        // An environment with isolates only has no network on this host, only its socket.
+        let (address, prefix) = if env.address.is_empty() {
+            (IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 32)
+        } else {
+            parse_address(&env.address)
+                .ok_or_else(|| format!("invalid address {:?}", env.address))?
+        };
+        if !env.socket.is_empty() && !socket_path(&env.socket) {
+            return Err(format!("invalid socket {:?}", env.socket));
+        }
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(env.cert_pem.as_bytes())
                 .collect::<Result<_, _>>()
@@ -190,21 +210,146 @@ pub(crate) fn build(config: &Config) -> Result<State, String> {
             .with_custom_certificate_verifier(Arc::new(Gateways::new(Arc::clone(&roots))))
             .with_client_auth_cert(chain, key)
             .map_err(|e| e.to_string())?;
-        by_address.insert(
+        let served = Arc::new(Served {
+            id: format!("{}/{}", env.application, env.environment),
             address,
-            Arc::new(Served {
-                id: format!("{}/{}", env.application, env.environment),
-                address,
-                prefix,
-                tls: Arc::new(tls),
-                bindings: env.bindings.clone(),
-            }),
-        );
+            prefix,
+            tls: Arc::new(tls),
+            bindings: env.bindings.clone(),
+        });
+        if !env.socket.is_empty() {
+            by_socket.insert(env.socket.clone(), Arc::clone(&served));
+        }
+        if !env.address.is_empty() {
+            by_address.insert(address, served);
+        }
     }
     Ok(State {
         gateway: config.gateway.clone(),
         by_address,
+        by_socket,
     })
+}
+
+/// A relative path of plain segments (`sockets/<tenant>/<network>.sock`).
+fn socket_path(path: &str) -> bool {
+    path.len() <= 200
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|e| e == "sock")
+        && path.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
+/// Keeps one Unix listener per environment socket of the configuration (opngw ADR-0086): binds
+/// new ones (readable and writable for the isolate hosts' user), closes and deletes old ones.
+async fn sockets(base: PathBuf, state: Arc<RwLock<Arc<State>>>) {
+    let mut open: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    loop {
+        let wanted: std::collections::BTreeSet<String> = state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_socket
+            .keys()
+            .cloned()
+            .collect();
+        open.retain(|path, task| {
+            let keep = wanted.contains(path) && !task.is_finished();
+            if !keep {
+                task.abort();
+                let _ = std::fs::remove_file(base.join(path));
+            }
+            keep
+        });
+        for path in wanted {
+            if open.contains_key(&path) {
+                continue;
+            }
+            match listen(&base.join(&path)) {
+                Ok(listener) => {
+                    tracing::info!(socket = path, "isolate bindings socket");
+                    let task =
+                        tokio::spawn(accept_socket(listener, path.clone(), Arc::clone(&state)));
+                    open.insert(path, task);
+                }
+                Err(error) => tracing::warn!(socket = path, error, "cannot open the socket"),
+            }
+        }
+        tokio::time::sleep(RELOAD).await;
+    }
+}
+
+fn listen(path: &std::path::Path) -> Result<tokio::net::UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).map_err(|e| e.to_string())?;
+    // The isolate hosts run as another user; the socket's directory is mounted into the
+    // tenant's hosts only.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+        .map_err(|e| e.to_string())?;
+    Ok(listener)
+}
+
+async fn accept_socket(
+    listener: tokio::net::UnixListener,
+    path: String,
+    state: Arc<RwLock<Arc<State>>>,
+) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                tracing::warn!(%error, "accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let current = Arc::clone(
+            &state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let path = path.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_socket(stream, &path, &current).await {
+                tracing::debug!(socket = path, error, "isolate binding connection closed");
+            }
+        });
+    }
+}
+
+/// An isolate's connection: only the SDK endpoint, for the socket's environment.
+async fn serve_socket(
+    mut stream: tokio::net::UnixStream,
+    path: &str,
+    state: &State,
+) -> Result<(), String> {
+    let env = state
+        .by_socket
+        .get(path)
+        .cloned()
+        .ok_or("no environment on this socket")?;
+    let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream))
+        .await
+        .map_err(|_| "no request head in time")??;
+    if !(head.starts_with(H2_PREFACE) || host(&head).as_deref() == Some(RPC_HOST)) {
+        return Err("isolates reach the SDK endpoint only".into());
+    }
+    let caller = crate::bindings_rpc::Caller {
+        gateway: state.gateway.clone(),
+        env,
+    };
+    crate::bindings_rpc::serve(stream, head, Arc::new(caller)).await
 }
 
 /// `10.234.3.2/24` → (address, prefix).
@@ -558,6 +703,78 @@ pub(crate) async fn startup(stream: &mut TcpStream) -> Result<Startup, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An isolate's socket (opngw ADR-0086): the caller is the socket's environment, and only
+    /// the SDK endpoint answers.
+    #[tokio::test]
+    async fn isolates_reach_their_environment_through_its_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let pki = crate::testing::pki();
+        let config = Config {
+            gateway: "127.0.0.1:9".into(),
+            ca_pem: pki.ca_pem.clone(),
+            environments: vec![Environment {
+                application: "a".into(),
+                environment: "production".into(),
+                address: String::new(),
+                cert_pem: pki.environment.0.clone(),
+                key_pem: pki.environment.1.clone(),
+                bindings: vec![Binding {
+                    name: "cache".into(),
+                    kind: "sqlite".into(),
+                    database_id: "d1".into(),
+                    token: "t".into(),
+                    ..Binding::default()
+                }],
+                socket: "sockets/t1/net-a.sock".into(),
+            }],
+        };
+        let state = build(&config).unwrap_or_else(|e| crate::testing::fail(e));
+        assert!(state.by_address.is_empty());
+        let base = std::env::temp_dir().join(format!("opngw-sockets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state = Arc::new(RwLock::new(Arc::new(state)));
+        let task = tokio::spawn(sockets(base.clone(), state));
+        let path = base.join("sockets/t1/net-a.sock");
+        for _ in 0..50 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ask = |request: &'static str| {
+            let path = path.clone();
+            async move {
+                let mut stream = tokio::net::UnixStream::connect(&path)
+                    .await
+                    .unwrap_or_else(|e| crate::testing::fail(e));
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap_or_else(|e| crate::testing::fail(e));
+                let mut out = String::new();
+                let _ = stream.read_to_string(&mut out).await;
+                out
+            }
+        };
+        let listing =
+            ask("GET /v1/bindings HTTP/1.1\r\nhost: opngw-bindings\r\nconnection: close\r\n\r\n")
+                .await;
+        assert!(listing.starts_with("HTTP/1.1 200"), "{listing}");
+        assert!(
+            listing.contains(r#""cache":{"kind":"sqlite"}"#),
+            "{listing}"
+        );
+        // Native protocols and other hosts are not served on a socket.
+        let other = ask("GET / HTTP/1.1\r\nhost: cache\r\nconnection: close\r\n\r\n").await;
+        assert_eq!(other, "");
+        let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o666));
+        task.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn hosts_and_networks() {
