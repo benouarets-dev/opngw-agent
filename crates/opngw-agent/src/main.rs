@@ -15,6 +15,7 @@ mod database;
 mod docker;
 mod pgbackup;
 mod pgjobs;
+mod pgquery;
 mod policy;
 mod reconcile;
 mod run;

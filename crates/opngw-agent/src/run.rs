@@ -207,6 +207,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         updates.clone(),
         options.state_dir.clone(),
     ));
+    tokio::spawn(crate::pgquery::run(
+        channel.clone(),
+        Arc::clone(&token),
+        Docker::new(&options.docker_socket),
+        updates.clone(),
+    ));
 
     let mut client = RunnerClient::new(channel.clone());
     let mut runner = Runner {
