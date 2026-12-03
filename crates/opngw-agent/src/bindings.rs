@@ -387,17 +387,30 @@ async fn serve(
             (binding.name.clone(), head)
         }
         Kind::Postgres => {
-            let (database, head) = tokio::time::timeout(HEAD_TIMEOUT, startup(&mut stream))
+            let start = tokio::time::timeout(HEAD_TIMEOUT, startup(&mut stream))
                 .await
                 .map_err(|_| "no startup message in time")??;
-            let mut candidates = env.bindings.iter().filter(|b| b.kind == "postgres");
-            let all: Vec<&Binding> = candidates.by_ref().collect();
+            if let Some(key) = start.cancel {
+                crate::bindings_pg::cancel(key).await;
+                return Ok(());
+            }
+            let database = start.database.as_deref().or(start.user.as_deref());
+            let all: Vec<&Binding> = env
+                .bindings
+                .iter()
+                .filter(|b| b.kind == "postgres")
+                .collect();
             let binding = all
                 .iter()
-                .find(|b| database.as_deref() == Some(b.database.as_str()))
+                .find(|b| database == Some(b.database.as_str()))
                 .or_else(|| (all.len() == 1).then(|| &all[0]))
                 .ok_or_else(|| format!("{} has no PostgreSQL binding for {database:?}", env.id))?;
-            (binding.name.clone(), head)
+            // Pooled when the proxy knows the roles (ADR-0083); spliced otherwise.
+            if !binding.password.is_empty() {
+                return crate::bindings_pg::serve(stream, &state.gateway, &env, binding, &start)
+                    .await;
+            }
+            (binding.name.clone(), start.raw)
         }
     };
     let mut tls = connect(&state.gateway, &env, &name).await?;
@@ -466,9 +479,20 @@ fn host(head: &[u8]) -> Option<String> {
     })
 }
 
+/// The start of a PostgreSQL client connection.
+#[derive(Debug, Default)]
+pub(crate) struct Startup {
+    pub(crate) database: Option<String>,
+    pub(crate) user: Option<String>,
+    /// The startup (or cancel) message as received.
+    pub(crate) raw: Vec<u8>,
+    /// A cancel request: process id and secret key.
+    pub(crate) cancel: Option<(u32, u32)>,
+}
+
 /// Reads the client's start: declines `SSLRequest` and `GSSENCRequest` (the environment's network
-/// is private and plain) and returns the database of the startup message with its bytes.
-async fn startup(stream: &mut TcpStream) -> Result<(Option<String>, Vec<u8>), String> {
+/// is private and plain) and returns the startup or cancel message.
+pub(crate) async fn startup(stream: &mut TcpStream) -> Result<Startup, String> {
     loop {
         let mut length = [0u8; 4];
         stream
@@ -490,9 +514,18 @@ async fn startup(stream: &mut TcpStream) -> Result<(Option<String>, Vec<u8>), St
                 stream.write_all(b"N").await.map_err(|e| e.to_string())?;
             }
             CANCEL_REQUEST => {
+                if body.len() < 12 {
+                    return Err("invalid cancel request".into());
+                }
                 let mut raw = u32::try_from(length).unwrap_or(0).to_be_bytes().to_vec();
                 raw.extend_from_slice(&body);
-                return Ok((None, raw));
+                let word =
+                    |i: usize| u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                return Ok(Startup {
+                    cancel: Some((word(4), word(8))),
+                    raw,
+                    ..Startup::default()
+                });
             }
             _ => {
                 let mut params = body[4..].split(|b| *b == 0);
@@ -511,7 +544,12 @@ async fn startup(stream: &mut TcpStream) -> Result<(Option<String>, Vec<u8>), St
                 }
                 let mut raw = u32::try_from(length).unwrap_or(0).to_be_bytes().to_vec();
                 raw.extend_from_slice(&body);
-                return Ok((database.or(user), raw));
+                return Ok(Startup {
+                    database,
+                    user,
+                    raw,
+                    cancel: None,
+                });
             }
         }
     }

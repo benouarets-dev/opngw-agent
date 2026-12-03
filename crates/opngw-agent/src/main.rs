@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 mod bindings;
+mod bindings_pg;
 mod bindings_rpc;
 mod bindsync;
 mod build;
@@ -19,6 +20,8 @@ mod reconcile;
 mod run;
 mod storage;
 mod tar;
+#[cfg(test)]
+mod testing;
 
 #[derive(Debug, Parser)]
 #[command(version)]
