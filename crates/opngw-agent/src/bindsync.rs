@@ -99,10 +99,34 @@ pub struct Proxy {
     pub dir: PathBuf,
 }
 
+/// What the bindings sync shares with the reconcile loop.
+#[derive(Debug)]
+pub struct Shared {
+    /// Docker networks of the environments in the binding set: the runner keeps them while an
+    /// environment sleeps (opngw ADR-0085).
+    pub bound: watch::Sender<BTreeSet<String>>,
+    /// The runner created networks: attach the proxy now instead of at the next pass.
+    pub networks_created: Arc<tokio::sync::Notify>,
+}
+
+/// Docker networks of the set's environments.
+fn bound_networks(set: &BindingSet) -> BTreeSet<String> {
+    set.environments
+        .iter()
+        .map(|e| format!("opngw-{}", e.network))
+        .collect()
+}
+
 /// Keeps the binding set current and the proxy attached; runs until the process ends.
-pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Docker, proxy: Proxy) {
+pub async fn run(
+    channel: Channel,
+    token: Arc<RwLock<String>>,
+    docker: Docker,
+    proxy: Proxy,
+    shared: Shared,
+) {
     let (sets, current) = watch::channel::<Option<Arc<BindingSet>>>(None);
-    tokio::spawn(attach(docker, proxy, current));
+    tokio::spawn(attach(docker, proxy, current, shared.networks_created));
     let mut backoff = Duration::from_secs(1);
     loop {
         let Ok(request) = authorized(BindingsRequest {}, &token.read().await) else {
@@ -130,6 +154,7 @@ pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Docker, p
                         environments = set.environments.len(),
                         "binding set received"
                     );
+                    shared.bound.send_replace(bound_networks(&set));
                     let _ = sets.send(Some(Arc::new(set)));
                 }
             }
@@ -155,7 +180,12 @@ pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Docker, p
 
 /// Attaches the proxy to the environments' networks and writes its configuration, after every
 /// new set and every [`TICK`].
-async fn attach(docker: Docker, proxy: Proxy, mut sets: watch::Receiver<Option<Arc<BindingSet>>>) {
+async fn attach(
+    docker: Docker,
+    proxy: Proxy,
+    mut sets: watch::Receiver<Option<Arc<BindingSet>>>,
+    networks_created: Arc<tokio::sync::Notify>,
+) {
     let mut written: Option<Config> = None;
     loop {
         let set = sets.borrow_and_update().clone();
@@ -174,6 +204,7 @@ async fn attach(docker: Docker, proxy: Proxy, mut sets: watch::Receiver<Option<A
         }
         tokio::select! {
             changed = sets.changed() => if changed.is_err() { return },
+            () = networks_created.notified() => {}
             () = tokio::time::sleep(TICK) => {}
         }
     }

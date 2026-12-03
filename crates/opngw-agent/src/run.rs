@@ -38,6 +38,11 @@ const TICK: Duration = Duration::from_secs(10);
 const DRAIN: Duration = Duration::from_secs(30);
 /// How often a PostgreSQL instance that is not ready yet is asked again.
 const POSTGRES_PROBE: Duration = Duration::from_secs(5);
+/// A container that has not passed its readiness check yet is probed this often during its
+/// first [`STARTUP`], and the runner reconciles and reports at this pace meanwhile, so a woken
+/// environment gets traffic within a fraction of a second of being ready (opngw ADR-0085).
+const FAST: Duration = Duration::from_millis(250);
+const STARTUP: Duration = Duration::from_secs(60);
 const ROTATE: Duration = Duration::from_secs(3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -192,12 +197,18 @@ pub async fn run(options: Options) -> Result<(), String> {
         updates.clone(),
         options.state_dir.clone(),
     ));
+    let (bound_tx, bound) = watch::channel(BTreeSet::new());
+    let networks_created = Arc::new(tokio::sync::Notify::new());
     if let Some(proxy) = options.bindings.clone() {
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),
             Docker::new(&options.docker_socket),
             proxy,
+            crate::bindsync::Shared {
+                bound: bound_tx,
+                networks_created: Arc::clone(&networks_created),
+            },
         ));
     }
     tokio::spawn(crate::pgjobs::run(
@@ -228,22 +239,38 @@ pub async fn run(options: Options) -> Result<(), String> {
         control: client.clone(),
         token: Arc::clone(&token),
         proxy: options.bindings.as_ref().map(|p| p.container.clone()),
+        starting: HashMap::new(),
+        bound,
+        networks_created,
     };
+    // The last report sent and when: while containers start, the runner reconciles every
+    // `FAST` but reports only changes (and at least every `TICK`).
+    let mut sent: Option<(RunnerReport, Instant)> = None;
     loop {
         let current = updates.borrow_and_update().clone();
         if let Some(assignment) = current {
             let report = runner.reconcile(&assignment).await;
-            let request = authorized(report, &token.read().await)?;
-            if let Err(status) = client.report(request).await {
-                tracing::warn!(
-                    error = status.message(),
-                    "cannot report to the control plane"
-                );
+            let due = sent
+                .as_ref()
+                .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
+            if due {
+                let request = authorized(report.clone(), &token.read().await)?;
+                match client.report(request).await {
+                    Ok(_) => sent = Some((report, Instant::now())),
+                    Err(status) => {
+                        sent = None;
+                        tracing::warn!(
+                            error = status.message(),
+                            "cannot report to the control plane"
+                        );
+                    }
+                }
             }
         }
+        let pause = if runner.is_starting() { FAST } else { TICK };
         tokio::select! {
             changed = updates.changed() => if changed.is_err() { return Ok(()) },
-            () = tokio::time::sleep(TICK) => {}
+            () = tokio::time::sleep(pause) => {}
         }
     }
 }
@@ -532,6 +559,9 @@ struct Runner {
     health: HashMap<String, Probe>,
     /// Since when each container has been ready.
     ready_since: HashMap<String, Instant>,
+    /// When each running container was first seen running, until it passes its first readiness
+    /// check (or [`STARTUP`] ends).
+    starting: HashMap<String, Instant>,
     /// For secret values at container creation.
     control: RunnerClient<Channel>,
     channel: Channel,
@@ -539,6 +569,34 @@ struct Runner {
     token: Arc<RwLock<String>>,
     /// Container of the bindings proxy, detached from networks before they are removed.
     proxy: Option<String>,
+    /// Networks of environments with bindings: kept while the environment sleeps (opngw
+    /// ADR-0085), so the proxy stays attached.
+    bound: watch::Receiver<BTreeSet<String>>,
+    /// Tells the bindings sync that networks were created.
+    networks_created: Arc<tokio::sync::Notify>,
+}
+
+/// Whether a running container's readiness check is due: every `interval` once it passed, every
+/// [`FAST`] while it starts.
+fn probe_due(probe: Option<&Probe>, starting: bool, interval: Duration) -> bool {
+    probe.is_none_or(|p| {
+        let pace = if starting && !p.ok { FAST } else { interval };
+        p.at.elapsed() >= pace
+    })
+}
+
+/// Networks no assigned workload uses and no environment with bindings needs.
+fn unused_networks(
+    existing: &[String],
+    desired: &[Workload],
+    bound: &BTreeSet<String>,
+) -> Vec<String> {
+    let wanted: BTreeSet<String> = desired.iter().map(reconcile::network_name).collect();
+    existing
+        .iter()
+        .filter(|n| !wanted.contains(*n) && !bound.contains(*n))
+        .cloned()
+        .collect()
 }
 
 /// The managed container's workload, replica and fingerprint from its labels.
@@ -551,6 +609,13 @@ fn identity(container: &Listed) -> Option<(String, u32, String)> {
 }
 
 impl Runner {
+    /// Whether a container is in its first [`STARTUP`] and not ready yet.
+    fn is_starting(&self) -> bool {
+        self.starting
+            .values()
+            .any(|since| since.elapsed() < STARTUP)
+    }
+
     /// One pass: check, plan, act, and build the report.
     async fn reconcile(&mut self, assignment: &Assignment) -> RunnerReport {
         let mut errors: Vec<String> = Vec::new();
@@ -579,9 +644,11 @@ impl Runner {
         };
         self.check_health(&assignment.workloads, &listed).await;
         let observed = self.observe(&assignment.workloads, &listed);
+        let mut created = false;
         for action in reconcile::plan(&assignment.workloads, &frozen, &observed) {
             let result = match &action {
                 Action::Create { workload, replica } => {
+                    created = true;
                     let workload = &assignment.workloads[*workload];
                     let result = self.create(workload, *replica).await;
                     if let Err(error) = &result {
@@ -599,6 +666,10 @@ impl Runner {
                 tracing::warn!(?action, error, "action failed");
                 errors.push(error);
             }
+        }
+        if created {
+            // New networks get the bindings proxy without waiting for its next pass.
+            self.networks_created.notify_one();
         }
         self.remove_unused_networks(&assignment.workloads).await;
         let containers = self.report(&assignment.workloads, failed).await;
@@ -650,7 +721,17 @@ impl Runner {
 
     /// Probes running containers whose readiness check is due.
     async fn check_health(&mut self, desired: &[Workload], listed: &[Listed]) {
+        let now = Instant::now();
+        let running: BTreeSet<&str> = listed
+            .iter()
+            .filter(|c| c.state == "running")
+            .map(|c| c.id.as_str())
+            .collect();
+        self.starting.retain(|id, _| running.contains(id.as_str()));
         for container in listed.iter().filter(|c| c.state == "running") {
+            if !self.health.get(&container.id).is_some_and(|p| p.ok) {
+                self.starting.entry(container.id.clone()).or_insert(now);
+            }
             let Some((id, ..)) = identity(container) else {
                 continue;
             };
@@ -690,17 +771,27 @@ impl Runner {
             let Some(port) = container.published else {
                 continue;
             };
-            let due = self.health.get(&container.id).is_none_or(|p| {
-                p.at.elapsed() >= Duration::from_secs(u64::from(health.interval_seconds))
-            });
-            if !due {
+            let starting = self
+                .starting
+                .get(&container.id)
+                .is_some_and(|since| since.elapsed() < STARTUP);
+            let interval = Duration::from_secs(u64::from(health.interval_seconds));
+            if !probe_due(self.health.get(&container.id), starting, interval) {
                 continue;
             }
             let address = format!("{}:{port}", self.publish);
             let timeout = Duration::from_secs(u64::from(health.timeout_seconds));
+            let timeout = if starting {
+                timeout.min(FAST * 4)
+            } else {
+                timeout
+            };
             let ok = crate::docker::probe(&address, &health.path, timeout)
                 .await
                 .is_ok();
+            if ok {
+                self.starting.remove(&container.id);
+            }
             self.health.insert(
                 container.id.clone(),
                 Probe {
@@ -769,11 +860,11 @@ impl Runner {
     }
 
     async fn remove_unused_networks(&self, desired: &[Workload]) {
-        let wanted: BTreeSet<String> = desired.iter().map(reconcile::network_name).collect();
         let Ok(networks) = self.docker.networks().await else {
             return;
         };
-        for network in networks.iter().filter(|n| !wanted.contains(*n)) {
+        let bound = self.bound.borrow().clone();
+        for network in &unused_networks(&networks, desired, &bound) {
             // The bindings proxy leaves first; the runner attaches it again when needed.
             if let Some(proxy) = &self.proxy {
                 let _ = self.docker.disconnect(network, proxy).await;
@@ -810,6 +901,15 @@ impl Runner {
                     (None, _) => ("running", None),
                     (Some(_), None) => ("starting", None),
                     (Some(_), Some(p)) if p.ok => ("healthy", None),
+                    // Not ready yet in its first minute: still starting, not a problem.
+                    (Some(_), Some(_))
+                        if self
+                            .starting
+                            .get(&c.id)
+                            .is_some_and(|since| since.elapsed() < STARTUP) =>
+                    {
+                        ("starting", None)
+                    }
                     (Some(_), Some(_)) => ("unhealthy", None),
                 },
                 "created" => ("starting", None),
@@ -862,6 +962,46 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_containers_are_probed_fast_until_they_pass() {
+        let interval = Duration::from_secs(10);
+        assert!(probe_due(None, true, interval));
+        assert!(probe_due(None, false, interval));
+        let failed = Probe {
+            at: Instant::now()
+                .checked_sub(FAST * 2)
+                .unwrap_or_else(Instant::now),
+            ok: false,
+        };
+        assert!(probe_due(Some(&failed), true, interval));
+        assert!(!probe_due(Some(&failed), false, interval));
+        let passed = Probe {
+            at: Instant::now()
+                .checked_sub(FAST * 2)
+                .unwrap_or_else(Instant::now),
+            ok: true,
+        };
+        assert!(!probe_due(Some(&passed), true, interval));
+    }
+
+    #[test]
+    fn networks_of_sleeping_environments_with_bindings_stay() {
+        let workload = |network: &str| Workload {
+            network: network.into(),
+            ..Workload::default()
+        };
+        let existing = vec![
+            "opngw-a-production".to_owned(),
+            "opngw-b-preview".to_owned(),
+            "opngw-c-gone".to_owned(),
+        ];
+        let bound: BTreeSet<String> = ["opngw-b-preview".to_owned()].into();
+        assert_eq!(
+            unused_networks(&existing, &[workload("a-production")], &bound),
+            vec!["opngw-c-gone".to_owned()]
+        );
+    }
 
     #[test]
     fn registries_are_allowed_by_repository_prefix() {
