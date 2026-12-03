@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 # workerd for isolate hosts (opngw ADR-0086): its own image, `docker build --target workerd`, so
 # runner images stay small. Release binaries from npm, pinned by version and SHA-256 per arch.
-FROM debian:bookworm-slim AS workerd-download
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS workerd-download
 ARG WORKERD_VERSION=1.20261113.1
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \

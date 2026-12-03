@@ -8,6 +8,7 @@ fn plan(sockets: Option<&str>) -> Plan {
             ("shop-edge".to_owned(), 8100),
             ("shop-web".to_owned(), 8101),
         ]),
+        fingerprints: BTreeMap::new(),
         memory: (64 + 128 + 128) << 20,
         cpu_millis: 200,
         sockets: sockets.map(str::to_owned),
@@ -278,6 +279,52 @@ async fn hosts_run_generations_on_docker() {
         Some(r#"{"greeting":"hey from an isolate","secret":"s3cr3t","db":null}"#)
     );
     let _ = spinning.await;
+
+    // A broken version of one isolate: its generation never starts; it reports the reason, the
+    // tenant's other isolate keeps serving from the running generation.
+    if let Ok(broken) = std::env::var("OPNGW_TEST_BROKEN_BUNDLE_IMAGE") {
+        let mut with_api = desired("hey");
+        with_api.push(Desired {
+            workload: workload("t1", "t1-api", "api"),
+            isolate: isolate.clone(),
+        });
+        hosts.secrets.insert(
+            "t1-api".into(),
+            (
+                "r1".into(),
+                BTreeMap::from([("API_KEY".to_owned(), "s3cr3t".to_owned())]),
+            ),
+        );
+        let good = pass(&mut hosts, &with_api, Duration::from_secs(60), |_| true).await;
+        let api = good[2].clone();
+        // Wait for the drain, so only the generation with both isolates is left.
+        loop {
+            hosts.reconcile(&with_api).await;
+            if docker.labeled(HOST).await.unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut bad = with_api.clone();
+        bad[0].workload.image = broken;
+        let started = Instant::now();
+        let report = loop {
+            let (report, _) = hosts.reconcile(&bad).await;
+            if report[0].state == "failed" {
+                break report;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{report:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert!(report[0].message.contains("SyntaxError"), "{:?}", report[0]);
+        assert_eq!(report[2].state, "healthy");
+        assert_eq!(report[2].address, api.address);
+        assert_eq!(report[2].fingerprint, api.fingerprint);
+        assert_eq!(
+            get(&api.address, "/").await.as_deref(),
+            Some(r#"{"greeting":"api from an isolate","secret":"s3cr3t","db":null}"#)
+        );
+    }
 
     // Nothing assigned: no process at all.
     hosts.reconcile(&[]).await;

@@ -28,6 +28,8 @@ const GROUP: &str = "com.opngw.isolate-group";
 const SPEC: &str = "com.opngw.isolate-spec";
 /// `{"<workload>": <container port>}` of the isolates a generation serves.
 pub const SERVES: &str = "com.opngw.isolates";
+/// `{"<workload>": "<fingerprint>"}`: which version of each isolate a generation runs.
+const FINGERPRINTS: &str = "com.opngw.isolate-fingerprints";
 /// Network of the hosts: the internet, no environment network, no traffic between hosts.
 pub const NETWORK: &str = "opngw-isolates";
 const DEFAULT_MEMORY: u64 = 128 << 20;
@@ -97,6 +99,8 @@ struct Generation {
     state: String,
     /// Workload → host port.
     serves: BTreeMap<String, u16>,
+    /// Workload → the fingerprint of the version it runs.
+    fingerprints: BTreeMap<String, String>,
     health: Option<u16>,
 }
 
@@ -112,6 +116,11 @@ fn generation(c: &HostContainer) -> Option<Generation> {
             .into_iter()
             .filter_map(|(w, port)| Some((w, *c.ports.get(&port)?)))
             .collect(),
+        fingerprints: c
+            .labels
+            .get(FINGERPRINTS)
+            .and_then(|f| serde_json::from_str(f).ok())
+            .unwrap_or_default(),
         health: c.ports.get(&workerd::HEALTH_PORT).copied(),
     })
 }
@@ -126,6 +135,8 @@ struct Health {
     last_ok: Option<Instant>,
     /// Ever answered.
     served: bool,
+    /// The container runs (a stopped one is not waited for).
+    running: bool,
 }
 
 /// A host's files and container settings, ready to create.
@@ -134,6 +145,7 @@ struct Plan {
     spec: String,
     archive: Vec<u8>,
     serves: BTreeMap<String, u16>,
+    fingerprints: BTreeMap<String, String>,
     memory: u64,
     cpu_millis: u32,
     /// Volume subdirectory with the tenant's sockets, if any isolate has bindings.
@@ -189,7 +201,7 @@ impl Hosts {
     /// Whether a generation waits for its first answer (the runner then passes faster).
     #[must_use]
     pub fn is_starting(&self) -> bool {
-        self.health.values().any(|h| !h.served)
+        self.health.values().any(|h| h.running && !h.served)
     }
 
     /// One pass: probe, plan, create and remove generations; the report entries of the isolate
@@ -324,13 +336,15 @@ impl Hosts {
                 ready_since: None,
                 last_ok: None,
                 served: false,
+                running: false,
             });
             let pace = if entry.served && entry.ready_since.is_some() {
                 PROBE
             } else {
                 PROBE_FAST
             };
-            if g.state != "running" {
+            entry.running = g.state == "running";
+            if !entry.running {
                 entry.ready_since = None;
                 continue;
             }
@@ -373,6 +387,7 @@ impl Hosts {
         let mut cpu_millis = 0u32;
         let mut heap = 0u64;
         let mut tenants = BTreeSet::new();
+        let mut fingerprints = BTreeMap::new();
         for d in members {
             let w = &d.workload;
             let prepared = match self.prepare(d).await {
@@ -407,6 +422,7 @@ impl Hosts {
                 Sharing::Tenant => format!("{}.sock", w.network),
                 Sharing::Host => format!("{}/{}.sock", w.tenant, w.network),
             };
+            fingerprints.insert(w.id.clone(), workerd::fingerprint(w, &d.isolate));
             workers.push(workerd::Worker {
                 name: w.id.clone(),
                 port: workerd::FIRST_PORT + index,
@@ -486,6 +502,7 @@ impl Hosts {
             spec,
             archive,
             serves,
+            fingerprints,
             memory,
             cpu_millis,
             sockets,
@@ -703,19 +720,24 @@ impl Hosts {
                 exit_code: None,
                 message,
             };
-            if let Some(message) = failed.get(&w.id) {
+            // The version a ready generation runs; an unchanged isolate keeps serving from it
+            // while a generation with another tenant isolate's broken version fails.
+            let served = serving.map(|g| {
+                let version = g.fingerprints.get(&w.id).cloned().unwrap_or_default();
+                (g.serves[&w.id], version)
+            });
+            let current = served.as_ref().is_some_and(|(_, v)| *v == fingerprint);
+            if let Some(message) = failed.get(&w.id).filter(|_| !current) {
                 out.push(entry(
                     "failed",
                     String::new(),
                     message.chars().take(512).collect(),
                 ));
-            } else if let Some(g) = serving {
-                let port = g.serves[&w.id];
-                out.push(entry(
-                    "healthy",
-                    format!("{}:{port}", self.publish),
-                    String::new(),
-                ));
+            } else if let Some((port, version)) = served {
+                out.push(Container {
+                    fingerprint: version,
+                    ..entry("healthy", format!("{}:{port}", self.publish), String::new())
+                });
             } else {
                 out.push(entry("starting", String::new(), String::new()));
             }
@@ -825,6 +847,7 @@ fn host_config(
             GROUP: group,
             SPEC: plan.spec,
             SERVES: serves,
+            FINGERPRINTS: serde_json::to_string(&plan.fingerprints).unwrap_or_default(),
         },
         "ExposedPorts": exposed,
         "HostConfig": {
