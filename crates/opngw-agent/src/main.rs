@@ -13,6 +13,7 @@ mod bindsync;
 mod build;
 mod database;
 mod docker;
+mod isolates;
 mod pgbackup;
 mod pgjobs;
 mod pgquery;
@@ -23,7 +24,6 @@ mod storage;
 mod tar;
 #[cfg(test)]
 mod testing;
-#[allow(dead_code)] // the isolate host uses it from the next step on (opngw ADR-0086)
 mod workerd;
 
 #[derive(Debug, Parser)]
@@ -201,6 +201,23 @@ struct RunArgs {
         default_value = "/var/lib/opngw-bindings"
     )]
     bindings_dir: PathBuf,
+    /// Docker volume mounted at `--bindings-dir` (shared with the bindings proxy): isolate hosts
+    /// mount its `sockets/<tenant>` directory (opngw ADR-0086).
+    #[arg(long, env = "OPNGW_BINDINGS_VOLUME")]
+    bindings_volume: Option<String>,
+    /// The `opngw-workerd` image pinned by digest; without it the runner takes no isolates
+    /// (opngw ADR-0086).
+    #[arg(long, env = "OPNGW_WORKERD_IMAGE")]
+    workerd_image: Option<String>,
+    /// How tenants share workerd processes: `tenant` (one process per tenant) or `host` (one
+    /// for all, for an installation with one owner).
+    #[arg(
+        long,
+        env = "OPNGW_ISOLATE_SHARING",
+        value_enum,
+        default_value = "tenant"
+    )]
+    isolate_sharing: isolates::Sharing,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -653,6 +670,9 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         buildctl,
         bindings_container,
         bindings_dir,
+        bindings_volume,
+        workerd_image,
+        isolate_sharing,
         pretty,
     } = options;
     init_logging(pretty);
@@ -680,6 +700,15 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         allow_registries,
         registry_auth,
         builder,
+        isolates: isolates::Settings {
+            image: workerd_image,
+            sharing: isolate_sharing,
+            sockets: bindings_volume.map(|volume| isolates::Sockets {
+                volume,
+                subdir: "sockets".into(),
+                local: bindings_dir.join("sockets"),
+            }),
+        },
         bindings: bindings_container.map(|container| bindsync::Proxy {
             container,
             dir: bindings_dir,

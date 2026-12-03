@@ -27,3 +27,23 @@ docker build -t opngw/agent .
 The installer of opngw builds it from a tagged release of this repository; `opngw-agent run`,
 `opngw-agent storage` and `opngw-agent database` are the roles (guide `docs/guides/runners.md` in
 opngw).
+
+### workerd for isolates
+
+```sh
+docker build --target workerd -t opngw/workerd .
+```
+
+Runners host isolate components (opngw ADR-0086) in containers of this image: one workerd
+process per tenant (`--isolate-sharing tenant`, the default) or one for all (`host`). The runner
+takes isolates only with `--workerd-image` (pinned by digest); `--bindings-volume` names the Docker
+volume at `--bindings-dir`, whose `sockets/<tenant>/` the hosts mount read-only for bindings.
+workerd is Apache-2.0 (`NOTICE.workerd`); the Dockerfile pins its release by version and SHA-256.
+
+Tests with real workerd and Docker (skipped without the variables):
+
+```sh
+OPNGW_TEST_WORKERD=/path/to/workerd cargo test workerd_serves_the_generated_config
+OPNGW_TEST_DOCKER_SOCKET=… OPNGW_TEST_WORKERD_IMAGE=… OPNGW_TEST_BUNDLE_IMAGE=… \
+  OPNGW_TEST_PUBLISH=<docker host address> cargo test hosts_run_generations_on_docker
+```

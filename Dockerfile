@@ -35,6 +35,33 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings \
     && cp target/release/opngw-agent /out/
 
+# workerd for isolate hosts (opngw ADR-0086): its own image, `docker build --target workerd`, so
+# runner images stay small. Release binaries from npm, pinned by version and SHA-256 per arch.
+FROM debian:bookworm-slim AS workerd-download
+ARG WORKERD_VERSION=1.20261113.1
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN case "$TARGETARCH" in \
+      amd64) pkg=linux-64; sum=754d8e9f3e21e0bae048ed8dc2f9fe3f3ea25326ac7d8ab24436319812502f19 ;; \
+      arm64) pkg=linux-arm64; sum=4abc6ce84f874005b8fb33017b238f90adbc43093ee65879a8f454e31a53aedc ;; \
+      *) echo "unsupported architecture $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /workerd.tgz \
+       "https://registry.npmjs.org/@cloudflare/workerd-$pkg/-/workerd-$pkg-$WORKERD_VERSION.tgz" \
+    && echo "$sum  /workerd.tgz" | sha256sum -c - \
+    && tar -xzf /workerd.tgz -C / \
+    && install -m 0755 /package/bin/workerd /workerd
+
+FROM ${RUNTIME_IMAGE} AS workerd
+LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw-agent" \
+      org.opencontainers.image.description="workerd (Apache-2.0) for opngw isolate hosts" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=workerd-download /workerd /usr/local/bin/workerd
+COPY NOTICE.workerd /usr/share/doc/workerd/NOTICE
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/workerd"]
+
 FROM ${RUNTIME_IMAGE}
 LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw-agent" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

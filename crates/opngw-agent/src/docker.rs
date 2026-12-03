@@ -984,3 +984,143 @@ impl Docker {
             .map_err(|_| "copying into the container timed out".to_owned())?
     }
 }
+
+/// A container of an isolate host (opngw ADR-0086) with its published ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostContainer {
+    pub id: String,
+    pub labels: BTreeMap<String, String>,
+    pub state: String,
+    /// Container port → host port.
+    pub ports: BTreeMap<u16, u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostRaw {
+    id: String,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    ports: Vec<HostPortRaw>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostPortRaw {
+    private_port: u16,
+    #[serde(default)]
+    public_port: Option<u16>,
+}
+
+impl Docker {
+    /// Containers that carry `label=true`, also stopped ones, with their published ports.
+    pub async fn labeled(&self, label: &str) -> Result<Vec<HostContainer>, String> {
+        let filters = encode(&json!({ "label": [format!("{label}=true")] }).to_string());
+        let bytes = self
+            .expect(
+                Method::GET,
+                &format!("/containers/json?all=1&filters={filters}"),
+                None,
+            )
+            .await?;
+        let raw: Vec<HostRaw> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Ok(raw
+            .into_iter()
+            .map(|c| HostContainer {
+                id: c.id,
+                labels: c.labels.unwrap_or_default(),
+                state: c.state,
+                ports: c
+                    .ports
+                    .iter()
+                    .filter_map(|p| Some((p.private_port, p.public_port?)))
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Removes a container at once (SIGKILL), e.g. a process that no longer answers.
+    pub async fn kill_remove(&self, id: &str) -> Result<(), String> {
+        let (status, bytes) = self
+            .call(
+                Method::DELETE,
+                &format!("/containers/{}?force=1", encode(id)),
+                None,
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(engine_error(status, &bytes))
+        }
+    }
+
+    /// A container's configuration and state (`GET /containers/{id}/json`).
+    #[cfg(test)]
+    pub async fn inspect(&self, id: &str) -> Result<Value, String> {
+        let bytes = self
+            .expect(
+                Method::GET,
+                &format!("/containers/{}/json", encode(id)),
+                None,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    /// A tar archive of `path` in a container (`GET /containers/{id}/archive`), at most `max`
+    /// bytes.
+    pub async fn get_archive(&self, id: &str, path: &str, max: usize) -> Result<Bytes, String> {
+        let (status, bytes) = self
+            .call(
+                Method::GET,
+                &format!("/containers/{}/archive?path={}", encode(id), encode(path)),
+                None,
+                &[],
+                PULL,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(engine_error(status, &bytes));
+        }
+        if bytes.len() > max {
+            return Err(format!("{path} is larger than {} MiB", max >> 20));
+        }
+        Ok(bytes)
+    }
+
+    /// Creates a bridge network without traffic between its containers unless it exists; its
+    /// containers reach the outside world only.
+    pub async fn ensure_isolated_network(&self, name: &str) -> Result<(), String> {
+        let (status, bytes) = self
+            .call(
+                Method::GET,
+                &format!("/networks/{}", encode(name)),
+                None,
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status != StatusCode::NOT_FOUND {
+            return Err(engine_error(status, &bytes));
+        }
+        let body = json!({
+            "Name": name,
+            "Driver": "bridge",
+            "CheckDuplicate": true,
+            "Labels": { MANAGED: "true" },
+            "Options": { "com.docker.network.bridge.enable_icc": "false" },
+        });
+        self.expect(Method::POST, "/networks/create", Some(&body))
+            .await
+            .map(drop)
+    }
+}

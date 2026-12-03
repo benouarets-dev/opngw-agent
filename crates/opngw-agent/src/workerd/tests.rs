@@ -129,6 +129,7 @@ fn worker(name: &str, port: u16, network: &str, bindings: &[(&str, &str)]) -> Wo
             .map(|(n, k)| ((*n).to_owned(), (*k).to_owned()))
             .collect(),
         network: network.into(),
+        socket: format!("{network}.sock"),
     }
 }
 
@@ -139,7 +140,9 @@ fn configs_name_one_service_and_socket_per_isolate() {
             worker("shop-api", 8100, "app-prod", &[("cache", "sqlite")]),
             worker("shop-web", 8101, "app-prod", &[]),
         ],
+        heap_mib: Some(128),
     });
+    assert!(config.contains("v8Flags = [\"--max-old-space-size=128\"]"));
     assert!(config.contains(
         "(name = \"opngw-bindings-app-prod\", external = (address = \"unix:/run/opngw-bindings/app-prod.sock\", http = ()))"
     ));
@@ -158,6 +161,7 @@ fn configs_name_one_service_and_socket_per_isolate() {
     // A host without bindings needs no extension module.
     let plain = render(&Host {
         workers: vec![worker("shop-web", 8101, "app-prod", &[])],
+        heap_mib: None,
     });
     assert!(!plain.contains("extensions"));
 }
@@ -236,6 +240,7 @@ async fn workerd_serves_the_generated_config() {
             worker("edge", edge, "app-prod", &[("cache", "sqlite")]),
             worker("other", other, "app-test", &[]),
         ],
+        heap_mib: Some(64),
     })
     .replace("*:", "127.0.0.1:");
     std::fs::write(dir.join("config.capnp"), config).unwrap();

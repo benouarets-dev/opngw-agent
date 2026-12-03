@@ -65,7 +65,12 @@ pub struct Options {
     pub builder: Option<crate::build::Builder>,
     /// The shared bindings proxy of this host (opngw ADR-0083).
     pub bindings: Option<crate::bindsync::Proxy>,
+    /// workerd hosts for isolate components (opngw ADR-0086).
+    pub isolates: crate::isolates::Settings,
 }
+
+/// Isolate settings by workload id.
+type Isolates = BTreeMap<String, crate::workerd::Isolate>;
 
 /// Verified assignments: the bytes and the parsed form.
 struct Verifier {
@@ -73,11 +78,13 @@ struct Verifier {
 }
 
 impl Verifier {
-    fn open(&self, bytes: &[u8], signature: &[u8]) -> Result<Assignment, String> {
+    /// The verified assignment and the isolate settings of its workloads (opngw ADR-0086).
+    fn open(&self, bytes: &[u8], signature: &[u8]) -> Result<(Assignment, Isolates), String> {
         UnparsedPublicKey::new(&ED25519, &self.key)
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
-        Assignment::from_json(bytes)
+        let (rest, isolates) = crate::workerd::split_assignment(bytes)?;
+        Ok((Assignment::from_json(&rest)?, isolates))
     }
 }
 
@@ -116,7 +123,7 @@ fn persist(dir: &Path, bytes: &[u8], signature: &[u8]) -> Result<(), String> {
     crate::write_secret(&dir.join(ASSIGNMENT_FILE), bytes)
 }
 
-fn load(dir: &Path, verifier: &Verifier) -> Option<Assignment> {
+fn load(dir: &Path, verifier: &Verifier) -> Option<(Assignment, Isolates)> {
     let bytes = std::fs::read(dir.join(ASSIGNMENT_FILE)).ok()?;
     let signature = std::fs::read(dir.join(SIGNATURE_FILE)).ok()?;
     match verifier.open(&bytes, &signature) {
@@ -175,6 +182,11 @@ pub async fn run(options: Options) -> Result<(), String> {
         .connect_lazy();
 
     let stored = load(&options.state_dir, &verifier);
+    let (stored, stored_isolates) = match stored {
+        Some((assignment, isolates)) => (Some(assignment), isolates),
+        None => (None, Isolates::new()),
+    };
+    let (isolates_tx, isolates_rx) = watch::channel(Arc::new(stored_isolates));
     if let Some(assignment) = &stored {
         tracing::info!(
             version = assignment.version,
@@ -188,6 +200,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&verifier),
         options.state_dir.clone(),
         assigned,
+        isolates_tx,
     ));
     spawn_side_tasks(&channel, &token, &options, &auth)?;
     tokio::spawn(crate::pgbackup::run(
@@ -226,7 +239,17 @@ pub async fn run(options: Options) -> Result<(), String> {
     ));
 
     let mut client = RunnerClient::new(channel.clone());
+    let hosts = crate::isolates::Hosts::new(
+        options.isolates,
+        Docker::new(&options.docker_socket),
+        options.publish_address.to_string(),
+        options.state_dir.clone(),
+        auth.clone(),
+        client.clone(),
+        Arc::clone(&token),
+    );
     let mut runner = Runner {
+        hosts,
         channel,
         state_dir: options.state_dir.clone(),
         docker,
@@ -249,7 +272,8 @@ pub async fn run(options: Options) -> Result<(), String> {
     loop {
         let current = updates.borrow_and_update().clone();
         if let Some(assignment) = current {
-            let report = runner.reconcile(&assignment).await;
+            let isolates = isolates_rx.borrow().clone();
+            let report = runner.reconcile(&assignment, &isolates).await;
             let due = sent
                 .as_ref()
                 .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
@@ -282,6 +306,7 @@ async fn watch_assignments(
     verifier: Arc<Verifier>,
     state_dir: PathBuf,
     assigned: watch::Sender<Option<Arc<Assignment>>>,
+    isolates: watch::Sender<Arc<Isolates>>,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -307,7 +332,9 @@ async fn watch_assignments(
                     match stream.message().await {
                         Ok(Some(message)) => {
                             match verifier.open(&message.assignment, &message.signature) {
-                                Ok(assignment) if assignment.version == message.version => {
+                                Ok((assignment, settings))
+                                    if assignment.version == message.version =>
+                                {
                                     if let Err(error) =
                                         persist(&state_dir, &message.assignment, &message.signature)
                                     {
@@ -318,6 +345,7 @@ async fn watch_assignments(
                                         workloads = assignment.workloads.len(),
                                         "new assignment"
                                     );
+                                    isolates.send_replace(Arc::new(settings));
                                     assigned.send_replace(Some(Arc::new(assignment)));
                                 }
                                 Ok(_) => tracing::error!("assignment version mismatch"),
@@ -551,6 +579,8 @@ struct Probe {
 }
 
 struct Runner {
+    /// The isolate hosts (opngw ADR-0086).
+    hosts: crate::isolates::Hosts,
     docker: Docker,
     publish: String,
     subnets: crate::docker::SubnetPool,
@@ -611,14 +641,33 @@ fn identity(container: &Listed) -> Option<(String, u32, String)> {
 impl Runner {
     /// Whether a container is in its first [`STARTUP`] and not ready yet.
     fn is_starting(&self) -> bool {
-        self.starting
-            .values()
-            .any(|since| since.elapsed() < STARTUP)
+        self.hosts.is_starting()
+            || self
+                .starting
+                .values()
+                .any(|since| since.elapsed() < STARTUP)
     }
 
     /// One pass: check, plan, act, and build the report.
-    async fn reconcile(&mut self, assignment: &Assignment) -> RunnerReport {
+    async fn reconcile(&mut self, all: &Assignment, isolates: &Isolates) -> RunnerReport {
         let mut errors: Vec<String> = Vec::new();
+        // Isolates run in workerd hosts, everything else as containers.
+        let (isolate_workloads, containers): (Vec<Workload>, Vec<Workload>) = all
+            .workloads
+            .iter()
+            .cloned()
+            .partition(|w| isolates.contains_key(&w.id));
+        let desired: Vec<crate::isolates::Desired> = isolate_workloads
+            .into_iter()
+            .filter_map(|workload| {
+                let isolate = isolates.get(&workload.id)?.clone();
+                Some(crate::isolates::Desired { workload, isolate })
+            })
+            .collect();
+        let assignment = &Assignment {
+            version: all.version,
+            workloads: containers,
+        };
         let mut failed: BTreeMap<(String, u32), String> = BTreeMap::new();
         let frozen: BTreeSet<String> = assignment
             .workloads
@@ -672,7 +721,10 @@ impl Runner {
             self.networks_created.notify_one();
         }
         self.remove_unused_networks(&assignment.workloads).await;
-        let containers = self.report(&assignment.workloads, failed).await;
+        let mut containers = self.report(&assignment.workloads, failed).await;
+        let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
+        containers.extend(hosted);
+        errors.extend(host_errors);
         let error: String = errors.join("; ").chars().take(1024).collect();
         RunnerReport {
             version: assignment.version,

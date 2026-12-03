@@ -1,0 +1,811 @@
+//! The isolate hosts of a runner (opngw ADR-0086): one workerd process per tenant, run as a
+//! hardened container, with every isolate of the tenant's assigned environments.
+//!
+//! A change to a tenant's isolates (deployment, secret, sleep, wake) makes a new generation: a
+//! new container with the new config. It serves once its health socket answers; the previous
+//! generation stays until the new one has been ready for [`DRAIN`] and is removed then. A
+//! serving generation whose health socket stops answering for [`WATCHDOG`] (a runaway request
+//! blocks workerd's event loop) is replaced.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use opngw_core::workload::{Workload, repository};
+use opngw_proto::runner::runner_client::RunnerClient;
+use opngw_proto::runner::{Container, SecretsRequest};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use tonic::transport::Channel;
+
+use crate::docker::{Docker, HostContainer};
+use crate::workerd::{self, Isolate};
+
+/// Label of every isolate host container.
+pub const HOST: &str = "com.opngw.isolate-host";
+const GROUP: &str = "com.opngw.isolate-group";
+const SPEC: &str = "com.opngw.isolate-spec";
+/// `{"<workload>": <container port>}` of the isolates a generation serves.
+const SERVES: &str = "com.opngw.isolates";
+/// Network of the hosts: the internet, no environment network, no traffic between hosts.
+pub const NETWORK: &str = "opngw-isolates";
+const DEFAULT_MEMORY: u64 = 128 << 20;
+const DEFAULT_CPU_MILLIS: u32 = 100;
+/// Memory of the workerd process itself on top of its isolates.
+const BASE_MEMORY: u64 = 64 << 20;
+const PIDS_LIMIT: i64 = 256;
+const DRAIN: Duration = Duration::from_secs(30);
+const WATCHDOG: Duration = Duration::from_secs(10);
+const PROBE: Duration = Duration::from_secs(2);
+const PROBE_FAST: Duration = Duration::from_millis(250);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The SDK's bindings module (opngw-sdk `dist/workerd-bindings.js`).
+const BINDINGS_JS: &str = include_str!("workerd/opngw-bindings.js");
+
+/// How tenants share workerd processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Sharing {
+    /// One process per tenant: tenants never share a process (the default).
+    #[default]
+    Tenant,
+    /// One process for every tenant: densest, for an installation with one owner.
+    Host,
+}
+
+/// Settings of the runner's isolate hosts.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The `opngw-workerd` image, pinned by digest; without it the runner takes no isolates.
+    pub image: Option<String>,
+    pub sharing: Sharing,
+    /// The bindings proxy's socket directory: the Docker volume and where the runner mounts it.
+    pub sockets: Option<Sockets>,
+}
+
+/// Where the bindings proxy puts one socket per environment, `<tenant>/<network>.sock`.
+#[derive(Debug, Clone)]
+pub struct Sockets {
+    pub volume: String,
+    /// Subdirectory of the volume.
+    pub subdir: String,
+    /// The same directory in the runner's file system.
+    pub local: PathBuf,
+}
+
+/// An isolate workload of the assignment.
+#[derive(Debug, Clone)]
+pub struct Desired {
+    pub workload: Workload,
+    pub isolate: Isolate,
+}
+
+/// The group (process) a tenant's isolates go to.
+fn group(sharing: Sharing, tenant: &str) -> String {
+    match sharing {
+        Sharing::Tenant => tenant.to_owned(),
+        Sharing::Host => "shared".to_owned(),
+    }
+}
+
+/// A generation's container as the runner sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Generation {
+    id: String,
+    group: String,
+    spec: String,
+    state: String,
+    /// Workload → host port.
+    serves: BTreeMap<String, u16>,
+    health: Option<u16>,
+}
+
+fn generation(c: &HostContainer) -> Option<Generation> {
+    let serves: BTreeMap<String, u16> =
+        serde_json::from_str(c.labels.get(SERVES)?).unwrap_or_default();
+    Some(Generation {
+        id: c.id.clone(),
+        group: c.labels.get(GROUP)?.clone(),
+        spec: c.labels.get(SPEC)?.clone(),
+        state: c.state.clone(),
+        serves: serves
+            .into_iter()
+            .filter_map(|(w, port)| Some((w, *c.ports.get(&port)?)))
+            .collect(),
+        health: c.ports.get(&workerd::HEALTH_PORT).copied(),
+    })
+}
+
+/// Health of one generation.
+#[derive(Debug, Clone, Copy)]
+struct Health {
+    checked: Instant,
+    /// Since when it answers (reset when it stops).
+    ready_since: Option<Instant>,
+    /// The last answer; `None` before the first.
+    last_ok: Option<Instant>,
+    /// Ever answered.
+    served: bool,
+}
+
+/// A host's files and container settings, ready to create.
+#[derive(Debug, Clone)]
+struct Plan {
+    spec: String,
+    archive: Vec<u8>,
+    serves: BTreeMap<String, u16>,
+    memory: u64,
+    cpu_millis: u32,
+    /// Volume subdirectory with the tenant's sockets, if any isolate has bindings.
+    sockets: Option<String>,
+}
+
+/// Runs the runner's isolate hosts.
+pub struct Hosts {
+    pub settings: Settings,
+    pub docker: Docker,
+    pub publish: String,
+    pub state_dir: PathBuf,
+    pub auth: BTreeMap<String, Value>,
+    pub control: RunnerClient<Channel>,
+    pub token: Arc<RwLock<String>>,
+    health: HashMap<String, Health>,
+    /// Secret values by workload id and revision.
+    secrets: HashMap<String, (String, BTreeMap<String, String>)>,
+}
+
+impl std::fmt::Debug for Hosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hosts")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hosts {
+    #[must_use]
+    pub fn new(
+        settings: Settings,
+        docker: Docker,
+        publish: String,
+        state_dir: PathBuf,
+        auth: BTreeMap<String, Value>,
+        control: RunnerClient<Channel>,
+        token: Arc<RwLock<String>>,
+    ) -> Self {
+        Self {
+            settings,
+            docker,
+            publish,
+            state_dir,
+            auth,
+            control,
+            token,
+            health: HashMap::new(),
+            secrets: HashMap::new(),
+        }
+    }
+
+    /// Whether a generation waits for its first answer (the runner then passes faster).
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.health.values().any(|h| !h.served)
+    }
+
+    /// One pass: probe, plan, create and remove generations; the report entries of the isolate
+    /// workloads and the errors.
+    pub async fn reconcile(&mut self, desired: &[Desired]) -> (Vec<Container>, Vec<String>) {
+        let mut errors = Vec::new();
+        let listed = match self.docker.labeled(HOST).await {
+            Ok(listed) => listed,
+            Err(error) => return (Vec::new(), vec![error]),
+        };
+        let generations: Vec<Generation> = listed.iter().filter_map(generation).collect();
+        self.probe(&generations).await;
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
+        let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
+        for d in desired {
+            groups
+                .entry(group(self.settings.sharing, &d.workload.tenant))
+                .or_default()
+                .push(d);
+        }
+        let mut current: BTreeMap<String, String> = BTreeMap::new();
+        if !groups.is_empty()
+            && let Err(error) = self.docker.ensure_isolated_network(NETWORK).await
+        {
+            errors.push(error);
+        }
+        for (name, members) in &groups {
+            let plan = match self.plan(name, members, &mut failed).await {
+                Ok(Some(plan)) => plan,
+                Ok(None) => continue,
+                Err(error) => {
+                    for d in members {
+                        failed.entry(d.workload.id.clone()).or_insert(error.clone());
+                    }
+                    continue;
+                }
+            };
+            current.insert(name.clone(), plan.spec.clone());
+            let existing = generations
+                .iter()
+                .find(|g| g.group == *name && g.spec == plan.spec);
+            match existing {
+                None => {
+                    if let Err(error) = self.create(name, &plan).await {
+                        errors.push(format!("isolate host {name}: {error}"));
+                        for workload in plan.serves.keys() {
+                            failed.entry(workload.clone()).or_insert(error.clone());
+                        }
+                    }
+                }
+                Some(g) if g.state != "running" => {
+                    // A generation that served before and stopped (a crash) is replaced; one
+                    // that never answered stays as the failure's evidence until the spec changes.
+                    if self.health.get(&g.id).is_some_and(|h| h.served) {
+                        self.health.remove(&g.id);
+                        let _ = self.docker.remove(&g.id).await;
+                    } else {
+                        let message = self.exit_message(&g.id).await;
+                        for workload in g.serves.keys() {
+                            failed.entry(workload.clone()).or_insert(message.clone());
+                        }
+                    }
+                }
+                Some(g) if self.stalled(&g.id) => {
+                    tracing::warn!(group = name, "isolate host stopped answering; replacing it");
+                    errors.push(format!(
+                        "isolate host {name} stopped answering and was replaced"
+                    ));
+                    self.health.remove(&g.id);
+                    let _ = self.docker.kill_remove(&g.id).await;
+                }
+                Some(_) => {}
+            }
+        }
+        for g in &generations {
+            if self.retire(g, &generations, &current) {
+                self.health.remove(&g.id);
+                if let Err(error) = self.docker.remove(&g.id).await {
+                    errors.push(error);
+                }
+            }
+        }
+        let report = self.report(desired, &generations, &current, &failed);
+        let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
+        self.health.retain(|id, _| present.contains(id.as_str()));
+        (report, errors)
+    }
+
+    fn ready(&self, id: &str) -> bool {
+        self.health.get(id).is_some_and(|h| h.ready_since.is_some())
+    }
+
+    fn stalled(&self, id: &str) -> bool {
+        self.health.get(id).is_some_and(|h| {
+            h.served
+                && h.ready_since.is_none()
+                && h.last_ok.is_some_and(|at| at.elapsed() >= WATCHDOG)
+        })
+    }
+
+    /// Whether a generation goes: its group has no isolates anymore, it is an older one that
+    /// stopped, or the generation of the current spec has been ready for [`DRAIN`].
+    fn retire(
+        &self,
+        g: &Generation,
+        generations: &[Generation],
+        current: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(spec) = current.get(&g.group) else {
+            return true;
+        };
+        if *spec == g.spec {
+            return false;
+        }
+        g.state != "running"
+            || generations.iter().any(|n| {
+                n.group == g.group
+                    && n.spec == *spec
+                    && self
+                        .health
+                        .get(&n.id)
+                        .and_then(|h| h.ready_since)
+                        .is_some_and(|since| since.elapsed() >= DRAIN)
+            })
+    }
+
+    async fn probe(&mut self, generations: &[Generation]) {
+        let now = Instant::now();
+        for g in generations {
+            let entry = self.health.entry(g.id.clone()).or_insert(Health {
+                checked: now.checked_sub(PROBE).unwrap_or(now),
+                ready_since: None,
+                last_ok: None,
+                served: false,
+            });
+            let pace = if entry.served && entry.ready_since.is_some() {
+                PROBE
+            } else {
+                PROBE_FAST
+            };
+            if g.state != "running" {
+                entry.ready_since = None;
+                continue;
+            }
+            if entry.checked.elapsed() < pace {
+                continue;
+            }
+            let Some(port) = g.health else {
+                continue;
+            };
+            let address = format!("{}:{port}", self.publish);
+            let ok = crate::docker::probe(&address, "/", PROBE_TIMEOUT)
+                .await
+                .is_ok();
+            let entry = self.health.get_mut(&g.id).unwrap_or_else(|| unreachable!());
+            entry.checked = Instant::now();
+            if ok {
+                entry.last_ok = Some(Instant::now());
+                entry.ready_since.get_or_insert(Instant::now());
+                entry.served = true;
+            } else {
+                entry.ready_since = None;
+            }
+        }
+    }
+
+    /// The files and settings of a group's next generation; `None` when no isolate of the group
+    /// can run (each one is in `failed`).
+    #[allow(clippy::too_many_lines)] // one host's config, files and limits, in order
+    async fn plan(
+        &mut self,
+        group: &str,
+        members: &[&Desired],
+        failed: &mut BTreeMap<String, String>,
+    ) -> Result<Option<Plan>, String> {
+        let mut members: Vec<&Desired> = members.to_vec();
+        members.sort_by(|a, b| a.workload.id.cmp(&b.workload.id));
+        let mut workers = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut memory = BASE_MEMORY;
+        let mut cpu_millis = 0u32;
+        let mut heap = 0u64;
+        let mut tenants = BTreeSet::new();
+        for d in members {
+            let w = &d.workload;
+            let prepared = match self.prepare(d).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    failed.insert(w.id.clone(), error);
+                    continue;
+                }
+            };
+            let (modules, bundle, text) = prepared;
+            let (text, bindings) = workerd::Worker::environment(&w.env, text);
+            if !bindings.is_empty() && self.settings.sockets.is_none() {
+                failed.insert(
+                    w.id.clone(),
+                    "this runner has no bindings proxy for isolates".into(),
+                );
+                continue;
+            }
+            let index = u16::try_from(workers.len()).map_err(|_| "too many isolates")?;
+            let dir = format!("w/{}", w.id);
+            for (name, data) in bundle {
+                files.push((format!("{dir}/{name}"), data));
+            }
+            let bytes = w.memory_bytes.unwrap_or(DEFAULT_MEMORY);
+            memory += bytes;
+            heap = heap.max(bytes >> 20);
+            cpu_millis = cpu_millis.saturating_add(w.cpu_millis.unwrap_or(DEFAULT_CPU_MILLIS));
+            if !bindings.is_empty() {
+                tenants.insert(w.tenant.clone());
+            }
+            let socket = match self.settings.sharing {
+                Sharing::Tenant => format!("{}.sock", w.network),
+                Sharing::Host => format!("{}/{}.sock", w.tenant, w.network),
+            };
+            workers.push(workerd::Worker {
+                name: w.id.clone(),
+                port: workerd::FIRST_PORT + index,
+                dir,
+                modules,
+                isolate: d.isolate.clone(),
+                text,
+                bindings,
+                network: w.network.clone(),
+                socket,
+            });
+        }
+        if workers.is_empty() {
+            return Ok(None);
+        }
+        let host = workerd::Host {
+            workers,
+            heap_mib: Some(heap.max(16)),
+        };
+        let config = workerd::render(&host);
+        let mut writer = crate::tar::Writer::new(Vec::new());
+        writer.directory("opngw-workerd/")?;
+        writer.bytes("opngw-workerd/config.capnp", config.as_bytes())?;
+        if !tenants.is_empty() {
+            writer.bytes(
+                &format!("opngw-workerd/{}", workerd::BINDINGS_FILE),
+                BINDINGS_JS.as_bytes(),
+            )?;
+        }
+        let mut dirs = BTreeSet::new();
+        for (path, _) in &files {
+            let mut prefix = String::new();
+            for part in path
+                .split('/')
+                .rev()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                prefix = if prefix.is_empty() {
+                    part.to_owned()
+                } else {
+                    format!("{prefix}/{part}")
+                };
+                if dirs.insert(prefix.clone()) {
+                    writer.directory(&format!("opngw-workerd/{prefix}/"))?;
+                }
+            }
+        }
+        for (path, data) in &files {
+            writer.bytes(&format!("opngw-workerd/{path}"), data)?;
+        }
+        let archive = writer.finish()?;
+        let sockets = match (self.settings.sharing, tenants.is_empty()) {
+            (_, true) => None,
+            (Sharing::Tenant, false) => Some(group.to_owned()),
+            (Sharing::Host, false) => Some(String::new()),
+        };
+        let serves = host
+            .workers
+            .iter()
+            .map(|w| (w.name.clone(), w.port))
+            .collect();
+        let shape = json!({
+            "image": self.settings.image,
+            "memory": memory,
+            "cpu": cpu_millis,
+            "sockets": sockets,
+            "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
+        });
+        let spec = workerd::hex(
+            ring::digest::digest(&ring::digest::SHA256, shape.to_string().as_bytes()).as_ref(),
+        )[..16]
+            .to_owned();
+        Ok(Some(Plan {
+            spec,
+            archive,
+            serves,
+            memory,
+            cpu_millis,
+            sockets,
+        }))
+    }
+
+    /// Modules, files and secret values of one isolate.
+    async fn prepare(
+        &mut self,
+        d: &Desired,
+    ) -> Result<
+        (
+            Vec<workerd::Module>,
+            Vec<(String, Vec<u8>)>,
+            BTreeMap<String, String>,
+        ),
+        String,
+    > {
+        d.isolate.check()?;
+        let dir = self.bundle(&d.workload.image).await?;
+        let modules = workerd::modules(&dir, &d.isolate.main)?;
+        let files = modules
+            .iter()
+            .map(|m| {
+                std::fs::read(dir.join(&m.name))
+                    .map(|data| (m.name.clone(), data))
+                    .map_err(|e| format!("bundle: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let secrets = self.secret_values(&d.workload).await?;
+        Ok((modules, files, secrets))
+    }
+
+    async fn secret_values(&mut self, w: &Workload) -> Result<BTreeMap<String, String>, String> {
+        if w.secrets.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if let Some((revision, values)) = self.secrets.get(&w.id)
+            && *revision == w.secret_revision
+        {
+            return Ok(values.clone());
+        }
+        let request = crate::run::authorized(
+            SecretsRequest {
+                workload: w.id.clone(),
+            },
+            &self.token.read().await,
+        )?;
+        let values: BTreeMap<String, String> = self
+            .control
+            .clone()
+            .secrets(request)
+            .await
+            .map_err(|status| format!("secrets: {}", status.message()))?
+            .into_inner()
+            .values
+            .into_iter()
+            .collect();
+        self.secrets
+            .insert(w.id.clone(), (w.secret_revision.clone(), values.clone()));
+        Ok(values)
+    }
+
+    /// The bundle of an image: `/worker` copied out once into the state directory.
+    async fn bundle(&self, image: &str) -> Result<PathBuf, String> {
+        // `name@sha256:…` (assignments) or an image id `sha256:…`.
+        let digest = image
+            .rsplit_once("sha256:")
+            .map(|(_, d)| d.to_owned())
+            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("the bundle image is not pinned by digest")?;
+        let dir = self.state_dir.join("bundles").join(&digest);
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        if !self.docker.has_image(image).await? {
+            let registry = repository(image)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let auth = self.auth.get(&registry).map(|login| {
+                json!({
+                    "username": login["username"],
+                    "password": login["password"],
+                    "serveraddress": registry,
+                })
+            });
+            tracing::info!(image, "pulling an isolate bundle");
+            self.docker.pull(image, auth.as_ref()).await?;
+        }
+        // Created, never started: the image may have no command at all.
+        let id = self
+            .docker
+            .create(
+                &format!("opngw-bundle-{}", &digest[..16]),
+                &json!({
+                    "Image": image,
+                    "Entrypoint": ["/opngw-never-runs"],
+                    "Labels": { "com.opngw.bundle": "true" },
+                    "NetworkDisabled": true,
+                }),
+            )
+            .await?;
+        let archive = self
+            .docker
+            .get_archive(
+                &id,
+                "/worker",
+                usize::try_from(workerd::MAX_BYTES).unwrap_or(usize::MAX) + (16 << 20),
+            )
+            .await;
+        let _ = self.docker.remove(&id).await;
+        let archive = archive.map_err(|e| format!("the bundle image has no /worker: {e}"))?;
+        let files = crate::tar::files(&archive, workerd::MAX_FILES, workerd::MAX_BYTES)?;
+        let partial = self
+            .state_dir
+            .join("bundles")
+            .join(format!(".{digest}.partial"));
+        let _ = std::fs::remove_dir_all(&partial);
+        for (name, data) in files {
+            let path = partial.join(&name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, data).map_err(|e| e.to_string())?;
+        }
+        std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+        std::fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    async fn create(&self, group: &str, plan: &Plan) -> Result<(), String> {
+        let image = self
+            .settings
+            .image
+            .as_deref()
+            .ok_or("this runner has no workerd image (--workerd-image)")?;
+        if !self.docker.has_image(image).await? {
+            tracing::info!(image, "pulling workerd");
+            self.docker.pull(image, None).await?;
+        }
+        if let (Some(subdir), Some(sockets)) = (&plan.sockets, &self.settings.sockets)
+            && !subdir.is_empty()
+        {
+            std::fs::create_dir_all(sockets.local.join(subdir)).map_err(|e| e.to_string())?;
+        }
+        let config = host_config(
+            group,
+            plan,
+            image,
+            &self.publish,
+            self.settings.sockets.as_ref(),
+        );
+        let name = format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]);
+        let id = self.docker.create(&name, &config).await?;
+        let archive = self.state_dir.join(format!(".isolates-{}.tar", plan.spec));
+        std::fs::write(&archive, &plan.archive).map_err(|e| e.to_string())?;
+        let copied = self.docker.put_archive(&id, "/etc", &archive).await;
+        let _ = std::fs::remove_file(&archive);
+        if let Err(error) = copied {
+            let _ = self.docker.remove(&id).await;
+            return Err(error);
+        }
+        self.docker.start(&id).await?;
+        tracing::info!(
+            group,
+            spec = plan.spec,
+            isolates = plan.serves.len(),
+            "isolate host started"
+        );
+        Ok(())
+    }
+
+    async fn exit_message(&self, id: &str) -> String {
+        let lines = self.docker.logs(id, 5).await.unwrap_or_default();
+        let last = lines
+            .iter()
+            .rev()
+            .map(|l| l.text.trim().to_owned())
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        format!(
+            "the isolate host stopped: {}",
+            last.chars().take(400).collect::<String>()
+        )
+    }
+
+    /// One entry per isolate workload: the serving generation's address once ready, else its
+    /// state.
+    fn report(
+        &self,
+        desired: &[Desired],
+        generations: &[Generation],
+        current: &BTreeMap<String, String>,
+        failed: &BTreeMap<String, String>,
+    ) -> Vec<Container> {
+        let mut out = Vec::with_capacity(desired.len());
+        for d in desired {
+            let w = &d.workload;
+            let fingerprint = workerd::fingerprint(w, &d.isolate);
+            let name = group(self.settings.sharing, &w.tenant);
+            let spec = current.get(&name);
+            // The current generation once it answers, else an older ready one that has it.
+            let serving = generations
+                .iter()
+                .filter(|g| g.group == name && g.serves.contains_key(&w.id) && self.ready(&g.id))
+                .max_by_key(|g| Some(&g.spec) == spec);
+            let entry = |state: &str, address: String, message: String| Container {
+                workload: w.id.clone(),
+                replica: 0,
+                state: state.to_owned(),
+                fingerprint: fingerprint.clone(),
+                address,
+                exit_code: None,
+                message,
+            };
+            if let Some(message) = failed.get(&w.id) {
+                out.push(entry(
+                    "failed",
+                    String::new(),
+                    message.chars().take(512).collect(),
+                ));
+            } else if let Some(g) = serving {
+                let port = g.serves[&w.id];
+                out.push(entry(
+                    "healthy",
+                    format!("{}:{port}", self.publish),
+                    String::new(),
+                ));
+            } else {
+                out.push(entry("starting", String::new(), String::new()));
+            }
+        }
+        out
+    }
+}
+
+/// The first 12 characters of a group (a tenant id), for container names.
+fn short(group: &str) -> String {
+    group
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect()
+}
+
+/// The container of a generation: workerd as nobody without capabilities, its own network,
+/// limits for the sum of its isolates, the sockets of its tenant read-only.
+fn host_config(
+    group: &str,
+    plan: &Plan,
+    image: &str,
+    publish: &str,
+    sockets: Option<&Sockets>,
+) -> Value {
+    let mut ports: Vec<u16> = plan.serves.values().copied().collect();
+    ports.push(workerd::HEALTH_PORT);
+    let exposed: serde_json::Map<String, Value> = ports
+        .iter()
+        .map(|p| (format!("{p}/tcp"), json!({})))
+        .collect();
+    let bindings: serde_json::Map<String, Value> = ports
+        .iter()
+        .map(|p| {
+            (
+                format!("{p}/tcp"),
+                json!([{ "HostIp": publish, "HostPort": "" }]),
+            )
+        })
+        .collect();
+    let mut mounts = Vec::new();
+    if let (Some(subdir), Some(sockets)) = (&plan.sockets, sockets) {
+        let path = [sockets.subdir.as_str(), subdir.as_str()]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut mount = json!({
+            "Type": "volume",
+            "Source": sockets.volume,
+            "Target": workerd::SOCKETS_DIR,
+            "ReadOnly": true,
+        });
+        if !path.is_empty() {
+            mount["VolumeOptions"] = json!({ "Subpath": path });
+        }
+        mounts.push(mount);
+    }
+    let serves = serde_json::to_string(&plan.serves).unwrap_or_default();
+    json!({
+        "Image": image,
+        "Entrypoint": ["/usr/local/bin/workerd"],
+        "Cmd": ["serve", format!("{}/config.capnp", workerd::CONFIG_DIR)],
+        "User": "65534:65534",
+        "WorkingDir": "/",
+        "Labels": {
+            HOST: "true",
+            GROUP: group,
+            SPEC: plan.spec,
+            SERVES: serves,
+        },
+        "ExposedPorts": exposed,
+        "HostConfig": {
+            "PortBindings": bindings,
+            "NetworkMode": NETWORK,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"],
+            "PidsLimit": PIDS_LIMIT,
+            "Memory": plan.memory,
+            "MemorySwap": plan.memory,
+            "NanoCpus": u64::from(plan.cpu_millis) * 1_000_000,
+            "Tmpfs": { "/tmp": "size=16m,mode=1777" },
+            "Mounts": mounts,
+            "RestartPolicy": { "Name": "no" },
+            "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "3" } },
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests;

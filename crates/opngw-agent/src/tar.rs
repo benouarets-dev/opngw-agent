@@ -1,5 +1,6 @@
 //! A minimal tar writer (ustar, regular files and directories) for files the runner copies into
-//! a container through the Docker API (`PUT /containers/{id}/archive`).
+//! a container through the Docker API (`PUT /containers/{id}/archive`), and a reader for the
+//! archives it copies out (`GET /containers/{id}/archive`).
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -90,9 +91,167 @@ impl<W: Write> Writer<W> {
     }
 }
 
+/// Reads an octal (or base-256) number field.
+fn number(field: &[u8]) -> Result<u64, String> {
+    if field.first().is_some_and(|b| b & 0x80 != 0) {
+        let mut value = 0u64;
+        for b in &field[1..] {
+            value = value
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(u64::from(*b)))
+                .ok_or("tar number too large")?;
+        }
+        return Ok(value);
+    }
+    let text: String = field
+        .iter()
+        .take_while(|b| **b != 0)
+        .map(|b| char::from(*b))
+        .collect();
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8).map_err(|_| format!("invalid tar number {text:?}"))
+}
+
+fn text(field: &[u8]) -> String {
+    String::from_utf8_lossy(field.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
+}
+
+/// The `path` record of a PAX extended header.
+fn pax_path(data: &[u8]) -> Option<String> {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|b| *b == b' ')?;
+        let length: usize = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+        let record = rest.get(space + 1..length)?;
+        if let Some(path) = record.strip_prefix(b"path=") {
+            return Some(
+                String::from_utf8_lossy(path.strip_suffix(b"\n").unwrap_or(path)).into_owned(),
+            );
+        }
+        rest = rest.get(length..)?;
+    }
+    None
+}
+
+/// Regular files of an archive, by path with the first component (the archived directory's own
+/// name) removed. Directories are implied; links and devices are refused, as are paths that
+/// leave the archive and more than `max_files` files or `max_bytes` bytes.
+pub fn files(
+    archive: &[u8],
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut at = 0usize;
+    let mut long_name: Option<String> = None;
+    while at + BLOCK <= archive.len() {
+        let h = &archive[at..at + BLOCK];
+        if h.iter().all(|b| *b == 0) {
+            break;
+        }
+        let size = number(&h[124..136])?;
+        let kind = h[156];
+        let start = at + BLOCK;
+        let length = usize::try_from(size).map_err(|_| "tar entry too large")?;
+        let end = start
+            .checked_add(length)
+            .filter(|end| *end <= archive.len())
+            .ok_or("truncated tar archive")?;
+        let data = &archive[start..end];
+        at = start + length.div_ceil(BLOCK) * BLOCK;
+        let mut name = text(&h[0..100]);
+        if &h[257..262] == b"ustar" {
+            let prefix = text(&h[345..500]);
+            if !prefix.is_empty() {
+                name = format!("{prefix}/{name}");
+            }
+        }
+        if let Some(long) = long_name.take() {
+            name = long;
+        }
+        match kind {
+            b'x' => {
+                long_name = pax_path(data);
+                continue;
+            }
+            b'L' => {
+                long_name = Some(text(data));
+                continue;
+            }
+            b'g' | b'5' => continue,
+            b'0' | 0 => {}
+            _ => return Err(format!("tar entry {name:?} is not a regular file")),
+        }
+        let relative = name
+            .trim_start_matches("./")
+            .split_once('/')
+            .map_or_else(String::new, |(_, rest)| {
+                rest.trim_end_matches('/').to_owned()
+            });
+        if relative.is_empty()
+            || relative.starts_with('/')
+            || relative
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(format!("tar entry {name:?} has an unusable path"));
+        }
+        total += size;
+        if out.len() >= max_files || total > max_bytes {
+            return Err(format!(
+                "more than {max_files} files or {} MiB",
+                max_bytes >> 20
+            ));
+        }
+        out.push((relative, data.to_vec()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archives_are_read_back_without_their_top_directory() {
+        let mut writer = Writer::new(Vec::new());
+        writer.directory("worker/").unwrap();
+        writer
+            .bytes("worker/index.js", b"export default {}")
+            .unwrap();
+        writer.directory("worker/lib/").unwrap();
+        writer
+            .bytes("worker/lib/a.wasm", &[0, 97, 115, 109])
+            .unwrap();
+        let archive = writer.finish().unwrap();
+        let found = files(&archive, 10, 1 << 20).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                ("index.js".to_owned(), b"export default {}".to_vec()),
+                ("lib/a.wasm".to_owned(), vec![0, 97, 115, 109]),
+            ]
+        );
+        assert!(files(&archive, 1, 1 << 20).is_err());
+        assert!(files(&archive, 10, 4).is_err());
+        let mut writer = Writer::new(Vec::new());
+        writer.bytes("worker/../escape.js", b"x").unwrap();
+        assert!(files(&writer.finish().unwrap(), 10, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn pax_paths_name_the_next_entry() {
+        let record = "path=worker/a/very/long/name.js\n";
+        let line = format!("{} {record}", record.len() + 3);
+        assert_eq!(
+            pax_path(line.as_bytes()).as_deref(),
+            Some("worker/a/very/long/name.js")
+        );
+    }
 
     #[test]
     fn large_sizes_use_base_256() {
