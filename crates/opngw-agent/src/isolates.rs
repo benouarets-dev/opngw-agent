@@ -27,7 +27,7 @@ pub const HOST: &str = "com.opngw.isolate-host";
 const GROUP: &str = "com.opngw.isolate-group";
 const SPEC: &str = "com.opngw.isolate-spec";
 /// `{"<workload>": <container port>}` of the isolates a generation serves.
-const SERVES: &str = "com.opngw.isolates";
+pub const SERVES: &str = "com.opngw.isolates";
 /// Network of the hosts: the internet, no environment network, no traffic between hosts.
 pub const NETWORK: &str = "opngw-isolates";
 const DEFAULT_MEMORY: u64 = 128 << 20;
@@ -722,6 +722,43 @@ impl Hosts {
         }
         out
     }
+}
+
+/// The log lines of an isolate workload from the hosts that serve it (opngw ADR-0086).
+pub async fn logs(
+    docker: &Docker,
+    workload: &str,
+    tail: u32,
+) -> Result<Vec<opngw_proto::runner::LogLine>, String> {
+    let mut lines = Vec::new();
+    for host in docker.labeled(HOST).await? {
+        let serves: BTreeMap<String, u16> = host
+            .labels
+            .get(SERVES)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        if !serves.contains_key(workload) {
+            continue;
+        }
+        // The host's log holds every isolate's lines (and workerd's own): read more.
+        for entry in docker
+            .logs(&host.id, tail.saturating_mul(4).min(4000))
+            .await?
+        {
+            if let Some((error, text)) = workerd::log_line(&entry.text, workload) {
+                lines.push(opngw_proto::runner::LogLine {
+                    replica: 0,
+                    stream: if error { "stderr" } else { "stdout" }.to_owned(),
+                    time: entry.time,
+                    text,
+                });
+            }
+        }
+    }
+    let skip = lines
+        .len()
+        .saturating_sub(usize::try_from(tail).unwrap_or(usize::MAX));
+    Ok(lines.split_off(skip))
 }
 
 /// The first 12 characters of a group (a tenant id), for container names.

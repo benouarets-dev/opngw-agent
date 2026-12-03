@@ -213,6 +213,17 @@ async fn hosts_run_generations_on_docker() {
         get(&first[1].address, "/").await.as_deref(),
         Some(r#"{"greeting":"hallo from an isolate","secret":"s3cr3t","db":null}"#)
     );
+    // The isolate's console.log, attributed by the tail worker (the bundle logs each request).
+    let mut logged = Vec::new();
+    for _ in 0..20 {
+        logged = logs(&docker, "t1-edge", 10).await.unwrap();
+        if !logged.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(logged.first().map(|l| l.text.as_str()), Some("request /"));
+    assert_eq!(logs(&docker, "t9-none", 10).await.unwrap(), Vec::new());
     let listed = docker.labeled(HOST).await.unwrap();
     assert_eq!(listed.len(), 2, "one process per tenant");
     for c in &listed {

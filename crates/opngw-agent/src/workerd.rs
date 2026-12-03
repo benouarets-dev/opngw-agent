@@ -339,6 +339,13 @@ fn bindings_service(network: &str) -> String {
     format!("opngw-bindings-{network}")
 }
 
+/// Tail worker of every isolate: writes its logs and exceptions as JSON lines named after the
+/// isolate (`ctx.props.worker`), so the runner can attribute them; workerd's own structured log
+/// lines don't name the worker.
+const TAIL_WORKER: &str = "export default { tail(events, env, ctx) { const worker = ctx.props?.worker ?? null; for (const e of events) { for (const l of e.logs ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: l.level, message: l.message })); for (const x of e.exceptions ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: \"error\", message: `${x.name}: ${x.message}` })) } } }";
+/// Name of the tail service.
+pub const TAIL_SERVICE: &str = "opngw-tail";
+
 const HEALTH_WORKER: &str = "export default { fetch() { return new Response(\"ok\") } }";
 
 /// The host's config. Every worker reaches the internet's public addresses only (no private
@@ -351,6 +358,12 @@ pub fn render(host: &Host) -> String {
             "(name = \"opngw-health\", worker = (modules = [(name = \"health.js\", esModule = {})], compatibilityDate = {}))",
             quote(HEALTH_WORKER),
             quote(OLDEST_DATE)
+        ),
+        format!(
+            "(name = {}, worker = (modules = [(name = \"tail.js\", esModule = {})], compatibilityDate = {}))",
+            quote(TAIL_SERVICE),
+            quote(TAIL_WORKER),
+            quote(WORKERD_DATE)
         ),
     ];
     let mut networks: Vec<(&str, &str)> = host
@@ -406,12 +419,14 @@ pub fn render(host: &Host) -> String {
             .map(|f| quote(f))
             .collect();
         services.push(format!(
-            "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\"))",
+            "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", tails = [(name = {}, props = (json = {}))]))",
             quote(&worker.name),
             modules.join(", "),
             quote(&worker.isolate.compatibility_date),
             flags.join(", "),
-            bindings.join(", ")
+            bindings.join(", "),
+            quote(TAIL_SERVICE),
+            quote(&serde_json::json!({ "worker": worker.name }).to_string())
         ));
         sockets.push(format!(
             "(name = {}, address = \"*:{}\", http = (), service = {})",
@@ -468,6 +483,33 @@ pub fn hex(bytes: &[u8]) -> String {
             let _ = write!(out, "{b:02x}");
             out
         })
+}
+
+/// One log line of an isolate, from the host's stdout: the tail worker's JSON for `workload`.
+#[must_use]
+pub fn log_line(line: &str, workload: &str) -> Option<(bool, String)> {
+    let outer: Value = serde_json::from_str(line.trim()).ok()?;
+    let inner: Value = serde_json::from_str(outer.get("message")?.as_str()?).ok()?;
+    if inner.get("opngw_worker")?.as_str()? != workload {
+        return None;
+    }
+    let error = matches!(
+        inner.get("level").and_then(Value::as_str),
+        Some("error" | "warn")
+    );
+    let text = match inner.get("message")? {
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    Some((error, text))
 }
 
 #[cfg(test)]

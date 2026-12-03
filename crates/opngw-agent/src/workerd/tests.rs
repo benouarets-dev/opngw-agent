@@ -109,6 +109,26 @@ fn variables_become_text_and_the_description_becomes_bindings() {
 }
 
 #[test]
+fn log_lines_are_attributed_by_the_tail_worker() {
+    let line = r#"{"timestamp":1,"level":"log","message":"{\"opngw_worker\":\"shop-edge\",\"level\":\"log\",\"message\":[\"hello\",42,{\"a\":1}]}"}"#;
+    assert_eq!(
+        log_line(line, "shop-edge"),
+        Some((false, r#"hello 42 {"a":1}"#.to_owned()))
+    );
+    assert_eq!(log_line(line, "other"), None);
+    let error = r#"{"level":"log","message":"{\"opngw_worker\":\"shop-edge\",\"level\":\"error\",\"message\":\"Error: boom\"}"}"#;
+    assert_eq!(
+        log_line(error, "shop-edge"),
+        Some((true, "Error: boom".to_owned()))
+    );
+    // The isolate's own unattributed line is skipped.
+    assert_eq!(
+        log_line(r#"{"level":"log","message":"hello 42"}"#, "shop-edge"),
+        None
+    );
+}
+
+#[test]
 fn text_is_quoted_for_capnp() {
     assert_eq!(quote("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\x01é\"");
 }

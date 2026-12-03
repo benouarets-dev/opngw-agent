@@ -459,6 +459,13 @@ async fn log_answer(docker: &Docker, query: LogQuery) -> LogAnswer {
             Err(error) => tracing::warn!(error, "cannot read container logs"),
         }
     }
+    if lines.is_empty() {
+        // An isolate: its lines are in the hosts' logs (opngw ADR-0086).
+        match crate::isolates::logs(docker, &query.workload, query.tail.min(1000)).await {
+            Ok(isolate) => lines = isolate,
+            Err(error) => tracing::warn!(error, "cannot read isolate logs"),
+        }
+    }
     LogAnswer {
         id: query.id,
         lines,
