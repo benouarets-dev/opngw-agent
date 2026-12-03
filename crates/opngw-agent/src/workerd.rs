@@ -1,0 +1,436 @@
+//! Isolates in workerd (opngw ADR-0086): the isolate settings of a workload, the modules of a
+//! bundle and the Cap'n Proto config of an isolate host (one workerd process per tenant).
+//!
+//! The settings are defined here until the opngw dependency is moved to a tag whose workloads
+//! carry them; [`split_assignment`] takes them out of the assignment so the older core parses
+//! the rest.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Newest compatibility date the pinned workerd release supports (its release date).
+pub const WORKERD_DATE: &str = "2026-11-13";
+/// Oldest compatibility date workerd knows.
+const OLDEST_DATE: &str = "2021-11-03";
+/// Most files and bytes of one bundle.
+pub const MAX_FILES: usize = 1000;
+pub const MAX_BYTES: u64 = 64 << 20;
+const MAX_FLAGS: usize = 32;
+/// Where a host's config and modules live in its container.
+pub const CONFIG_DIR: &str = "/etc/opngw-workerd";
+/// Where the bindings proxy's per-environment sockets are mounted in a host container.
+pub const SOCKETS_DIR: &str = "/run/opngw-bindings";
+/// Container port of a host's health socket; isolates listen from [`FIRST_PORT`] upwards.
+pub const HEALTH_PORT: u16 = 8080;
+pub const FIRST_PORT: u16 = 8100;
+/// Internal module that turns a binding's socket into the SDK's object (wrapped bindings).
+pub const BINDINGS_MODULE: &str = "opngw:bindings";
+/// File name of that module next to the config.
+pub const BINDINGS_FILE: &str = "opngw-bindings.js";
+/// `OPNGW_` variables an isolate gets as text; the SDK reads them with `createEnv({ vars: env })`.
+const PASSED: [&str; 2] = ["OPNGW_BINDINGS", "OPNGW_BINDINGS_URL"];
+
+/// How an isolate runs (the manifest's `isolate` block).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Isolate {
+    /// Main module, relative to the bundle's root.
+    pub main: String,
+    pub compatibility_date: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility_flags: Vec<String>,
+}
+
+impl Isolate {
+    /// Checks the settings against what this runner's workerd accepts.
+    ///
+    /// # Errors
+    ///
+    /// The first problem.
+    pub fn check(&self) -> Result<(), String> {
+        if !module_path(&self.main)
+            || !Path::new(&self.main)
+                .extension()
+                .is_some_and(|e| e == "js" || e == "mjs")
+        {
+            return Err(format!(
+                "main module {:?} is not a .js or .mjs path",
+                self.main
+            ));
+        }
+        if !date(&self.compatibility_date) || self.compatibility_date.as_str() < OLDEST_DATE {
+            return Err(format!(
+                "compatibility date {:?} is not a date",
+                self.compatibility_date
+            ));
+        }
+        if self.compatibility_date.as_str() > WORKERD_DATE {
+            return Err(format!(
+                "compatibility date {} is newer than this runner's workerd ({WORKERD_DATE})",
+                self.compatibility_date
+            ));
+        }
+        if self.compatibility_flags.len() > MAX_FLAGS
+            || !self.compatibility_flags.iter().all(|f| {
+                !f.is_empty()
+                    && f.len() <= 64
+                    && f.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        {
+            return Err("invalid compatibility flags".into());
+        }
+        Ok(())
+    }
+}
+
+/// `YYYY-MM-DD` with digits in the right places (the calendar is workerd's concern).
+fn date(value: &str) -> bool {
+    value.len() == 10
+        && value.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+}
+
+/// A relative path without empty, `.` or `..` segments that fits a tar header.
+fn module_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 200
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+        && !path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'"' || b == b'\\')
+}
+
+/// Takes `isolate` out of every workload of an assignment's JSON: the assignment without it, and
+/// the settings by workload id.
+///
+/// # Errors
+///
+/// The JSON is not an assignment, or a workload's settings are malformed.
+pub fn split_assignment(bytes: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, Isolate>), String> {
+    let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut isolates = BTreeMap::new();
+    if let Some(workloads) = value.get_mut("workloads").and_then(Value::as_array_mut) {
+        for workload in workloads {
+            let Some(object) = workload.as_object_mut() else {
+                continue;
+            };
+            let Some(settings) = object.remove("isolate") else {
+                continue;
+            };
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let settings: Isolate = serde_json::from_value(settings)
+                .map_err(|e| format!("workload {id}: isolate: {e}"))?;
+            isolates.insert(id, settings);
+        }
+    }
+    if isolates.is_empty() {
+        return Ok((bytes.to_vec(), isolates));
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    Ok((bytes, isolates))
+}
+
+/// How workerd loads a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    Es,
+    CommonJs,
+    Wasm,
+    Json,
+    Text,
+    Data,
+}
+
+impl ModuleKind {
+    fn of(name: &str) -> Self {
+        match Path::new(name).extension().and_then(|e| e.to_str()) {
+            Some("js" | "mjs") => Self::Es,
+            Some("cjs") => Self::CommonJs,
+            Some("wasm") => Self::Wasm,
+            Some("json") => Self::Json,
+            Some("txt" | "html" | "css" | "md" | "svg") => Self::Text,
+            _ => Self::Data,
+        }
+    }
+
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Es => "esModule",
+            Self::CommonJs => "commonJsModule",
+            Self::Wasm => "wasm",
+            Self::Json => "json",
+            Self::Text => "text",
+            Self::Data => "data",
+        }
+    }
+}
+
+/// A file of a bundle: its path relative to the bundle (also the module's name) and its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub name: String,
+    pub kind: ModuleKind,
+}
+
+/// The modules of a bundle directory, the main module first (workerd starts with the first).
+///
+/// # Errors
+///
+/// The directory can't be read, holds too many files or bytes, a path is unusable, a link, or the
+/// main module is missing.
+pub fn modules(dir: &Path, main: &str) -> Result<Vec<Module>, String> {
+    let mut found = Vec::new();
+    let mut bytes = 0u64;
+    let mut stack = vec![String::new()];
+    while let Some(relative) = stack.pop() {
+        let path = dir.join(&relative);
+        let entries = std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                stack.push(child);
+            } else if kind.is_file() {
+                if !module_path(&child) {
+                    return Err(format!("bundle file {child:?} has an unusable name"));
+                }
+                bytes += entry.metadata().map_err(|e| e.to_string())?.len();
+                found.push(child);
+            } else {
+                return Err(format!("bundle entry {child:?} is not a file"));
+            }
+            if found.len() > MAX_FILES || bytes > MAX_BYTES {
+                return Err(format!(
+                    "the bundle is larger than {MAX_FILES} files or {} MiB",
+                    MAX_BYTES >> 20
+                ));
+            }
+        }
+    }
+    found.sort();
+    let Some(position) = found.iter().position(|f| f == main) else {
+        return Err(format!("the bundle has no main module {main:?}"));
+    };
+    let main = found.remove(position);
+    Ok(std::iter::once(main)
+        .chain(found)
+        .map(|name| Module {
+            kind: ModuleKind::of(&name),
+            name,
+        })
+        .collect())
+}
+
+/// One isolate in a host's config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    /// Workload id: the service's and the socket's name.
+    pub name: String,
+    /// Container port of its socket.
+    pub port: u16,
+    /// Directory of its modules, relative to the config file.
+    pub dir: String,
+    pub modules: Vec<Module>,
+    pub isolate: Isolate,
+    /// Variables and secret values, as text bindings.
+    pub text: BTreeMap<String, String>,
+    /// Bindings by name with their kind (`sqlite`, `bucket`, `postgres`).
+    pub bindings: BTreeMap<String, String>,
+    /// The environment's network: names its bindings socket.
+    pub network: String,
+}
+
+impl Worker {
+    /// Text bindings and bindings of a workload's variables: `OPNGW_` variables other than the
+    /// bindings' description stay out, and a binding wins over a variable of the same name.
+    #[must_use]
+    pub fn environment(
+        env: &BTreeMap<String, String>,
+        secrets: BTreeMap<String, String>,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let bindings: BTreeMap<String, String> = env
+            .get("OPNGW_BINDINGS")
+            .and_then(|text| serde_json::from_str::<BTreeMap<String, Value>>(text).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let kind = value.get("kind")?.as_str()?.to_owned();
+                variable(&name).then_some((name, kind))
+            })
+            .collect();
+        let text = env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(secrets)
+            .filter(|(key, _)| {
+                (!key.starts_with("OPNGW_") || PASSED.contains(&key.as_str()))
+                    && !bindings.contains_key(key)
+            })
+            .collect();
+        (text, bindings)
+    }
+}
+
+/// Whether `name` can be a JavaScript property and binding name.
+fn variable(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Everything one isolate host serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub workers: Vec<Worker>,
+}
+
+/// A Cap'n Proto text literal.
+fn quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() && u32::from(c) < 0x80 => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The name of an environment's bindings service.
+fn bindings_service(network: &str) -> String {
+    format!("opngw-bindings-{network}")
+}
+
+const HEALTH_WORKER: &str = "export default { fetch() { return new Response(\"ok\") } }";
+
+/// The host's config. Every worker reaches the internet's public addresses only (no private
+/// network, no Unix sockets) and its environment's bindings through the wrapped module.
+#[must_use]
+pub fn render(host: &Host) -> String {
+    let mut services = vec![
+        "(name = \"internet\", network = (allow = [\"public\"], tlsOptions = (trustBrowserCas = true)))".to_owned(),
+        format!(
+            "(name = \"opngw-health\", worker = (modules = [(name = \"health.js\", esModule = {})], compatibilityDate = {}))",
+            quote(HEALTH_WORKER),
+            quote(OLDEST_DATE)
+        ),
+    ];
+    let mut networks: Vec<&str> = host
+        .workers
+        .iter()
+        .filter(|w| !w.bindings.is_empty())
+        .map(|w| w.network.as_str())
+        .collect();
+    networks.sort_unstable();
+    networks.dedup();
+    for network in &networks {
+        services.push(format!(
+            "(name = {}, external = (address = {}, http = ()))",
+            quote(&bindings_service(network)),
+            quote(&format!("unix:{SOCKETS_DIR}/{network}.sock"))
+        ));
+    }
+    let mut sockets = vec![format!(
+        "(name = \"opngw-health\", address = \"*:{HEALTH_PORT}\", http = (), service = \"opngw-health\")"
+    )];
+    for worker in &host.workers {
+        let modules: Vec<String> = worker
+            .modules
+            .iter()
+            .map(|m| {
+                format!(
+                    "(name = {}, {} = embed {})",
+                    quote(&m.name),
+                    m.kind.field(),
+                    quote(&format!("{}/{}", worker.dir, m.name))
+                )
+            })
+            .collect();
+        let mut bindings: Vec<String> = worker
+            .text
+            .iter()
+            .map(|(k, v)| format!("(name = {}, text = {})", quote(k), quote(v)))
+            .collect();
+        for (name, kind) in &worker.bindings {
+            bindings.push(format!(
+                "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [(name = \"rpc\", service = {}), (name = \"name\", text = {})]))",
+                quote(name),
+                quote(BINDINGS_MODULE),
+                quote(kind),
+                quote(&bindings_service(&worker.network)),
+                quote(name)
+            ));
+        }
+        let flags: Vec<String> = worker
+            .isolate
+            .compatibility_flags
+            .iter()
+            .map(|f| quote(f))
+            .collect();
+        services.push(format!(
+            "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\"))",
+            quote(&worker.name),
+            modules.join(", "),
+            quote(&worker.isolate.compatibility_date),
+            flags.join(", "),
+            bindings.join(", ")
+        ));
+        sockets.push(format!(
+            "(name = {}, address = \"*:{}\", http = (), service = {})",
+            quote(&worker.name),
+            worker.port,
+            quote(&worker.name)
+        ));
+    }
+    let extensions = if networks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  extensions = [(modules = [(name = {}, internal = true, esModule = embed {})])],\n",
+            quote(BINDINGS_MODULE),
+            quote(BINDINGS_FILE)
+        )
+    };
+    format!(
+        "# Generated by opngw-agent (opngw ADR-0086).\nusing Workerd = import \"/workerd/workerd.capnp\";\n\nconst config :Workerd.Config = (\n  services = [\n    {}\n  ],\n  sockets = [\n    {}\n  ],\n{extensions}  logging = (structuredLogging = true),\n);\n",
+        services.join(",\n    "),
+        sockets.join(",\n    ")
+    )
+}
+
+#[cfg(test)]
+mod tests;

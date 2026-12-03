@@ -23,6 +23,8 @@ mod storage;
 mod tar;
 #[cfg(test)]
 mod testing;
+#[allow(dead_code)] // the isolate host uses it from the next step on (opngw ADR-0086)
+mod workerd;
 
 #[derive(Debug, Parser)]
 #[command(version)]
