@@ -39,6 +39,12 @@ impl Drop for Dir {
 }
 
 async fn setup() -> Setup {
+    setup_at("127.0.0.1:0").await
+}
+
+/// The proxy's RPC on `address`, in front of a real storage node and database node (each on a
+/// free loopback port) behind a stand-in for the gateways' bindings listener.
+async fn setup_at(address: &str) -> Setup {
     let dir = Dir(std::env::temp_dir().join(format!("opngw-bindings-rpc-{}", Uuid::new_v4())));
     let tenant = Uuid::new_v4();
     let storage = opngw_storage::Storage::open(&dir.0.join("storage"))
@@ -134,6 +140,17 @@ async fn setup() -> Setup {
                     token: "test-token".into(),
                     ..Binding::default()
                 },
+                // The proxy answers the accessor from its configuration; nothing listens there.
+                Binding {
+                    name: "db".into(),
+                    kind: "postgres".into(),
+                    database: "shop".into(),
+                    user: "shop_app".into(),
+                    password: "app p@ss/word".into(),
+                    owner_user: "shop_owner".into(),
+                    owner_password: "owner-secret".into(),
+                    ..Binding::default()
+                },
             ],
         }],
     };
@@ -148,9 +165,7 @@ async fn setup() -> Setup {
         gateway: state.gateway.clone(),
         env,
     });
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap_or_else(|e| fail(e));
+    let listener = TcpListener::bind(address).await.unwrap_or_else(|e| fail(e));
     let rpc = listener.local_addr().unwrap_or_else(|e| fail(e));
     tokio::spawn(async move {
         loop {
@@ -534,6 +549,50 @@ async fn sdk_calls_reach_the_data_services() {
         .await
         .unwrap_or_else(|e| fail(e));
     assert_eq!(response.status(), 200);
+}
+
+/// Test-only mode for the SDKs' contract tests (opngw-sdk, `scripts/contract-tests.sh`): serves
+/// the bindings RPC on the loopback address in `OPNGW_TEST_BINDINGS_RPC_ADDR` (for example
+/// `127.0.0.1:7787`) against a real storage node and database node, as [`setup_at`] builds them,
+/// for `OPNGW_TEST_BINDINGS_RPC_SECONDS` (default 1800) or until the process is stopped. Without
+/// the variable it does nothing, so `cargo test` passes it by.
+///
+/// Bindings: `files` (bucket), `cache` (SQLite), `gone` (SQLite whose database does not exist:
+/// `502 unavailable`), `db` (PostgreSQL; the accessor answers from the configuration, no server
+/// behind it). Start it with `scripts/bindings-rpc-test-server.sh`.
+///
+/// Why this is safe: this module is `#[cfg(test)]`, so the code exists only in the test binary
+/// that `cargo test` builds; the agent binary has no path to it and no setting enables it. The
+/// identities and keys are generated per run, the data lives in a temporary directory removed at
+/// the end, and only loopback addresses are accepted (callers are not authenticated, as in
+/// production, where the network the connection arrives on identifies the environment).
+#[tokio::test]
+async fn serve_bindings_rpc_for_sdk_contract_tests() {
+    let Ok(address) = std::env::var("OPNGW_TEST_BINDINGS_RPC_ADDR") else {
+        eprintln!(
+            "skipped: set OPNGW_TEST_BINDINGS_RPC_ADDR (e.g. 127.0.0.1:7787) to serve the RPC"
+        );
+        return;
+    };
+    let parsed: SocketAddr = address
+        .parse()
+        .unwrap_or_else(|e| fail(format!("OPNGW_TEST_BINDINGS_RPC_ADDR {address}: {e}")));
+    assert!(
+        parsed.ip().is_loopback(),
+        "OPNGW_TEST_BINDINGS_RPC_ADDR must be a loopback address, not {address}"
+    );
+    let seconds = std::env::var("OPNGW_TEST_BINDINGS_RPC_SECONDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1800);
+    let setup = setup_at(&address).await;
+    // Printed for the scripts that start this mode (cargo test --nocapture).
+    println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
+    println!(
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+    );
+    println!("serving the bindings RPC for {seconds} s");
+    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
 }
 
 /// An isolate in a real workerd (`OPNGW_TEST_WORKERD`) uses `env.cache` (D1-like) and
