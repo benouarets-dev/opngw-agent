@@ -701,9 +701,9 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         registry_auth,
         builder,
         isolates: isolates::Settings {
-            image: workerd_image,
+            image: given(workerd_image),
             sharing: isolate_sharing,
-            sockets: bindings_volume.map(|volume| isolates::Sockets {
+            sockets: given(bindings_volume).map(|volume| isolates::Sockets {
                 volume,
                 subdir: "sockets".into(),
                 local: bindings_dir.join("sockets"),
@@ -764,6 +764,12 @@ async fn storage_command(options: ServiceArgs) -> Result<(), String> {
         listen,
     })
     .await
+}
+
+/// An optional setting: Compose passes a variable it has no value for as an empty one
+/// (`OPNGW_WORKERD_IMAGE: ${OPNGW_WORKERD_IMAGE:-}`), which means "not set", not "".
+fn given(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
 }
 
 fn init_logging(pretty: bool) {
@@ -861,5 +867,21 @@ async fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_optional_settings_are_not_set() {
+        assert_eq!(given(None), None);
+        assert_eq!(given(Some(String::new())), None);
+        assert_eq!(given(Some("  ".into())), None);
+        assert_eq!(
+            given(Some("opngw/workerd:local".into())).as_deref(),
+            Some("opngw/workerd:local")
+        );
     }
 }
