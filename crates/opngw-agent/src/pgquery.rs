@@ -565,4 +565,217 @@ mod tests {
         assert!(parse(&refused, 10).unwrap_err().contains("28000"));
         assert!(parse(&[], 10).is_err());
     }
+
+    /// A hardened instance (as the runner creates it) answers the editor's statements. Runs only
+    /// with `OPNGW_TEST_DOCKER_SOCKET` (e.g. a socket forwarded from a test host); remove the
+    /// volume `opngw-pgedit-test-data` afterwards.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario
+    async fn statements_run_in_a_hardened_instance() {
+        let Ok(socket) = std::env::var("OPNGW_TEST_DOCKER_SOCKET") else {
+            return;
+        };
+        let docker = Docker::new(std::path::Path::new(&socket));
+        let image = "postgres:18-alpine";
+        docker
+            .pull(image, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let archive = "/var/lib/postgresql/archive";
+        let script = format!(
+            "set -e\ncat > /docker-entrypoint-initdb.d/10-opngw.sh <<'INIT'\n\
+             psql -v ON_ERROR_STOP=1 --username \"$POSTGRES_USER\" --dbname \"$POSTGRES_DB\" \\\n\
+               --set owner_password=\"$PG_OWNER_PASSWORD\" --set app_password=\"$PG_APP_PASSWORD\" <<'SQL'\n\
+             CREATE ROLE shop_owner LOGIN PASSWORD :'owner_password';\n\
+             CREATE ROLE shop_app LOGIN NOBYPASSRLS PASSWORD :'app_password';\n\
+             ALTER DATABASE shop OWNER TO shop_owner;\n\
+             ALTER SCHEMA public OWNER TO shop_owner;\n\
+             GRANT USAGE ON SCHEMA public TO shop_app;\n\
+             ALTER DEFAULT PRIVILEGES FOR ROLE shop_owner IN SCHEMA public \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO shop_app;\n\
+             SQL\nINIT\nmkdir -p {archive}\nchown postgres:postgres {archive}\n\
+             exec docker-entrypoint.sh postgres -c wal_level=replica -c archive_mode=on \
+             -c archive_timeout=300 -c 'archive_command=test ! -f {archive}/%f && \
+             cp %p {archive}/%f.tmp && mv {archive}/%f.tmp {archive}/%f'\n"
+        );
+        let workload = opngw_core::workload::Workload {
+            id: "pgedit-test".into(),
+            tenant: "t".into(),
+            application: "a".into(),
+            environment: "production".into(),
+            component: "db".into(),
+            image: image.into(),
+            command: vec!["sh".into(), "-c".into(), script],
+            env: [
+                ("POSTGRES_DB", "shop"),
+                ("POSTGRES_USER", "postgres"),
+                ("PGDATA", "/var/lib/postgresql/pgdata"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+            secrets: [
+                ("POSTGRES_PASSWORD", "db-superuser-password"),
+                ("PG_OWNER_PASSWORD", "db-owner-password"),
+                ("PG_APP_PASSWORD", "db-password"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+            replicas: 1,
+            memory_bytes: Some(256 << 20),
+            volumes: vec![opngw_core::workload::Mount {
+                name: "pgedit-test-data".into(),
+                path: "/var/lib/postgresql".into(),
+            }],
+            network: "unused".into(),
+            postgres_backup: true,
+            ..opngw_core::workload::Workload::default()
+        };
+        let secrets: std::collections::HashMap<String, String> = [
+            ("POSTGRES_PASSWORD", "super"),
+            ("PG_OWNER_PASSWORD", "owner"),
+            ("PG_APP_PASSWORD", "app"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let mut config = crate::reconcile::container_config(&workload, 0, "127.0.0.1", &secrets);
+        // No environment network on the test host.
+        config["HostConfig"]["NetworkMode"] = serde_json::json!("bridge");
+        config.as_object_mut().map(|c| c.remove("NetworkingConfig"));
+        assert_eq!(config["HostConfig"]["ReadonlyRootfs"], true);
+        for old in docker.containers().await.unwrap_or_default() {
+            if old.labels.get(WORKLOAD).map(String::as_str) == Some("pgedit-test") {
+                let _ = docker.remove(&old.id).await;
+            }
+        }
+        docker
+            .ensure_volume("opngw-pgedit-test-data")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let id = docker
+            .create("opngw-pgedit-test", &config)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        docker.start(&id).await.unwrap_or_else(|e| panic!("{e}"));
+        let assignment = Assignment {
+            version: 1,
+            workloads: vec![workload],
+        };
+        let query = |user: &str, sql: &str, write: bool| Query {
+            workload: "pgedit-test".into(),
+            user: user.into(),
+            database: "shop".into(),
+            sql: sql.into(),
+            write,
+            max_rows: 5,
+            timeout_ms: 5000,
+            ..Query::default()
+        };
+        let inner = {
+            let (docker, id) = (docker.clone(), id.clone());
+            tokio::spawn(async move {
+                // Ready once the init script ran and the server listens on TCP.
+                let deadline = Instant::now() + Duration::from_secs(120);
+                loop {
+                    let answer = one(
+                        &docker,
+                        Some(&assignment),
+                        query("shop_app", "SELECT 1", false),
+                    )
+                    .await;
+                    if answer.error.is_empty() && answer.sqlstate.is_empty() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "not ready: {answer:?}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                // The image is read-only; the data volume is not.
+                assert!(
+                    docker
+                        .exec_output(&id, "root", &["touch", "/etc/opngw-test"])
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    docker
+                        .exec_output(
+                            &id,
+                            "postgres",
+                            &["touch", "/var/lib/postgresql/opngw-test"]
+                        )
+                        .await
+                        .is_ok()
+                );
+                let created = one(
+                    &docker,
+                    Some(&assignment),
+                    query(
+                        "shop_owner",
+                        "CREATE TABLE items (id int PRIMARY KEY, n text)",
+                        true,
+                    ),
+                )
+                .await;
+                assert_eq!(created.command, "CREATE TABLE", "{created:?}");
+                let inserted = one(
+                    &docker,
+                    Some(&assignment),
+                    query(
+                        "shop_app",
+                        "INSERT INTO items SELECT g, 'n' || g FROM generate_series(1, 7) g",
+                        true,
+                    ),
+                )
+                .await;
+                assert_eq!(inserted.command, "INSERT 0 7", "{inserted:?}");
+                // Read-only unless write: the transaction refuses it.
+                let refused = one(
+                    &docker,
+                    Some(&assignment),
+                    query("shop_app", "DELETE FROM items", false),
+                )
+                .await;
+                assert_eq!(refused.sqlstate, "25006", "{refused:?}");
+                let read = one(
+                    &docker,
+                    Some(&assignment),
+                    query(
+                        "shop_app",
+                        "SELECT current_user, id, n FROM items ORDER BY id",
+                        false,
+                    ),
+                )
+                .await;
+                assert_eq!(read.columns[0].type_oid, 19, "{read:?}");
+                assert_eq!(read.columns[1].type_oid, 23);
+                assert_eq!(read.rows.len(), 5);
+                assert!(read.truncated);
+                assert_eq!(read.rows[0].values[0].text, "shop_app");
+                let syntax = one(
+                    &docker,
+                    Some(&assignment),
+                    query("shop_app", "SELEC 1", false),
+                )
+                .await;
+                assert_eq!(syntax.sqlstate, "42601", "{syntax:?}");
+                assert_eq!(syntax.position, 1);
+                let several = one(
+                    &docker,
+                    Some(&assignment),
+                    query("shop_app", "SELECT 1; SELECT 2", false),
+                )
+                .await;
+                assert_eq!(several.sqlstate, "42601", "{several:?}");
+                let stranger = one(&docker, None, query("shop_app", "SELECT 1", false)).await;
+                assert!(stranger.error.contains("not a PostgreSQL instance"));
+            })
+        };
+        let outcome = inner.await;
+        let _ = docker.remove(&id).await;
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
 }
