@@ -11,6 +11,7 @@ mod e2e;
 mod s3;
 
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -260,10 +261,7 @@ fn postgres(binding: &Binding, query: &str) -> Result<Response<Body>, Failure> {
     Ok(json_response(
         200,
         &json!({
-            "connection_string": format!(
-                "postgres://{user}:{password}@{}:5432/{}?sslmode=disable",
-                binding.name, binding.database
-            ),
+            "connection_string": connection_string(&binding.name, &binding.database, user, password),
             "host": binding.name,
             "port": 5432,
             "database": binding.database,
@@ -271,6 +269,28 @@ fn postgres(binding: &Binding, query: &str) -> Result<Response<Body>, Failure> {
             "password": password,
         }),
     ))
+}
+
+/// A `postgres://` URL whose user, password and database are percent-encoded (everything but
+/// RFC 3986's unreserved characters), so it reads back to the same values whatever they hold.
+fn connection_string(host: &str, database: &str, user: &str, password: &str) -> String {
+    let escape = |text: &str| {
+        let mut out = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(byte));
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        out
+    };
+    format!(
+        "postgres://{}:{}@{host}:5432/{}?sslmode=disable",
+        escape(user),
+        escape(password),
+        escape(database)
+    )
 }
 
 /// `POST /v1/sqlite/{name}/query`: passed to the database node's query API (ADR-0064) with the
@@ -526,6 +546,15 @@ mod tests {
         );
         let response = postgres(&bindings[1], "role=owner&x=1");
         assert!(response.is_ok());
+        // Found by the SDKs' contract tests: the userinfo was not escaped.
+        assert_eq!(
+            connection_string("db", "shop", "shop_app", "a b@c/d:e?f%"),
+            "postgres://shop_app:a%20b%40c%2Fd%3Ae%3Ff%25@db:5432/shop?sslmode=disable"
+        );
+        assert_eq!(
+            connection_string("db", "shop", "u", "Abc-1.2_3~"),
+            "postgres://u:Abc-1.2_3~@db:5432/shop?sslmode=disable"
+        );
         assert!(postgres(&bindings[1], "role=root").is_err());
     }
 }
