@@ -535,3 +535,121 @@ async fn sdk_calls_reach_the_data_services() {
         .unwrap_or_else(|e| fail(e));
     assert_eq!(response.status(), 200);
 }
+
+/// An isolate in a real workerd (`OPNGW_TEST_WORKERD`) uses `env.cache` (D1-like) and
+/// `env.files` (R2-like) built by the SDK's bindings module over a Unix socket into the proxy's
+/// RPC, through to a real database node and storage node (opngw ADR-0086).
+#[tokio::test]
+async fn isolates_use_sqlite_and_buckets_from_env() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::workerd::{self, BINDINGS_FILE, Host, Isolate, Module, ModuleKind, Worker};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let setup = setup().await;
+    let dir = Dir(std::env::temp_dir().join(format!("opngw-isolate-rpc-{}", Uuid::new_v4())));
+    std::fs::create_dir_all(dir.0.join("w/edge")).unwrap_or_else(|e| fail(e));
+    // The environment's socket, passed on to the RPC endpoint.
+    // Short: a socket path is at most 104 bytes on macOS.
+    let socket = std::env::temp_dir().join(format!(
+        "oi-{}.sock",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap_or_else(|e| fail(e));
+    let rpc = setup.rpc;
+    tokio::spawn(async move {
+        while let Ok((mut unix, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut tcp) = TcpStream::connect(rpc).await {
+                    let _ = tokio::io::copy_bidirectional(&mut unix, &mut tcp).await;
+                }
+            });
+        }
+    });
+    std::fs::write(
+        dir.0.join(BINDINGS_FILE),
+        include_str!("../workerd/opngw-bindings.js"),
+    )
+    .unwrap_or_else(|e| fail(e));
+    std::fs::write(
+        dir.0.join("w/edge/index.js"),
+        r#"export default { async fetch(request, env) {
+            await env.cache.prepare("CREATE TABLE IF NOT EXISTS hits (n INTEGER)").run();
+            await env.cache.prepare("INSERT INTO hits (n) VALUES (?)").bind(41).run();
+            const row = await env.cache.prepare("SELECT n + 1 AS answer FROM hits").first();
+            await env.files.put("greeting.txt", "hello from an isolate");
+            const object = await env.files.get("greeting.txt");
+            return Response.json({ answer: row.answer, text: await object.text() });
+        } }"#,
+    )
+    .unwrap_or_else(|e| fail(e));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_or_else(|e| fail(e), |a| a.port());
+    let health = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_or_else(|e| fail(e), |a| a.port());
+    let config = workerd::render(&Host {
+        workers: vec![Worker {
+            name: "edge".into(),
+            port,
+            dir: "w/edge".into(),
+            modules: vec![Module {
+                name: "index.js".into(),
+                kind: ModuleKind::Es,
+            }],
+            isolate: Isolate {
+                main: "index.js".into(),
+                compatibility_date: "2026-11-01".into(),
+                compatibility_flags: Vec::new(),
+            },
+            text: std::collections::BTreeMap::new(),
+            bindings: [("cache", "sqlite"), ("files", "bucket")]
+                .into_iter()
+                .map(|(n, k)| (n.to_owned(), k.to_owned()))
+                .collect(),
+            network: "net".into(),
+            socket: "net.sock".into(),
+        }],
+        heap_mib: Some(64),
+    })
+    .replace("*:", "127.0.0.1:");
+    std::fs::write(dir.0.join("config.capnp"), config).unwrap_or_else(|e| fail(e));
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.0.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--external-addr=opngw-bindings-net=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap_or_else(|e| fail(e));
+    let mut body = None;
+    for _ in 0..100 {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            stream
+                .write_all(b"GET / HTTP/1.0\r\nhost: edge\r\n\r\n")
+                .await
+                .unwrap_or_else(|e| fail(e));
+            let mut out = String::new();
+            stream
+                .read_to_string(&mut out)
+                .await
+                .unwrap_or_else(|e| fail(e));
+            body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        body.as_deref(),
+        Some(r#"{"answer":42,"text":"hello from an isolate"}"#)
+    );
+    let _ = child.kill().await;
+    let _ = std::fs::remove_file(&socket);
+}
