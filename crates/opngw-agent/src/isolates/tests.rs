@@ -70,6 +70,16 @@ fn generations_map_their_isolates_to_published_ports() {
     };
     let g = generation(&listed).unwrap();
     assert_eq!(g.serves, BTreeMap::from([("shop-edge".to_owned(), 49_002)]));
+    assert_eq!(g.members, ["shop-edge"]);
+    // A stopped generation has no published ports but still knows its isolates.
+    let stopped = generation(&HostContainer {
+        state: "exited".into(),
+        ports: BTreeMap::new(),
+        ..listed.clone()
+    })
+    .unwrap();
+    assert!(stopped.serves.is_empty());
+    assert_eq!(stopped.members, ["shop-edge"]);
     assert_eq!(g.health, Some(49_001));
     assert_eq!(g.group, "tenant-a");
 }
@@ -237,10 +247,12 @@ async fn hosts_run_generations_on_docker() {
     }
 
     // A changed variable: a new generation takes over, the old one goes after DRAIN.
+    let changed = Instant::now();
     let second = pass(&mut hosts, &desired("hey"), Duration::from_secs(60), |r| {
         r[0].address != edge
     })
     .await;
+    eprintln!("next generation serving after {:?}", changed.elapsed());
     assert_eq!(
         get(&second[0].address, "/").await.as_deref(),
         Some(r#"{"greeting":"hey from an isolate","secret":"s3cr3t","db":null}"#)

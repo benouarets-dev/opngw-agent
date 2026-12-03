@@ -97,8 +97,10 @@ struct Generation {
     group: String,
     spec: String,
     state: String,
-    /// Workload → host port.
+    /// Workload → host port (none while the container is stopped).
     serves: BTreeMap<String, u16>,
+    /// Every workload of the generation, also when it is stopped.
+    members: Vec<String>,
     /// Workload → the fingerprint of the version it runs.
     fingerprints: BTreeMap<String, String>,
     health: Option<u16>,
@@ -112,6 +114,7 @@ fn generation(c: &HostContainer) -> Option<Generation> {
         group: c.labels.get(GROUP)?.clone(),
         spec: c.labels.get(SPEC)?.clone(),
         state: c.state.clone(),
+        members: serves.keys().cloned().collect(),
         serves: serves
             .into_iter()
             .filter_map(|(w, port)| Some((w, *c.ports.get(&port)?)))
@@ -260,7 +263,7 @@ impl Hosts {
                         let _ = self.docker.remove(&g.id).await;
                     } else {
                         let message = self.exit_message(&g.id).await;
-                        for workload in g.serves.keys() {
+                        for workload in &g.members {
                             failed.entry(workload.clone()).or_insert(message.clone());
                         }
                     }
