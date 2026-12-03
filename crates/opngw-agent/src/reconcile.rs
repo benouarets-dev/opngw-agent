@@ -14,8 +14,15 @@ use crate::docker::{FINGERPRINT, MANAGED, REPLICA, WORKLOAD};
 const DROPPED_CAPABILITIES: [&str; 5] =
     ["NET_RAW", "MKNOD", "AUDIT_WRITE", "SETFCAP", "SYS_CHROOT"];
 const PIDS_LIMIT: i64 = 4096;
-/// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083).
+/// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083); also the
+/// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`.
 const PASSED: [&str; 2] = ["OPNGW_BINDINGS_URL", "OPNGW_BINDINGS"];
+
+fn passed(key: &str) -> bool {
+    !key.starts_with("OPNGW_")
+        || PASSED.contains(&key)
+        || (key.starts_with("OPNGW_BINDING_") && key.ends_with("_PASSWORD"))
+}
 /// Limits of a component that declares none, so one container cannot take the whole host from
 /// its neighbours: 1 GiB of memory (no swap on top) and one core.
 const DEFAULT_MEMORY: u64 = 1 << 30;
@@ -165,9 +172,9 @@ pub fn container_config<S: std::hash::BuildHasher>(
                 .iter()
                 .filter(|(key, _)| workload.secrets.contains_key(*key)),
         )
-        // The control plane's own variables are set below; only the bindings' SDK endpoint and
-        // description pass (opngw ADR-0083).
-        .filter(|(key, _)| !key.starts_with("OPNGW_") || PASSED.contains(&key.as_str()))
+        // The control plane's own variables are set below; only the bindings' SDK endpoint,
+        // description and PostgreSQL passwords pass (opngw ADR-0083).
+        .filter(|(key, _)| passed(key))
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     env.extend([
@@ -398,6 +405,9 @@ mod tests {
         assert!(env.contains(&"OPNGW_REPLICA=1"));
         assert!(!env.contains(&"OPNGW_REPLICA=9"));
         assert!(env.contains(&"DATABASE_URL=postgres://db"));
+        assert!(passed("OPNGW_BINDINGS") && passed("OPNGW_BINDINGS_URL"));
+        assert!(passed("OPNGW_BINDING_MAIN_DB_PASSWORD") && passed("PORT"));
+        assert!(!passed("OPNGW_REPLICA") && !passed("OPNGW_BINDING_X"));
         assert_eq!(
             config["NetworkingConfig"]["EndpointsConfig"]["opngw-a-production"]["Aliases"][0],
             "web"

@@ -70,6 +70,16 @@ pub struct Binding {
     pub owner_user: String,
     #[prost(string, tag = "7")]
     pub owner_password: String,
+    #[prost(string, tag = "8")]
+    pub bucket: String,
+    #[prost(string, tag = "9")]
+    pub access_key_id: String,
+    #[prost(string, tag = "10")]
+    pub secret_access_key: String,
+    #[prost(string, tag = "11")]
+    pub database_id: String,
+    #[prost(string, tag = "12")]
+    pub token: String,
 }
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
@@ -232,6 +242,11 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                         password: b.password.clone(),
                         owner_user: b.owner_user.clone(),
                         owner_password: b.owner_password.clone(),
+                        bucket: b.bucket.clone(),
+                        access_key_id: b.access_key_id.clone(),
+                        secret_access_key: b.secret_access_key.clone(),
+                        database_id: b.database_id.clone(),
+                        token: b.token.clone(),
                     })
                     .collect(),
             })

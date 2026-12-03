@@ -27,6 +27,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const SNI_SUFFIX: &str = ".binding.opngw";
 /// Name of the SDK endpoint in every environment network.
 pub const RPC_HOST: &str = "opngw-bindings";
+/// Start of an HTTP/2 connection with prior knowledge.
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
 const SSL_REQUEST: u32 = 80_877_103;
 const GSSENC_REQUEST: u32 = 80_877_104;
 const CANCEL_REQUEST: u32 = 80_877_102;
@@ -75,22 +77,34 @@ pub struct Binding {
     pub owner_user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner_password: String,
+    /// Bucket: its name and the environment's access key (the SDK endpoint signs with it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access_key_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret_access_key: String,
+    /// SQLite: the database id and the environment's token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub database_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
 }
 
 /// An environment ready to serve.
 #[derive(Debug)]
-struct Served {
-    id: String,
+pub(crate) struct Served {
+    pub(crate) id: String,
     address: IpAddr,
     prefix: u8,
-    tls: Arc<rustls::ClientConfig>,
-    bindings: Vec<Binding>,
+    pub(crate) tls: Arc<rustls::ClientConfig>,
+    pub(crate) bindings: Vec<Binding>,
 }
 
 #[derive(Debug, Default)]
-struct State {
-    gateway: String,
-    by_address: HashMap<IpAddr, Arc<Served>>,
+pub(crate) struct State {
+    pub(crate) gateway: String,
+    pub(crate) by_address: HashMap<IpAddr, Arc<Served>>,
 }
 
 /// Settings of `opngw-agent bindings`.
@@ -150,7 +164,7 @@ async fn reload(path: PathBuf, state: Arc<RwLock<Arc<State>>>) {
     }
 }
 
-fn build(config: &Config) -> Result<State, String> {
+pub(crate) fn build(config: &Config) -> Result<State, String> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(config.ca_pem.as_bytes()) {
         roots
@@ -356,10 +370,15 @@ async fn serve(
             let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream))
                 .await
                 .map_err(|_| "no request head in time")??;
-            let host = host(&head).ok_or("no Host")?;
-            if host == RPC_HOST {
-                return crate::bindings_rpc::serve(stream, head, &env.bindings, &env.id).await;
+            // HTTP/2 with prior knowledge is only spoken by the SDK endpoint.
+            if head.starts_with(H2_PREFACE) || host(&head).as_deref() == Some(RPC_HOST) {
+                let caller = crate::bindings_rpc::Caller {
+                    gateway: state.gateway.clone(),
+                    env,
+                };
+                return crate::bindings_rpc::serve(stream, head, Arc::new(caller)).await;
             }
+            let host = host(&head).ok_or("no Host")?;
             let binding = env
                 .bindings
                 .iter()
@@ -381,19 +400,31 @@ async fn serve(
             (binding.name.clone(), head)
         }
     };
-    let upstream = tokio::time::timeout(CONNECT, TcpStream::connect(&state.gateway))
-        .await
-        .map_err(|_| "gateway not reached in time")?
-        .map_err(|e| format!("{}: {e}", state.gateway))?;
-    let _ = upstream.set_nodelay(true);
-    let server = ServerName::try_from(format!("{name}{SNI_SUFFIX}")).map_err(|e| e.to_string())?;
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::clone(&env.tls))
-        .connect(server, upstream)
-        .await
-        .map_err(|e| format!("mutual TLS with the gateway: {e}"))?;
+    let mut tls = connect(&state.gateway, &env, &name).await?;
     tls.write_all(&head).await.map_err(|e| e.to_string())?;
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut tls).await;
     Ok(())
+}
+
+/// Opens the mutual-TLS connection to the gateways' bindings listener for one binding.
+pub(crate) async fn connect(
+    gateway: &str,
+    env: &Served,
+    name: &str,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let upstream = tokio::time::timeout(CONNECT, TcpStream::connect(gateway))
+        .await
+        .map_err(|_| "gateway not reached in time")?
+        .map_err(|e| format!("{gateway}: {e}"))?;
+    let _ = upstream.set_nodelay(true);
+    let server = ServerName::try_from(format!("{name}{SNI_SUFFIX}")).map_err(|e| e.to_string())?;
+    tokio::time::timeout(
+        CONNECT,
+        tokio_rustls::TlsConnector::from(Arc::clone(&env.tls)).connect(server, upstream),
+    )
+    .await
+    .map_err(|_| "no TLS handshake with the gateway in time".to_owned())?
+    .map_err(|e| format!("mutual TLS with the gateway: {e}"))
 }
 
 /// Reads up to the end of the first HTTP request head.
