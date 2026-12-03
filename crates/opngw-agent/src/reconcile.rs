@@ -14,6 +14,10 @@ use crate::docker::{FINGERPRINT, MANAGED, REPLICA, WORKLOAD};
 const DROPPED_CAPABILITIES: [&str; 5] =
     ["NET_RAW", "MKNOD", "AUDIT_WRITE", "SETFCAP", "SYS_CHROOT"];
 const PIDS_LIMIT: i64 = 4096;
+/// What the PostgreSQL image's entrypoint needs as root before it drops to `postgres` (ownership
+/// of the data directory and socket directory, switching user); every other capability is
+/// dropped (opngw ADR-0083).
+const POSTGRES_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 /// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083); also the
 /// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`.
 const PASSED: [&str; 2] = ["OPNGW_BINDINGS_URL", "OPNGW_BINDINGS"];
@@ -202,6 +206,18 @@ pub fn container_config<S: std::hash::BuildHasher>(
             "Target": m.path,
         })).collect::<Vec<_>>(),
     });
+    if workload.postgres_backup {
+        // Read-only image: only the data volume and these scratch directories are writable (the
+        // start script writes the init script, the server its socket and lock file).
+        host["CapDrop"] = json!(["ALL"]);
+        host["CapAdd"] = json!(POSTGRES_CAPABILITIES);
+        host["ReadonlyRootfs"] = json!(true);
+        host["Tmpfs"] = json!({
+            "/var/run/postgresql": "rw,nosuid,nodev,size=16m,mode=3775",
+            "/tmp": "rw,nosuid,nodev,size=256m",
+            "/docker-entrypoint-initdb.d": "rw,nosuid,nodev,noexec,size=1m",
+        });
+    }
     let memory = workload.memory_bytes.unwrap_or(DEFAULT_MEMORY);
     host["Memory"] = json!(memory);
     host["MemorySwap"] = json!(memory);
@@ -406,6 +422,16 @@ mod tests {
         assert!(!env.contains(&"OPNGW_REPLICA=9"));
         assert!(env.contains(&"DATABASE_URL=postgres://db"));
         assert!(passed("OPNGW_BINDINGS") && passed("OPNGW_BINDINGS_URL"));
+        assert!(host.get("ReadonlyRootfs").is_none());
+        let mut db = workload("db", 1);
+        db.postgres_backup = true;
+        let db = container_config(&db, 0, "10.0.0.5", &std::collections::HashMap::new());
+        let db = &db["HostConfig"];
+        assert_eq!(db["ReadonlyRootfs"], true);
+        assert_eq!(db["CapDrop"], json!(["ALL"]));
+        assert_eq!(db["CapAdd"].as_array().map(Vec::len), Some(5));
+        assert!(db["Tmpfs"]["/docker-entrypoint-initdb.d"].is_string());
+        assert_eq!(db["SecurityOpt"][0], "no-new-privileges:true");
         assert!(passed("OPNGW_BINDING_MAIN_DB_PASSWORD") && passed("PORT"));
         assert!(!passed("OPNGW_REPLICA") && !passed("OPNGW_BINDING_X"));
         assert_eq!(
