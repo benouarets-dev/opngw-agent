@@ -187,7 +187,7 @@ pub async fn run(
 }
 
 /// The PostgreSQL backup bucket from the control plane; `None` when backups are off.
-async fn target(channel: &Channel, token: &RwLock<String>) -> Option<Arc<S3Store>> {
+pub(crate) async fn target(channel: &Channel, token: &RwLock<String>) -> Option<Arc<S3Store>> {
     let request = authorized(BackupTargetRequest {}, &token.read().await).ok()?;
     let target = match RunnerClient::new(channel.clone())
         .backup_target(request)

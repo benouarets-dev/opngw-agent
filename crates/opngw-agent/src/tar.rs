@@ -19,7 +19,13 @@ fn header(name: &str, size: u64, directory: bool) -> Result<[u8; BLOCK], String>
     octal(&mut h, 100, 8, if directory { 0o755 } else { 0o644 });
     octal(&mut h, 108, 8, 0);
     octal(&mut h, 116, 8, 0);
-    octal(&mut h, 124, 12, size);
+    if size < 0o77_777_777_777 {
+        octal(&mut h, 124, 12, size);
+    } else {
+        // Larger than 8 GiB: base-256 (a GNU extension Docker's Go reader understands).
+        h[124] = 0x80;
+        h[128..136].copy_from_slice(&size.to_be_bytes());
+    }
     octal(&mut h, 136, 12, 0);
     h[156] = if directory { b'5' } else { b'0' };
     h[257..263].copy_from_slice(b"ustar\0");
@@ -87,6 +93,17 @@ impl<W: Write> Writer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_sizes_use_base_256() {
+        let h = header("big", 9 << 30, false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(h[124], 0x80);
+        assert_eq!(h[125..128], [0, 0, 0]);
+        assert_eq!(
+            u64::from_be_bytes(h[128..136].try_into().unwrap_or_default()),
+            9 << 30
+        );
+    }
 
     #[test]
     fn archives_are_read_by_tar() {

@@ -10,6 +10,7 @@ mod build;
 mod database;
 mod docker;
 mod pgbackup;
+mod pgjobs;
 mod policy;
 mod reconcile;
 mod run;
