@@ -1,4 +1,4 @@
-// @opngw/sdk dist/workerd-bindings.js, opngw-sdk commit b86b808 (AGPL-3.0-only). Vendored: the
+// @opngw/sdk dist/workerd-bindings.js, opngw-sdk commit bf96efa (AGPL-3.0-only). Vendored: the
 // runner loads it into workerd as the internal module opngw:bindings (opngw ADR-0086).
 // src/errors.ts
 var OpngwError = class extends Error {
@@ -25,6 +25,35 @@ var InvalidRequestError = class extends OpngwError {
 var NotFoundError = class extends OpngwError {
   name = "NotFoundError";
 };
+var ObjectNotFoundError = class extends NotFoundError {
+  name = "ObjectNotFoundError";
+};
+var UnknownCallError = class extends OpngwError {
+  name = "UnknownCallError";
+};
+var MethodNotAllowedError = class extends OpngwError {
+  name = "MethodNotAllowedError";
+  /** The `allow` header of the answer, if any. */
+  allow;
+  constructor(code, message, status = 0, options) {
+    super(code, message, status, options);
+    this.allow = options?.allow;
+  }
+};
+var PreconditionFailedError = class extends OpngwError {
+  name = "PreconditionFailedError";
+};
+var NotModifiedError = class extends OpngwError {
+  name = "NotModifiedError";
+};
+var RangeNotSatisfiableError = class extends OpngwError {
+  name = "RangeNotSatisfiableError";
+  size;
+  constructor(code, message, status = 0, options) {
+    super(code, message, status, options);
+    this.size = options?.size;
+  }
+};
 var TooLargeError = class extends OpngwError {
   name = "TooLargeError";
 };
@@ -40,197 +69,6 @@ var SqliteError = class extends OpngwError {
 var ConfigurationError = class extends OpngwError {
   name = "ConfigurationError";
 };
-
-// src/bucket.ts
-function rangeHeader(range) {
-  if ("suffix" in range) return `bytes=-${range.suffix}`;
-  if (range.length === void 0) return `bytes=${range.offset}-`;
-  return `bytes=${range.offset}-${range.offset + range.length - 1}`;
-}
-function toObject(o) {
-  const obj = {
-    key: o.key,
-    size: o.size,
-    etag: o.etag,
-    httpEtag: `"${o.etag}"`,
-    uploaded: o.uploaded,
-    httpMetadata: o.contentType ? { contentType: o.contentType } : {},
-    customMetadata: o.customMetadata
-  };
-  if (o.range) obj.range = o.range;
-  return obj;
-}
-function withBody(object, stream) {
-  const response = new Response(stream);
-  return Object.assign(object, {
-    get body() {
-      return response.body ?? new ReadableStream();
-    },
-    get bodyUsed() {
-      return response.bodyUsed;
-    },
-    arrayBuffer: () => response.arrayBuffer(),
-    bytes: async () => new Uint8Array(await response.arrayBuffer()),
-    text: () => response.text(),
-    json: () => response.json(),
-    blob: () => response.blob()
-  });
-}
-function validateKey(key) {
-  if (!key) throw new InvalidRequestError("invalid", "an object key must not be empty");
-}
-var BucketBinding = class {
-  constructor(name, backend) {
-    this.name = name;
-    this.backend = backend;
-  }
-  kind = "bucket";
-  /** The object with a streamed body, or `null` when it does not exist. */
-  async get(key, options = {}) {
-    validateKey(key);
-    const found = await this.backend.get(
-      key,
-      options.range ? { range: rangeHeader(options.range) } : {}
-    );
-    if (!found) return null;
-    return withBody(toObject(found.object), found.body ?? new ReadableStream());
-  }
-  /** Metadata only, or `null` when the object does not exist. */
-  async head(key) {
-    validateKey(key);
-    const found = await this.backend.get(key, { head: true });
-    return found ? toObject(found.object) : null;
-  }
-  /** Stores an object; streams are sent as they are read (≤ 5 GiB). */
-  async put(key, value, options = {}) {
-    validateKey(key);
-    let body;
-    let contentType = options.httpMetadata?.contentType;
-    if (value === null || typeof value === "string" || value instanceof ReadableStream) {
-      body = value;
-    } else if (value instanceof Blob) {
-      body = value;
-      contentType ??= value.type || void 0;
-    } else if (value instanceof ArrayBuffer) {
-      body = value;
-    } else {
-      body = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    }
-    const put = {};
-    if (contentType) put.contentType = contentType;
-    if (options.customMetadata) put.customMetadata = options.customMetadata;
-    const stored = await this.backend.put(key, body, put);
-    return {
-      key: stored.key,
-      size: stored.size,
-      etag: stored.etag,
-      httpEtag: `"${stored.etag}"`,
-      uploaded: /* @__PURE__ */ new Date(),
-      httpMetadata: contentType ? { contentType } : {},
-      customMetadata: options.customMetadata ?? {}
-    };
-  }
-  /** Deletes one or more objects; missing objects are not an error. */
-  async delete(keys) {
-    const list = Array.isArray(keys) ? keys : [keys];
-    list.forEach(validateKey);
-    await Promise.all(list.map((k) => this.backend.delete(k)));
-  }
-  /** One page of objects; pass `cursor` to continue while `truncated` is true. */
-  async list(options = {}) {
-    if (options.limit !== void 0 && (options.limit < 1 || options.limit > 1e3)) {
-      throw new InvalidRequestError("invalid", "limit must be between 1 and 1000");
-    }
-    const page = await this.backend.list(options);
-    const listing = {
-      objects: page.objects.map((o) => ({
-        key: o.key,
-        size: o.size,
-        etag: o.etag,
-        httpEtag: `"${o.etag}"`,
-        uploaded: o.uploaded,
-        httpMetadata: {},
-        customMetadata: {}
-      })),
-      delimitedPrefixes: page.prefixes,
-      truncated: page.truncated
-    };
-    if (page.cursor !== void 0) listing.cursor = page.cursor;
-    return listing;
-  }
-};
-function rpcBucketBackend(rpc, name) {
-  return {
-    get: (key, options) => rpc.bucketGet(name, key, options),
-    put: (key, body, options) => rpc.bucketPut(name, key, body, options),
-    delete: (key) => rpc.bucketDelete(name, key),
-    list: (options) => rpc.bucketList(name, options)
-  };
-}
-
-// src/split.ts
-function splitStatements(text) {
-  const out = [];
-  let start = 0;
-  let i = 0;
-  let meaningful = false;
-  const push = (end) => {
-    const stmt = text.slice(start, end).trim();
-    if (meaningful && stmt) out.push(stmt);
-    meaningful = false;
-  };
-  while (i < text.length) {
-    const c = text[i];
-    const next = text[i + 1];
-    if (c === "-" && next === "-") {
-      const nl = text.indexOf("\n", i);
-      i = nl === -1 ? text.length : nl + 1;
-      continue;
-    }
-    if (c === "/" && next === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end === -1 ? text.length : end + 2;
-      continue;
-    }
-    if (c === "'" || c === '"' || c === "`" || c === "[") {
-      const close = c === "[" ? "]" : c;
-      let j = i + 1;
-      while (j < text.length) {
-        if (text[j] === close) {
-          if (close !== "]" && text[j + 1] === close) {
-            j += 2;
-            continue;
-          }
-          break;
-        }
-        j++;
-      }
-      meaningful = true;
-      i = j + 1;
-      continue;
-    }
-    if (c === "$") {
-      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(i));
-      if (m) {
-        const tag = m[0];
-        const end = text.indexOf(tag, i + tag.length);
-        meaningful = true;
-        i = end === -1 ? text.length : end + tag.length;
-        continue;
-      }
-    }
-    if (c === ";") {
-      push(i);
-      start = i + 1;
-      i++;
-      continue;
-    }
-    if (!/\s/.test(c)) meaningful = true;
-    i++;
-  }
-  push(text.length);
-  return out;
-}
 
 // src/base64.ts
 var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -304,13 +142,576 @@ function decodeValue(value) {
   }
   throw new TypeError(`unexpected value in a SQLite result: ${JSON.stringify(value)}`);
 }
-var BIGINT_MARK = "\0opngw-bigint:";
+var bigintTag;
+function tag() {
+  if (!bigintTag) {
+    const t = `opngw-bigint-${Math.random().toString(36).slice(2)}:`;
+    bigintTag = { tag: t, mark: "\0" + t, text: new RegExp(`"\\\\u0000${t}(-?\\d+)"`, "g") };
+  }
+  return bigintTag;
+}
 function toJson(body) {
-  const text = JSON.stringify(
-    body,
-    (_key, value) => value instanceof WireBigInt ? BIGINT_MARK + value.value.toString() : value
-  );
-  return text.includes(BIGINT_MARK) ? text.replace(/"\\u0000opngw-bigint:(-?\d+)"/g, "$1") : text;
+  let used;
+  const text = JSON.stringify(body, (_key, value) => {
+    if (!(value instanceof WireBigInt)) return value;
+    used ??= tag();
+    return used.mark + value.value.toString();
+  });
+  return used ? text.replace(used.text, "$1") : text;
+}
+
+// src/transport.ts
+var HTTP_METADATA_HEADERS = [
+  ["contentType", "content-type"],
+  ["contentLanguage", "content-language"],
+  ["contentDisposition", "content-disposition"],
+  ["contentEncoding", "content-encoding"],
+  ["cacheControl", "cache-control"]
+];
+var META_PREFIX = "x-opngw-meta-";
+var ERROR_HEADER = "x-opngw-error";
+function codeOfStatus(status, kind) {
+  switch (status) {
+    case 304:
+      return "not_modified";
+    case 400:
+      return kind.sqlite ? "sql" : "invalid";
+    case 404:
+      return kind.object ? "object_not_found" : "binding_not_found";
+    case 405:
+      return "method_not_allowed";
+    case 409:
+      return "wrong_kind";
+    case 412:
+      return "precondition_failed";
+    case 413:
+      return "too_large";
+    case 416:
+      return "range_not_satisfiable";
+    case 502:
+    case 503:
+      return "unavailable";
+    case 408:
+    case 504:
+      return "timeout";
+  }
+  return `http_${status}`;
+}
+async function errorFromResponse(response, context, kind = {}) {
+  let code = "";
+  let message = "";
+  try {
+    const body = await response.json();
+    if (typeof body.error?.code === "string") code = body.error.code;
+    if (typeof body.error?.message === "string") message = body.error.message;
+  } catch {
+  }
+  code ||= response.headers.get(ERROR_HEADER) ?? "";
+  code ||= codeOfStatus(response.status, kind);
+  message ||= response.statusText || `HTTP ${response.status}`;
+  const text = `${context}: ${message}`;
+  const status = response.status;
+  switch (code) {
+    case "invalid":
+      return new InvalidRequestError(code, text, status);
+    case "binding_not_found":
+      return new BindingNotFoundError(code, text, status);
+    case "object_not_found":
+      return new ObjectNotFoundError(code, text, status);
+    case "not_found":
+      return kind.object && !/binding/i.test(message) ? new ObjectNotFoundError(code, text, status) : new BindingNotFoundError(code, text, status);
+    case "unknown_call":
+      return new UnknownCallError(code, text, status);
+    case "method_not_allowed": {
+      const allow = response.headers.get("allow");
+      return new MethodNotAllowedError(code, text, status, allow ? { allow } : {});
+    }
+    case "wrong_kind":
+      return new WrongKindError(code, text, status);
+    case "precondition_failed":
+      return new PreconditionFailedError(code, text, status);
+    case "not_modified":
+      return new NotModifiedError(code, text, status);
+    case "too_large":
+      return new TooLargeError(code, text, status);
+    case "range_not_satisfiable": {
+      const m = /^bytes \*\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
+      return new RangeNotSatisfiableError(code, text, status, m ? { size: Number(m[1]) } : {});
+    }
+    case "unavailable":
+      return new UnavailableError(code, text, status);
+    case "timeout":
+      return new TimeoutError(code, text, status);
+  }
+  return kind.sqlite ? new SqliteError(code, text, status) : new OpngwError(code, text, status);
+}
+function networkError(context, cause) {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return new UnavailableError("unavailable", `${context}: ${detail}`, 0, { cause });
+}
+var UNRESERVED = /^[A-Za-z0-9\-._~]$/;
+function encodeKey(key) {
+  let out = "";
+  for (const byte of new TextEncoder().encode(key)) {
+    const c = String.fromCharCode(byte);
+    out += c === "/" || UNRESERVED.test(c) ? c : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  const segments = out.split("/");
+  return segments.some((s) => s === "." || s === "..") ? segments.join("%2F") : out;
+}
+var BindingsRpc = class {
+  baseUrl;
+  fetch;
+  constructor(baseUrl, fetchImpl) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  }
+  async call(url, init, context) {
+    let response;
+    try {
+      response = await this.fetch(url, init);
+    } catch (cause) {
+      throw networkError(context, cause);
+    }
+    return response;
+  }
+  async expectOk(response, context, kind = {}) {
+    if (!response.ok) throw await errorFromResponse(response, context, kind);
+    return response;
+  }
+  async listBindings() {
+    const ctx = "bindings";
+    const res = await this.expectOk(await this.call(`${this.baseUrl}/v1/bindings`, {}, ctx), ctx);
+    return await res.json();
+  }
+  // --- SQLite -------------------------------------------------------------------------------
+  sqliteUrl(name) {
+    return `${this.baseUrl}/v1/sqlite/${encodeURIComponent(name)}/query`;
+  }
+  /** `POST /v1/sqlite/{name}/query`: one statement, or a batch in one transaction. */
+  sqliteQuery(name, statements) {
+    return postSqliteQuery(this.fetch, this.sqliteUrl(name), {}, statements, `sqlite ${name}`);
+  }
+  // --- Buckets ------------------------------------------------------------------------------
+  objectUrl(name, key) {
+    return `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects/${encodeKey(key)}`;
+  }
+  /**
+   * `GET`/`HEAD` of an object; `null` for a missing object (`object_not_found`). A missing
+   * binding throws `BindingNotFoundError`, also for `HEAD` (by the `x-opngw-error` header); a
+   * failed condition throws `PreconditionFailedError` (412) or `NotModifiedError` (304).
+   */
+  async bucketGet(name, key, options) {
+    const ctx = `bucket ${name}`;
+    const headers = {};
+    if (options.range) headers.range = options.range;
+    if (options.ifMatch) headers["if-match"] = options.ifMatch;
+    if (options.ifNoneMatch) headers["if-none-match"] = options.ifNoneMatch;
+    const res = await this.call(
+      this.objectUrl(name, key),
+      { method: options.head ? "HEAD" : "GET", headers },
+      ctx
+    );
+    if (res.status !== 200 && res.status !== 206) {
+      const err = await errorFromResponse(res, ctx, { object: true });
+      if (err instanceof ObjectNotFoundError) return null;
+      throw err;
+    }
+    return { object: objectFromHeaders(key, res.headers), body: options.head ? null : res.body };
+  }
+  /** `PUT` of an object with a streamed or buffered body. */
+  async bucketPut(name, key, body, options) {
+    const ctx = `bucket ${name}`;
+    const headers = {};
+    for (const [field, header] of HTTP_METADATA_HEADERS) {
+      const value = options.httpMetadata?.[field];
+      if (value) headers[header] = value;
+    }
+    for (const [k, v] of Object.entries(options.customMetadata ?? {})) {
+      headers[META_PREFIX + k.toLowerCase()] = v;
+    }
+    const init = { method: "PUT", headers, body };
+    if (body instanceof ReadableStream) init.duplex = "half";
+    const res = await this.expectOk(await this.call(this.objectUrl(name, key), init, ctx), ctx);
+    const stored = await res.json();
+    return { key: stored.key || key, size: stored.size, etag: stored.etag.replace(/"/g, "") };
+  }
+  /** `DELETE` of an object (`204`, also for a missing object). */
+  async bucketDelete(name, key) {
+    const ctx = `bucket ${name}`;
+    const res = await this.call(this.objectUrl(name, key), { method: "DELETE" }, ctx);
+    await this.expectOk(res, ctx);
+    await res.body?.cancel();
+  }
+  /** `GET /v1/buckets/{name}/objects?prefix=&delimiter=&cursor=&limit=`. */
+  async bucketList(name, options) {
+    const ctx = `bucket ${name}`;
+    const query = new URLSearchParams();
+    if (options.prefix !== void 0) query.set("prefix", options.prefix);
+    if (options.delimiter !== void 0) query.set("delimiter", options.delimiter);
+    if (options.cursor !== void 0) query.set("cursor", options.cursor);
+    if (options.limit !== void 0) query.set("limit", String(options.limit));
+    const qs = query.size ? `?${query.toString()}` : "";
+    const url = `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects${qs}`;
+    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    const body = await res.json();
+    return {
+      objects: body.objects.map((o) => ({
+        ...o,
+        etag: o.etag.replace(/"/g, ""),
+        uploaded: new Date(o.uploaded)
+      })),
+      prefixes: body.prefixes ?? [],
+      truncated: body.truncated,
+      cursor: body.cursor ?? void 0
+    };
+  }
+  // --- PostgreSQL ---------------------------------------------------------------------------
+  /** `GET /v1/postgres/{name}?role=app|owner`. */
+  async postgres(name, role) {
+    const ctx = `postgres ${name}`;
+    const url = `${this.baseUrl}/v1/postgres/${encodeURIComponent(name)}?role=${role}`;
+    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    const body = await res.json();
+    return {
+      connectionString: body.connection_string,
+      host: body.host,
+      port: body.port,
+      database: body.database,
+      user: body.user,
+      password: body.password
+    };
+  }
+};
+async function postSqliteQuery(fetchImpl, url, headers, statements, context) {
+  const body = statements.length === 1 ? statements[0] : { batch: statements };
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: toJson(body)
+    });
+  } catch (cause) {
+    throw networkError(context, cause);
+  }
+  if (!res.ok) throw await errorFromResponse(res, context, { sqlite: true });
+  const parsed = await res.json();
+  return parsed.results;
+}
+function objectFromHeaders(key, headers) {
+  const customMetadata = {};
+  headers.forEach((value, name) => {
+    if (name.startsWith(META_PREFIX)) customMetadata[name.slice(META_PREFIX.length)] = value;
+  });
+  const httpMetadata = {};
+  for (const [field, header] of HTTP_METADATA_HEADERS) {
+    const value = headers.get(header);
+    if (value !== null) httpMetadata[field] = value;
+  }
+  const modified = headers.get("last-modified");
+  const contentRange = headers.get("content-range");
+  let size = Number(headers.get("content-length") ?? "0");
+  let range;
+  const m = contentRange ? /bytes (\d+)-(\d+)\/(\d+|\*)/.exec(contentRange) : null;
+  if (m) {
+    range = { offset: Number(m[1]), length: Number(m[2]) - Number(m[1]) + 1 };
+    if (m[3] !== "*") size = Number(m[3]);
+  }
+  return {
+    key,
+    size,
+    etag: (headers.get("etag") ?? "").replace(/^W\//, "").replace(/"/g, ""),
+    uploaded: modified ? new Date(modified) : /* @__PURE__ */ new Date(0),
+    httpMetadata,
+    customMetadata,
+    range
+  };
+}
+
+// src/bucket.ts
+var MAX_KEY_BYTES = 1024;
+var MAX_CUSTOM_METADATA_BYTES = 2048;
+function nonNegativeInteger(n) {
+  return Number.isSafeInteger(n) && n >= 0;
+}
+function rangeHeader(range) {
+  if ("suffix" in range) {
+    if (!nonNegativeInteger(range.suffix) || range.suffix === 0) {
+      throw new InvalidRequestError("invalid", "a suffix range needs a positive integer suffix");
+    }
+    return `bytes=-${range.suffix}`;
+  }
+  if (!nonNegativeInteger(range.offset)) {
+    throw new InvalidRequestError("invalid", "a range offset is a non-negative integer");
+  }
+  if (range.length === void 0) return `bytes=${range.offset}-`;
+  if (!nonNegativeInteger(range.length) || range.length === 0) {
+    throw new InvalidRequestError("invalid", "a range length is a positive integer");
+  }
+  return `bytes=${range.offset}-${range.offset + range.length - 1}`;
+}
+function quoteEtag(etag) {
+  const t = etag.trim();
+  return t === "*" || t.startsWith('"') || t.startsWith('W/"') ? t : `"${t}"`;
+}
+function conditions(onlyIf) {
+  const out = {};
+  if (!onlyIf) return out;
+  if (onlyIf instanceof Headers) {
+    if (onlyIf.has("if-modified-since") || onlyIf.has("if-unmodified-since")) {
+      throw new InvalidRequestError(
+        "invalid",
+        "onlyIf: bindings RPC v1 has entity tag conditions only (if-match, if-none-match)"
+      );
+    }
+    const match = onlyIf.get("if-match");
+    const noneMatch = onlyIf.get("if-none-match");
+    if (match) out.ifMatch = match;
+    if (noneMatch) out.ifNoneMatch = noneMatch;
+    return out;
+  }
+  if (onlyIf.uploadedBefore !== void 0 || onlyIf.uploadedAfter !== void 0) {
+    throw new InvalidRequestError(
+      "invalid",
+      "onlyIf: uploadedBefore/uploadedAfter are not part of bindings RPC v1; use etagMatches or etagDoesNotMatch"
+    );
+  }
+  if (onlyIf.etagMatches) out.ifMatch = quoteEtag(onlyIf.etagMatches);
+  if (onlyIf.etagDoesNotMatch) out.ifNoneMatch = quoteEtag(onlyIf.etagDoesNotMatch);
+  return out;
+}
+function writeHttpMetadata(headers) {
+  for (const [field, header] of HTTP_METADATA_HEADERS) {
+    const value = this.httpMetadata[field];
+    if (value) headers.set(header, value);
+  }
+  headers.set("etag", this.httpEtag);
+}
+function makeObject(o) {
+  const obj = {
+    key: o.key,
+    size: o.size,
+    etag: o.etag,
+    httpEtag: `"${o.etag}"`,
+    uploaded: o.uploaded,
+    httpMetadata: o.httpMetadata ?? {},
+    customMetadata: o.customMetadata ?? {},
+    writeHttpMetadata
+  };
+  if (o.range) obj.range = o.range;
+  return obj;
+}
+function withBody(object, stream) {
+  const response = new Response(stream);
+  return Object.assign(object, {
+    get body() {
+      return response.body ?? new ReadableStream();
+    },
+    get bodyUsed() {
+      return response.bodyUsed;
+    },
+    arrayBuffer: () => response.arrayBuffer(),
+    bytes: async () => new Uint8Array(await response.arrayBuffer()),
+    text: () => response.text(),
+    json: () => response.json(),
+    blob: () => response.blob()
+  });
+}
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+function validateKey(key) {
+  if (typeof key !== "string" || !key) {
+    throw new InvalidRequestError("invalid", "an object key must not be empty");
+  }
+  if (LONE_SURROGATE.test(key)) {
+    throw new InvalidRequestError("invalid", "an object key must be valid Unicode");
+  }
+  if (new TextEncoder().encode(key).length > MAX_KEY_BYTES) {
+    throw new InvalidRequestError("invalid", `an object key has at most ${MAX_KEY_BYTES} bytes`);
+  }
+  if (key === "." || key === "..") {
+    throw new InvalidRequestError("invalid", `the object key ${key} cannot be used in a URL`);
+  }
+}
+var TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+var PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+function normalizeCustomMetadata(metadata) {
+  const out = {};
+  let bytes = 0;
+  for (const [name, value] of Object.entries(metadata ?? {})) {
+    if (!TOKEN.test(name)) {
+      throw new InvalidRequestError(
+        "invalid",
+        `metadata name ${JSON.stringify(name)} is not an HTTP token`
+      );
+    }
+    if (typeof value !== "string" || !PRINTABLE_ASCII.test(value) || value.trim() !== value) {
+      throw new InvalidRequestError(
+        "invalid",
+        `metadata ${name}: values are printable ASCII without leading or trailing spaces`
+      );
+    }
+    const lower = name.toLowerCase();
+    if (Object.hasOwn(out, lower)) {
+      throw new InvalidRequestError("invalid", `metadata name ${lower} is given twice`);
+    }
+    out[lower] = value;
+    bytes += lower.length + value.length;
+  }
+  if (bytes > MAX_CUSTOM_METADATA_BYTES) {
+    throw new TooLargeError(
+      "too_large",
+      `custom metadata has ${bytes} bytes; names and values together have at most ${MAX_CUSTOM_METADATA_BYTES}`
+    );
+  }
+  return out;
+}
+function httpMetadataOf(given) {
+  const out = {};
+  for (const [field, header] of HTTP_METADATA_HEADERS) {
+    const value = given instanceof Headers ? given.get(header) : given?.[field];
+    if (value) out[field] = value;
+  }
+  return out;
+}
+var BucketBinding = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  kind = "bucket";
+  async get(key, options = {}) {
+    validateKey(key);
+    const request = conditions(options.onlyIf);
+    if (options.range) request.range = rangeHeader(options.range);
+    let found;
+    try {
+      found = await this.backend.get(key, request);
+    } catch (err) {
+      if (!(err instanceof PreconditionFailedError || err instanceof NotModifiedError)) throw err;
+      const meta = await this.backend.get(key, { head: true });
+      return meta ? makeObject(meta.object) : null;
+    }
+    if (!found) return null;
+    return withBody(makeObject(found.object), found.body ?? new ReadableStream());
+  }
+  /** Metadata only, or `null` when the object does not exist. */
+  async head(key) {
+    validateKey(key);
+    const found = await this.backend.get(key, { head: true });
+    return found ? makeObject(found.object) : null;
+  }
+  /** Stores an object; streams are sent as they are read (≤ 5 GiB). */
+  async put(key, value, options = {}) {
+    validateKey(key);
+    const customMetadata = normalizeCustomMetadata(options.customMetadata);
+    const httpMetadata = httpMetadataOf(options.httpMetadata);
+    let body;
+    if (value === null || typeof value === "string" || value instanceof ReadableStream) {
+      body = value;
+    } else if (value instanceof Blob) {
+      body = value;
+      if (!httpMetadata.contentType && value.type) httpMetadata.contentType = value.type;
+    } else if (value instanceof ArrayBuffer) {
+      body = value;
+    } else {
+      body = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const stored = await this.backend.put(key, body, { httpMetadata, customMetadata });
+    return makeObject({ ...stored, uploaded: /* @__PURE__ */ new Date(), httpMetadata, customMetadata });
+  }
+  /** Deletes one or more objects; missing objects are not an error. */
+  async delete(keys) {
+    const list = Array.isArray(keys) ? keys : [keys];
+    list.forEach(validateKey);
+    await Promise.all(list.map((k) => this.backend.delete(k)));
+  }
+  /** One page of objects; pass `cursor` to continue while `truncated` is true. */
+  async list(options = {}) {
+    if (options.limit !== void 0 && (options.limit < 1 || options.limit > 1e3)) {
+      throw new InvalidRequestError("invalid", "limit must be between 1 and 1000");
+    }
+    const page = await this.backend.list(options);
+    const listing = {
+      objects: page.objects.map((o) => makeObject(o)),
+      delimitedPrefixes: page.prefixes,
+      truncated: page.truncated
+    };
+    if (page.cursor !== void 0) listing.cursor = page.cursor;
+    return listing;
+  }
+};
+function rpcBucketBackend(rpc, name) {
+  return {
+    get: (key, options) => rpc.bucketGet(name, key, options),
+    put: (key, body, options) => rpc.bucketPut(name, key, body, options),
+    delete: (key) => rpc.bucketDelete(name, key),
+    list: (options) => rpc.bucketList(name, options)
+  };
+}
+
+// src/split.ts
+function splitStatements(text) {
+  const out = [];
+  let start = 0;
+  let i = 0;
+  let meaningful = false;
+  const push = (end) => {
+    const stmt = text.slice(start, end).trim();
+    if (meaningful && stmt) out.push(stmt);
+    meaningful = false;
+  };
+  while (i < text.length) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (c === "-" && next === "-") {
+      const nl = text.indexOf("\n", i);
+      i = nl === -1 ? text.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end === -1 ? text.length : end + 2;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      let j = i + 1;
+      while (j < text.length) {
+        if (text[j] === close) {
+          if (close !== "]" && text[j + 1] === close) {
+            j += 2;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      meaningful = true;
+      i = j + 1;
+      continue;
+    }
+    if (c === "$") {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(i));
+      if (m) {
+        const tag2 = m[0];
+        const end = text.indexOf(tag2, i + tag2.length);
+        meaningful = true;
+        i = end === -1 ? text.length : end + tag2.length;
+        continue;
+      }
+    }
+    if (c === ";") {
+      push(i);
+      start = i + 1;
+      i++;
+      continue;
+    }
+    if (!/\s/.test(c)) meaningful = true;
+    i++;
+  }
+  push(text.length);
+  return out;
 }
 
 // src/sqlite.ts
@@ -423,196 +824,6 @@ var SqliteBinding = class {
     return toRaw(result);
   }
 };
-
-// src/transport.ts
-var META_PREFIX = "x-opngw-meta-";
-async function errorFromResponse(response, context) {
-  let code = `http_${response.status}`;
-  let message = response.statusText || `HTTP ${response.status}`;
-  try {
-    const body = await response.json();
-    if (typeof body.error?.code === "string") code = body.error.code;
-    if (typeof body.error?.message === "string") message = body.error.message;
-  } catch {
-  }
-  const text = `${context}: ${message}`;
-  const status = response.status;
-  switch (code) {
-    case "invalid":
-      return new InvalidRequestError(code, text, status);
-    case "not_found":
-      return context.startsWith("bucket") && !/binding/i.test(message) ? new NotFoundError(code, text, status) : new BindingNotFoundError(code, text, status);
-    case "wrong_kind":
-      return new WrongKindError(code, text, status);
-    case "too_large":
-      return new TooLargeError(code, text, status);
-    case "unavailable":
-      return new UnavailableError(code, text, status);
-    case "timeout":
-      return new TimeoutError(code, text, status);
-  }
-  return context.includes("sqlite") ? new SqliteError(code, text, status) : new OpngwError(code, text, status);
-}
-function networkError(context, cause) {
-  const detail = cause instanceof Error ? cause.message : String(cause);
-  return new UnavailableError("unavailable", `${context}: ${detail}`, 0, { cause });
-}
-function encodeKey(key) {
-  return key.split("/").map(encodeURIComponent).join("/");
-}
-var BindingsRpc = class {
-  baseUrl;
-  fetch;
-  constructor(baseUrl, fetchImpl) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-  }
-  async call(url, init, context) {
-    let response;
-    try {
-      response = await this.fetch(url, init);
-    } catch (cause) {
-      throw networkError(context, cause);
-    }
-    return response;
-  }
-  async expectOk(response, context) {
-    if (!response.ok) throw await errorFromResponse(response, context);
-    return response;
-  }
-  async listBindings() {
-    const ctx = "bindings";
-    const res = await this.expectOk(await this.call(`${this.baseUrl}/v1/bindings`, {}, ctx), ctx);
-    return await res.json();
-  }
-  // --- SQLite -------------------------------------------------------------------------------
-  sqliteUrl(name) {
-    return `${this.baseUrl}/v1/sqlite/${encodeURIComponent(name)}/query`;
-  }
-  /** `POST /v1/sqlite/{name}/query`: one statement, or a batch in one transaction. */
-  sqliteQuery(name, statements) {
-    return postSqliteQuery(this.fetch, this.sqliteUrl(name), {}, statements, `sqlite ${name}`);
-  }
-  // --- Buckets ------------------------------------------------------------------------------
-  objectUrl(name, key) {
-    return `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects/${encodeKey(key)}`;
-  }
-  /** `GET`/`HEAD` of an object; `null` for a missing object. */
-  async bucketGet(name, key, options) {
-    const ctx = `bucket ${name}`;
-    const headers = {};
-    if (options.range) headers.range = options.range;
-    const res = await this.call(
-      this.objectUrl(name, key),
-      { method: options.head ? "HEAD" : "GET", headers },
-      ctx
-    );
-    if (res.status === 404) {
-      if (options.head) return null;
-      const err = await errorFromResponse(res, ctx);
-      if (err instanceof BindingNotFoundError) throw err;
-      return null;
-    }
-    await this.expectOk(res, ctx);
-    return { object: objectFromHeaders(key, res.headers), body: options.head ? null : res.body };
-  }
-  /** `PUT` of an object with a streamed or buffered body. */
-  async bucketPut(name, key, body, options) {
-    const ctx = `bucket ${name}`;
-    const headers = {};
-    if (options.contentType) headers["content-type"] = options.contentType;
-    for (const [k, v] of Object.entries(options.customMetadata ?? {})) {
-      headers[META_PREFIX + k.toLowerCase()] = v;
-    }
-    const init = { method: "PUT", headers, body };
-    if (body instanceof ReadableStream) init.duplex = "half";
-    const res = await this.expectOk(await this.call(this.objectUrl(name, key), init, ctx), ctx);
-    return await res.json();
-  }
-  /** `DELETE` of an object (`204`, also for a missing object). */
-  async bucketDelete(name, key) {
-    const ctx = `bucket ${name}`;
-    const res = await this.call(this.objectUrl(name, key), { method: "DELETE" }, ctx);
-    await this.expectOk(res, ctx);
-    await res.body?.cancel();
-  }
-  /** `GET /v1/buckets/{name}/objects?prefix=&delimiter=&cursor=&limit=`. */
-  async bucketList(name, options) {
-    const ctx = `bucket ${name}`;
-    const query = new URLSearchParams();
-    if (options.prefix !== void 0) query.set("prefix", options.prefix);
-    if (options.delimiter !== void 0) query.set("delimiter", options.delimiter);
-    if (options.cursor !== void 0) query.set("cursor", options.cursor);
-    if (options.limit !== void 0) query.set("limit", String(options.limit));
-    const qs = query.size ? `?${query.toString()}` : "";
-    const url = `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects${qs}`;
-    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
-    const body = await res.json();
-    return {
-      objects: body.objects.map((o) => ({ ...o, uploaded: new Date(o.uploaded) })),
-      prefixes: body.prefixes ?? [],
-      truncated: body.truncated,
-      cursor: body.cursor ?? void 0
-    };
-  }
-  // --- PostgreSQL ---------------------------------------------------------------------------
-  /** `GET /v1/postgres/{name}?role=app|owner`. */
-  async postgres(name, role) {
-    const ctx = `postgres ${name}`;
-    const url = `${this.baseUrl}/v1/postgres/${encodeURIComponent(name)}?role=${role}`;
-    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
-    const body = await res.json();
-    return {
-      connectionString: body.connection_string,
-      host: body.host,
-      port: body.port,
-      database: body.database,
-      user: body.user,
-      password: body.password
-    };
-  }
-};
-async function postSqliteQuery(fetchImpl, url, headers, statements, context) {
-  const body = statements.length === 1 ? statements[0] : { batch: statements };
-  let res;
-  try {
-    res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: toJson(body)
-    });
-  } catch (cause) {
-    throw networkError(context, cause);
-  }
-  if (!res.ok) throw await errorFromResponse(res, context);
-  const parsed = await res.json();
-  return parsed.results;
-}
-function objectFromHeaders(key, headers) {
-  const customMetadata = {};
-  headers.forEach((value, name) => {
-    if (name.startsWith(META_PREFIX)) customMetadata[name.slice(META_PREFIX.length)] = value;
-  });
-  const modified = headers.get("last-modified");
-  const contentRange = headers.get("content-range");
-  const length = Number(headers.get("content-length") ?? "0");
-  let size = length;
-  let range;
-  const m = contentRange ? /bytes (\d+)-(\d+)\/(\d+|\*)/.exec(contentRange) : null;
-  if (m) {
-    range = { offset: Number(m[1]), length: Number(m[2]) - Number(m[1]) + 1 };
-    if (m[3] !== "*") size = Number(m[3]);
-  }
-  return {
-    key,
-    size,
-    etag: (headers.get("etag") ?? "").replace(/^W\//, "").replace(/"/g, ""),
-    uploaded: modified ? new Date(modified) : /* @__PURE__ */ new Date(0),
-    contentType: headers.get("content-type") ?? void 0,
-    customMetadata,
-    range
-  };
-}
 
 // src/workerd.ts
 var BASE = "http://opngw-bindings";
