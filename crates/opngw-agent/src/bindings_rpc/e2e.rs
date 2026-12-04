@@ -98,12 +98,24 @@ async fn setup_at(address: &str) -> Setup {
     tokio::spawn(async move {
         let _ = axum::serve(database_listener, opngw_database::router(databases)).await;
     });
+    // The target of the service binding `payments`: another application's component that
+    // echoes what reached it (ADR-0087).
+    let service_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let service_address = service_listener.local_addr().unwrap_or_else(|e| fail(e));
+    tokio::spawn(async move {
+        let _ = axum::serve(service_listener, axum::Router::new().fallback(echo)).await;
+    });
     let pki = crate::testing::pki();
+    // `down.binding.opngw` has no route: the gateway closes the connection as it does when no
+    // instance of the target became ready.
     let gateway = crate::testing::gateway(
         &pki,
         vec![
             ("files.binding.opngw", storage_address),
             ("cache.binding.opngw", database_address),
+            ("payments.binding.opngw", service_address),
         ],
     )
     .await;
@@ -138,6 +150,20 @@ async fn setup_at(address: &str) -> Setup {
                     kind: "sqlite".into(),
                     database_id: Uuid::new_v4().to_string(),
                     token: "test-token".into(),
+                    ..Binding::default()
+                },
+                Binding {
+                    name: "payments".into(),
+                    kind: "service".into(),
+                    component: "api".into(),
+                    caller: "a/production".into(),
+                    ..Binding::default()
+                },
+                Binding {
+                    name: "down".into(),
+                    kind: "service".into(),
+                    component: "api".into(),
+                    caller: "a/production".into(),
                     ..Binding::default()
                 },
                 // The proxy answers the accessor from its configuration; nothing listens there.
@@ -177,6 +203,45 @@ async fn setup_at(address: &str) -> Setup {
         }
     });
     Setup { rpc, _dir: dir }
+}
+
+/// The service binding's target: answers with what reached it (method, path, query, `host`,
+/// `x-opngw-caller`, `content-type`, the body as text) and the header `x-echo: 1`; the path
+/// `/status/<code>` answers with that status.
+async fn echo(request: axum::extract::Request) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 64 << 20)
+        .await
+        .unwrap_or_default();
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let status = parts
+        .uri
+        .path()
+        .strip_prefix("/status/")
+        .and_then(|code| code.parse::<u16>().ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::OK);
+    let answer = json!({
+        "method": parts.method.as_str(),
+        "path": parts.uri.path(),
+        "query": parts.uri.query(),
+        "host": header("host"),
+        "caller": header("x-opngw-caller"),
+        "content_type": header("content-type"),
+        "body": String::from_utf8_lossy(&body),
+        "size": body.len(),
+    });
+    let mut response = axum::response::IntoResponse::into_response((status, axum::Json(answer)));
+    response
+        .headers_mut()
+        .insert("x-echo", hyper::header::HeaderValue::from_static("1"));
+    response
 }
 
 struct Answer {
@@ -664,6 +729,58 @@ async fn sdk_calls_reach_the_data_services() {
     assert_eq!(response.status(), 200);
 }
 
+/// A service binding through the RPC reaches the target over the gateways' bindings listener,
+/// with `host: <component>` and the caller set (a forged caller header replaced); a target
+/// without a ready instance is `503 unavailable` (opngw ADR-0087).
+#[tokio::test]
+async fn service_bindings_reach_the_target_through_the_gateways() {
+    let setup = setup().await;
+    let answer = call(
+        setup.rpc,
+        request("POST", "/v1/service/payments/charges/7?currency=EUR")
+            .header("content-type", "text/plain")
+            .header("x-opngw-caller", "forged/production")
+            .body(body("7 EUR"))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.headers["x-echo"], "1");
+    let echo = answer.json();
+    assert_eq!(echo["method"], "POST");
+    assert_eq!(echo["path"], "/charges/7");
+    assert_eq!(echo["query"], "currency=EUR");
+    assert_eq!(echo["host"], "api");
+    assert_eq!(echo["caller"], "a/production");
+    assert_eq!(echo["body"], "7 EUR");
+    // The target's own status comes back unchanged.
+    let teapot = call(
+        setup.rpc,
+        request("GET", "/v1/service/payments/status/418")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(teapot.status, 418);
+    let down = call(
+        setup.rpc,
+        request("GET", "/v1/service/down/")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(down.status, 503);
+    assert_eq!(down.headers["x-opngw-error"], "unavailable");
+    let wrong = call(
+        setup.rpc,
+        request("GET", "/v1/service/files/")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(wrong.status, 409);
+}
+
 /// Test-only mode for the SDKs' contract tests (opngw-sdk, `scripts/contract-tests.sh`): serves
 /// the bindings RPC on the loopback address in `OPNGW_TEST_BINDINGS_RPC_ADDR` (for example
 /// `127.0.0.1:7787`) against a real storage node and database node, as [`setup_at`] builds them,
@@ -702,7 +819,7 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     // Printed for the scripts that start this mode (cargo test --nocapture).
     println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
     println!(
-        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
     );
     println!("serving the bindings RPC for {seconds} s");
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
