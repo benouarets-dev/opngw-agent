@@ -184,8 +184,17 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     );
     // Agent 0.1.5's set of replaced namespaces is gone; the restored namespace is guarded.
     assert!(!dir.join(".opngw-replaced").exists());
-    assert_eq!(mode(&dir.join("t-a-e-Counter")), GUARDED);
-    assert_eq!(mode(&dir.join("t-a-e-Counter/a.sqlite")), 0o666);
+    if root() {
+        // Root gives them to workerd's user instead of opening their modes.
+        use std::os::unix::fs::MetadataExt;
+        for path in ["t-a-e-Counter", "t-a-e-Counter/a.sqlite"] {
+            let owner = std::fs::metadata(dir.join(path)).unwrap().uid();
+            assert_eq!(owner, 65534, "{path}");
+        }
+    } else {
+        assert_eq!(mode(&dir.join("t-a-e-Counter")), GUARDED);
+        assert_eq!(mode(&dir.join("t-a-e-Counter/a.sqlite")), 0o666);
+    }
     assert!(!pending(&dir, &restore));
     assert!(!dir.join(".opngw-restore-r1").exists());
     // A damaged file leaves the data untouched.
@@ -223,6 +232,26 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// Whether the tests run as root (as under devbuild): root ignores the mode bits the guarded
+/// directories rely on, and `guard` gives a directory to workerd's user instead.
+fn root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let probe = temp("root-probe");
+    let root = std::fs::metadata(&probe).is_ok_and(|m| m.uid() == 0);
+    let _ = std::fs::remove_dir_all(&probe);
+    root
+}
+
+/// Skips a test that relies on mode bits when it runs as root.
+macro_rules! not_as_root {
+    () => {
+        if root() {
+            eprintln!("skipped: runs as root, which ignores the mode bits this test relies on");
+            return;
+        }
+    };
+}
+
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -249,6 +278,7 @@ fn release(dir: &Path) {
 /// one the runner cannot remove later is moved aside once more instead of failing the restore.
 #[tokio::test]
 async fn restores_on_the_same_runner_move_workerds_directories_inside_the_environment() {
+    not_as_root!();
     let dir = temp("same-runner");
     let bucket = MemoryStore::default();
     let prefix = prefix("t/a/production");
@@ -339,6 +369,7 @@ async fn restores_on_the_same_runner_move_workerds_directories_inside_the_enviro
 /// directory: workerd could not write files of the runner's user (ADR-0092 addendum).
 #[test]
 fn guarded_namespace_directories_keep_the_runner_from_creating_files() {
+    not_as_root!();
     let dir = temp("guarded");
     let namespace = dir.join("t-a-e-Counter");
     namespace_dir(&namespace).unwrap();

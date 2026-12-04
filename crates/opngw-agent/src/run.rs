@@ -79,6 +79,14 @@ type Isolates = BTreeMap<String, crate::workerd::Isolate>;
 /// ADR-0121 §2): no replica runs, only their class host while it is needed.
 type Asleep = BTreeSet<String>;
 
+/// Where the parts of a verified assignment besides its workloads go: the isolates' settings,
+/// what is retired and the sleeping containers.
+type Companions = (
+    watch::Sender<Arc<Isolates>>,
+    watch::Sender<Arc<crate::volumes::Retired>>,
+    watch::Sender<Arc<Asleep>>,
+);
+
 /// What a verified assignment carries: the workloads, the isolates' settings, what is retired
 /// (opngw ADR-0120 addendum) and the sleeping containers.
 type Opened = (Assignment, Isolates, crate::volumes::Retired, Asleep);
@@ -410,11 +418,7 @@ async fn watch_assignments(
     verifier: Arc<Verifier>,
     state_dir: PathBuf,
     assigned: watch::Sender<Option<Arc<Assignment>>>,
-    (isolates, retired, asleep): (
-        watch::Sender<Arc<Isolates>>,
-        watch::Sender<Arc<crate::volumes::Retired>>,
-        watch::Sender<Arc<Asleep>>,
-    ),
+    (isolates, retired, asleep): Companions,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {

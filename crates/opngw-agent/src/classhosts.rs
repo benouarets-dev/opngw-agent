@@ -489,97 +489,22 @@ impl ClassHosts {
         self.slept
             .retain(|id, _| desired.iter().any(|(w, _)| &w.id == id));
         for (workload, namespaces) in &desired {
-            let classes: Vec<String> = namespaces.iter().map(|n| n.class_name.clone()).collect();
             let env_key = format!("{}/{}", workload.application, workload.environment);
+            let woken = wakes
+                .get(&format!("{env_key}/{}", workload.component))
+                .copied();
             let sleeping = asleep.contains(&workload.id);
-            // Not ready yet (starting, or asleep): the proxy holds events for it meanwhile.
-            let pending = ObjectHost {
-                component: workload.component.clone(),
-                address: String::new(),
-                asleep: sleeping,
-            };
-            let mut report = ObjectHostReport {
-                application: workload.application.clone(),
-                environment: workload.environment.clone(),
-                component: workload.component.clone(),
-                runtime: "container".into(),
-                state: "starting".into(),
-                classes: classes.clone(),
-                ..ObjectHostReport::default()
-            };
-            if sleeping {
-                let woken = wakes
-                    .get(&format!("{env_key}/{}", workload.component))
-                    .copied();
-                let existing = current.get(&workload.id);
-                if !self.wanted_asleep(workload, namespaces, existing.is_some(), woken) {
-                    if let Some(container) = existing {
-                        tracing::info!(
-                            workload = workload.id,
-                            "class host idle while its environment sleeps; stopping it"
-                        );
-                        if let Err(error) = self.docker.remove(&container.id).await {
-                            errors.push(format!("{}: {error}", workload.id));
-                        }
-                        if let Some(registry) = self
-                            .known
-                            .remove(&container.id)
-                            .and_then(|known| known.registry)
-                        {
-                            self.slept.insert(workload.id.clone(), registry);
-                        }
-                    }
-                    report.state = "asleep".into();
-                    if let Some(registry) = self.slept.get(&workload.id) {
-                        report.language.clone_from(&registry.language);
-                        report.sdk_version.clone_from(&registry.version);
-                        report.classes.clone_from(&registry.classes);
-                    }
-                    addresses.entry(env_key).or_default().push(pending);
-                    reports.push(report);
-                    continue;
-                }
-            } else {
-                self.active.remove(&workload.id);
-            }
-            let container = match current.get(&workload.id) {
-                Some(container) => container.clone(),
-                None => match self.create(workload, namespaces).await {
-                    Ok(()) => {
-                        addresses.entry(env_key).or_default().push(pending);
-                        reports.push(report);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(workload = workload.id, error, "class host not started");
-                        report.state = "failed".into();
-                        report.message = error.chars().take(1024).collect();
-                        errors.push(format!("{}: {error}", workload.id));
-                        reports.push(report);
-                        continue;
-                    }
-                },
-            };
-            if container.state != "running" {
-                if container.state == "exited" || container.state == "dead" {
-                    report.state = "failed".into();
-                    report.message = "the class host stopped; it is started again".into();
-                    let _ = self.docker.start(&container.id).await;
-                } else {
-                    addresses.entry(env_key).or_default().push(pending);
-                }
-                reports.push(report);
-                continue;
-            }
-            self.probe(workload, &container).await;
-            if let Some(mut host) = self
-                .running(workload, &container, &classes, &mut report)
-                .await
-            {
-                host.asleep = sleeping;
+            let (report, host) = self
+                .host(
+                    workload,
+                    namespaces,
+                    current.get(&workload.id),
+                    (sleeping, woken),
+                    &mut errors,
+                )
+                .await;
+            if let Some(host) = host {
                 addresses.entry(env_key).or_default().push(host);
-            } else if report.state == "starting" {
-                addresses.entry(env_key).or_default().push(pending);
             }
             reports.push(report);
         }
@@ -592,6 +517,110 @@ impl ClassHosts {
             }
         });
         (reports, errors)
+    }
+
+    /// One class host brought in line: its report, and its entry for the proxy (`None`: the
+    /// proxy has none; an empty address: it starts or sleeps). `sleeping`: whether its
+    /// environment sleeps, and the proxy's request of this pass if there was one.
+    async fn host(
+        &mut self,
+        workload: &Workload,
+        namespaces: &[Namespace],
+        existing: Option<&crate::docker::HostContainer>,
+        (sleeping, woken): (bool, Option<Instant>),
+        errors: &mut Vec<String>,
+    ) -> (ObjectHostReport, Option<ObjectHost>) {
+        let classes: Vec<String> = namespaces.iter().map(|n| n.class_name.clone()).collect();
+        // Not ready yet (starting, or asleep): the proxy holds events for it meanwhile.
+        let pending = ObjectHost {
+            component: workload.component.clone(),
+            address: String::new(),
+            asleep: sleeping,
+        };
+        let mut report = ObjectHostReport {
+            application: workload.application.clone(),
+            environment: workload.environment.clone(),
+            component: workload.component.clone(),
+            runtime: "container".into(),
+            state: "starting".into(),
+            classes: classes.clone(),
+            ..ObjectHostReport::default()
+        };
+        if sleeping {
+            if !self.wanted_asleep(workload, namespaces, existing.is_some(), woken) {
+                self.stop_asleep(workload, existing, &mut report, errors)
+                    .await;
+                return (report, Some(pending));
+            }
+        } else {
+            self.active.remove(&workload.id);
+        }
+        let Some(container) = existing.cloned() else {
+            return match self.create(workload, namespaces).await {
+                Ok(()) => (report, Some(pending)),
+                Err(error) => {
+                    tracing::warn!(workload = workload.id, error, "class host not started");
+                    report.state = "failed".into();
+                    report.message = error.chars().take(1024).collect();
+                    errors.push(format!("{}: {error}", workload.id));
+                    (report, None)
+                }
+            };
+        };
+        if container.state != "running" {
+            if container.state == "exited" || container.state == "dead" {
+                report.state = "failed".into();
+                report.message = "the class host stopped; it is started again".into();
+                let _ = self.docker.start(&container.id).await;
+                return (report, None);
+            }
+            return (report, Some(pending));
+        }
+        self.probe(workload, &container).await;
+        let host = match self
+            .running(workload, &container, &classes, &mut report)
+            .await
+        {
+            Some(mut host) => {
+                host.asleep = sleeping;
+                Some(host)
+            }
+            None => (report.state == "starting").then_some(pending),
+        };
+        (report, host)
+    }
+
+    /// Stops the class host of a sleeping environment (if it runs) and reports it asleep with
+    /// what its SDK registered.
+    async fn stop_asleep(
+        &mut self,
+        workload: &Workload,
+        existing: Option<&crate::docker::HostContainer>,
+        report: &mut ObjectHostReport,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(container) = existing {
+            tracing::info!(
+                workload = workload.id,
+                "class host idle while its environment sleeps; stopping it"
+            );
+            if let Err(error) = self.docker.remove(&container.id).await {
+                errors.push(format!("{}: {error}", workload.id));
+            }
+            if let Some(registry) = self
+                .known
+                .remove(&container.id)
+                .and_then(|known| known.registry)
+            {
+                self.slept.insert(workload.id.clone(), registry);
+            }
+        }
+        report.state = "asleep".into();
+        if let Some(registry) = self.slept.get(&workload.id) {
+            report.language.clone_from(&registry.language);
+            report.sdk_version.clone_from(&registry.version);
+            report.classes.clone_from(&registry.classes);
+        }
     }
 
     /// A running class host's report from its registry, and its address once every class of its
