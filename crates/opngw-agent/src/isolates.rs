@@ -226,6 +226,9 @@ struct Plan {
     sockets: Option<String>,
     /// Subdirectory of the `objects` volume of an object host (opngw ADR-0091).
     objects: Option<String>,
+    /// A restore of the object host's Durable Objects, applied before it starts (opngw
+    /// ADR-0092).
+    restore: Option<crate::objects_backup::Restore>,
 }
 
 /// Runs the runner's isolate hosts.
@@ -245,6 +248,9 @@ pub struct Hosts {
     created: bool,
     /// Groups whose isolates all sleep, and since when (this runner's pass that saw it first).
     asleep_since: HashMap<String, Instant>,
+    /// Where restores of Durable Objects come from (opngw ADR-0092): the control plane's channel
+    /// (for the backup bucket) and the `objects` volume's lock.
+    backups: Option<(Channel, crate::objects_backup::Lock)>,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -278,7 +284,16 @@ impl Hosts {
             secrets: HashMap::new(),
             created: false,
             asleep_since: HashMap::new(),
+            backups: None,
         }
+    }
+
+    /// Restores Durable Objects from the runner's backup bucket before an object host starts
+    /// (opngw ADR-0092).
+    #[must_use]
+    pub fn with_backups(mut self, channel: Channel, lock: crate::objects_backup::Lock) -> Self {
+        self.backups = Some((channel, lock));
+        self
     }
 
     /// Whether a generation waits for its first answer (the runner then passes faster).
@@ -569,6 +584,11 @@ impl Hosts {
         } else {
             members.first().map(|d| objects_subdir(&d.workload))
         };
+        let restore = objects.as_ref().and_then(|_| {
+            members
+                .iter()
+                .find_map(|d| crate::objects_backup::requested(&d.workload.env))
+        });
         let mut workers = Vec::new();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut memory = BASE_MEMORY;
@@ -714,6 +734,7 @@ impl Hosts {
             "cpu": cpu_millis,
             "sockets": sockets,
             "objects": objects,
+            "restore": restore.as_ref().map(|r| &r.id),
             "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
         });
         let spec = workerd::hex(
@@ -729,6 +750,7 @@ impl Hosts {
             cpu_millis,
             sockets,
             objects,
+            restore,
         }))
     }
 
@@ -875,6 +897,10 @@ impl Hosts {
         }
         if let (Some(subdir), Some(objects)) = (&plan.objects, &self.settings.objects) {
             objects_dir(&objects.local.join(subdir))?;
+            if let Some(restore) = &plan.restore {
+                self.restore_objects(&objects.local.join(subdir), subdir, restore)
+                    .await?;
+            }
         }
         let config = host_config(
             group,
@@ -902,6 +928,43 @@ impl Hosts {
             spec = plan.spec,
             isolates = plan.serves.len(),
             "isolate host started"
+        );
+        Ok(())
+    }
+
+    /// Puts a backup in place of an object host's Durable Objects, once per restore; the host's
+    /// previous generation has stopped (opngw ADR-0092).
+    async fn restore_objects(
+        &self,
+        dir: &std::path::Path,
+        subdir: &str,
+        restore: &crate::objects_backup::Restore,
+    ) -> Result<(), String> {
+        if !crate::objects_backup::pending(dir, restore) {
+            return Ok(());
+        }
+        let (channel, lock) = self
+            .backups
+            .as_ref()
+            .ok_or("this runner restores no Durable Objects")?;
+        let bucket = crate::pgbackup::target(channel, &self.token)
+            .await
+            .ok_or("restore of Durable Objects: the control plane gave no backup bucket")?;
+        let _guard = lock.lock().await;
+        let started = Instant::now();
+        let files = crate::objects_backup::restore(
+            bucket.as_ref(),
+            (dir, &crate::objects_backup::prefix(subdir)),
+            restore,
+        )
+        .await
+        .map_err(|e| format!("restore of Durable Objects: {e}"))?;
+        tracing::info!(
+            environment = subdir,
+            backup = restore.backup,
+            files,
+            ms = started.elapsed().as_millis(),
+            "Durable Objects restored"
         );
         Ok(())
     }
@@ -1125,14 +1188,33 @@ fn objects_dir(dir: &std::path::Path) -> Result<(), String> {
 }
 
 /// The earliest alarm in a namespace's `metadata.sqlite`, read-only; `None` without one.
+///
+/// workerd deletes `-wal` and `-shm` when it closes the database (its host stopped); a read-only
+/// connection would have to create `-shm` then, in a directory of workerd's user (opngw
+/// ADR-0092), so a closed file is read as immutable (it changes only after workerd opened it).
 pub(crate) fn earliest_alarm(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    use rusqlite::OpenFlags;
     if !path.is_file() {
         return None;
     }
-    let connection = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    let with = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name).exists()
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = if with("-wal") || with("-shm") {
+        rusqlite::Connection::open_with_flags(path, flags)
+    } else {
+        let uri = format!(
+            "file:{}?immutable=1",
+            path.to_string_lossy()
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23")
+        );
+        rusqlite::Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    }
     .ok()?;
     let nanos: Option<i64> = connection
         .query_row("SELECT MIN(scheduled_time) FROM _cf_ALARM", [], |row| {

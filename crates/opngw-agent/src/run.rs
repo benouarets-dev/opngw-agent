@@ -257,6 +257,22 @@ pub async fn run(options: Options) -> Result<(), String> {
         },
     ));
 
+    // Backups of Durable Objects (opngw ADR-0092), and their restores before a host starts.
+    let objects_lock: crate::objects_backup::Lock = Arc::default();
+    if let Some(objects) = &options.isolates.objects {
+        tokio::spawn(crate::objects_backup::run(
+            channel.clone(),
+            Arc::clone(&token),
+            updates.clone(),
+            crate::objects_backup::Settings {
+                local: objects.local.clone(),
+                state_dir: options.state_dir.clone(),
+                // The name it joined with, for the manifests (informational).
+                runner: std::env::var("OPNGW_NODE_NAME").unwrap_or_default(),
+                lock: Arc::clone(&objects_lock),
+            },
+        ));
+    }
     let mut client = RunnerClient::new(channel.clone());
     let hosts = crate::isolates::Hosts::new(
         options.isolates,
@@ -266,7 +282,8 @@ pub async fn run(options: Options) -> Result<(), String> {
         auth.clone(),
         client.clone(),
         Arc::clone(&token),
-    );
+    )
+    .with_backups(channel.clone(), objects_lock);
     let mut runner = Runner {
         hosts,
         channel,

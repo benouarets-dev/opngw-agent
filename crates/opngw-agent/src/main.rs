@@ -15,6 +15,7 @@ mod database;
 mod docker;
 mod invocations;
 mod isolates;
+mod objects_backup;
 mod pgbackup;
 mod pgjobs;
 mod pgquery;

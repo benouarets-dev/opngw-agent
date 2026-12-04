@@ -13,6 +13,7 @@ fn plan(sockets: Option<&str>) -> Plan {
         cpu_millis: 200,
         sockets: sockets.map(str::to_owned),
         objects: None,
+        restore: None,
     }
 }
 
