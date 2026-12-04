@@ -52,17 +52,28 @@ async fn setup_at(address: &str) -> Setup {
         .unwrap_or_else(|e| fail(e));
     storage
         .sync(
-            vec![opngw_storage::Bucket {
-                id: Uuid::new_v4(),
-                name: "shop-production-files".into(),
-                tenant,
-                key: [7; 32],
-            }],
+            vec![
+                opngw_storage::Bucket {
+                    id: Uuid::new_v4(),
+                    name: "shop-production-files".into(),
+                    tenant,
+                    key: [7; 32],
+                },
+                opngw_storage::Bucket {
+                    id: Uuid::new_v4(),
+                    name: "shop-production-archive".into(),
+                    tenant,
+                    key: [8; 32],
+                },
+            ],
             vec![opngw_storage::AccessKey {
                 id: "OPNGWTESTKEY".into(),
                 secret: "test-secret".into(),
                 tenant,
-                buckets: vec!["shop-production-files".into()],
+                buckets: vec![
+                    "shop-production-files".into(),
+                    "shop-production-archive".into(),
+                ],
                 write: true,
             }],
         )
@@ -75,6 +86,15 @@ async fn setup_at(address: &str) -> Setup {
     tokio::spawn(async move {
         let _ = axum::serve(storage_listener, opngw_storage::s3::router(storage)).await;
     });
+    let archive = Binding {
+        name: "archive".into(),
+        kind: "bucket".into(),
+        bucket: "shop-production-archive".into(),
+        access_key_id: "OPNGWTESTKEY".into(),
+        secret_access_key: "test-secret".into(),
+        ..Binding::default()
+    };
+    enable_versioning(storage_address, &archive).await;
     let databases = opngw_database::Databases::open(
         &dir.0.join("databases"),
         opngw_database::Limits::default(),
@@ -133,6 +153,7 @@ async fn setup_at(address: &str) -> Setup {
         &pki,
         vec![
             ("files.binding.opngw", storage_address),
+            ("archive.binding.opngw", storage_address),
             ("cache.binding.opngw", database_address),
             ("config.binding.opngw", database_address),
             ("jobs.binding.opngw", database_address),
@@ -163,6 +184,8 @@ async fn setup_at(address: &str) -> Setup {
                     secret_access_key: "test-secret".into(),
                     ..Binding::default()
                 },
+                // Versioning enabled (opngw ADR-0107); `files` stays unversioned.
+                archive,
                 Binding {
                     name: "cache".into(),
                     kind: "sqlite".into(),
@@ -257,6 +280,26 @@ async fn setup_at(address: &str) -> Setup {
         }
     });
     Setup { rpc, _dir: dir }
+}
+
+/// S3's `PutBucketVersioning` (`Enabled`) for the binding's bucket, sent to the storage node
+/// directly.
+async fn enable_versioning(storage: SocketAddr, binding: &Binding) {
+    let document = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+    let request = super::s3::signed(
+        binding,
+        hyper::Method::PUT,
+        &format!("/{}", binding.bucket),
+        "versioning",
+        &[(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from(document.len()),
+        )],
+        body(document),
+    )
+    .unwrap_or_else(|e| fail(e.message().to_owned()));
+    let answer = call(storage, request).await;
+    assert_eq!(answer.status, 200, "{:?}", answer.body);
 }
 
 /// The environment's workflows token the stand-in control plane takes.
@@ -902,6 +945,256 @@ async fn sdk_calls_reach_the_data_services() {
     assert_eq!(response.status(), 200);
 }
 
+/// Object versions of a bucket with versioning (`archive`) and without (`files`), opngw ADR-0107.
+#[tokio::test]
+async fn bucket_versions_reach_the_storage_node() {
+    let setup = setup().await;
+    let rpc = setup.rpc;
+    let send = |method: &str, path: &str| {
+        call(
+            rpc,
+            request(method, path)
+                .body(super::empty())
+                .unwrap_or_else(|e| fail(e)),
+        )
+    };
+    let put = |path: &'static str, content: &'static str| async move {
+        call(
+            rpc,
+            request("PUT", path)
+                .header("content-length", content.len().to_string())
+                .body(body(content))
+                .unwrap_or_else(|e| fail(e)),
+        )
+        .await
+    };
+    let header = |answer: &Answer, name: &str| {
+        answer
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let key = "/v1/buckets/archive/objects/docs/v.txt";
+    let at = |version: &str| {
+        format!(
+            "{key}?version_id={}",
+            url::form_urlencoded::byte_serialize(version.as_bytes()).collect::<String>()
+        )
+    };
+
+    // Two uploads, two versions; the answer and its header name each.
+    let first = put(key, "one").await;
+    assert_eq!(first.status, 200, "{:?}", first.body);
+    let v1 = first.json()["version_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!v1.is_empty() && v1 != "null");
+    assert_eq!(header(&first, "x-opngw-version-id").as_deref(), Some(&*v1));
+    let second = put(key, "two!").await;
+    let v2 = second.json()["version_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!v2.is_empty() && v2 != v1);
+
+    // Reads by version id, with ranges; the current one without.
+    let old = send("GET", &at(&v1)).await;
+    assert_eq!((old.status.as_u16(), &old.body[..]), (200, &b"one"[..]));
+    assert_eq!(header(&old, "x-opngw-version-id").as_deref(), Some(&*v1));
+    let current = send("GET", key).await;
+    assert_eq!(&current.body[..], b"two!");
+    assert_eq!(
+        header(&current, "x-opngw-version-id").as_deref(),
+        Some(&*v2)
+    );
+    let head = send("HEAD", &at(&v1)).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.headers["content-length"], "3");
+    assert_eq!(header(&head, "x-opngw-version-id").as_deref(), Some(&*v1));
+    let range = call(
+        rpc,
+        request("GET", &at(&v2))
+            .header("range", "bytes=1-")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!((range.status.as_u16(), &range.body[..]), (206, &b"wo!"[..]));
+    let stale = call(
+        rpc,
+        request("GET", &at(&v1))
+            .header(
+                "if-match",
+                format!("\"{}\"", second.json()["etag"].as_str().unwrap_or_default()),
+            )
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(stale.status, 412);
+    for method in ["GET", "HEAD"] {
+        let unknown = send(method, &at("no-such-version")).await;
+        assert_eq!(unknown.status, 404, "{method}");
+        assert_eq!(unknown.headers[super::ERROR_HEADER], "object_not_found");
+        assert!(!unknown.headers.contains_key("x-opngw-delete-marker"));
+    }
+    let empty_id = send("GET", &format!("{key}?version_id=")).await;
+    assert_eq!(empty_id.json()["error"]["code"], "invalid");
+    // Other parameters are ignored as before.
+    let other = send("GET", &format!("{key}?foo=bar")).await;
+    assert_eq!(&other.body[..], b"two!");
+
+    // A second key, and one uploaded in parts (its version id read back after completion).
+    let b = put("/v1/buckets/archive/objects/b.txt", "bee").await;
+    assert_eq!(b.status, 200);
+    let large = call(
+        rpc,
+        request("PUT", "/v1/buckets/archive/objects/large.bin")
+            .body(streamed((9 << 20) + 5))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(large.status, 200, "{:?}", large.body);
+    let large_version = large.json()["version_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!large_version.is_empty() && large_version != "null");
+    let large_head = send("HEAD", "/v1/buckets/archive/objects/large.bin").await;
+    assert_eq!(
+        header(&large_head, "x-opngw-version-id").as_deref(),
+        Some(&*large_version)
+    );
+
+    // Listing versions: `limit` counts keys, pages end at a key boundary.
+    let page = send("GET", "/v1/buckets/archive/versions?limit=1").await;
+    assert_eq!(page.status, 200, "{:?}", page.body);
+    let page = page.json();
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["cursor"], "b.txt");
+    assert_eq!(page["versions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page["versions"][0]["key"], "b.txt");
+    assert_eq!(page["versions"][0]["size"], 3);
+    assert_eq!(page["versions"][0]["etag"], b.json()["etag"]);
+    let page = send("GET", "/v1/buckets/archive/versions?limit=1&cursor=b.txt").await;
+    let page = page.json();
+    assert_eq!(page["cursor"], "docs/v.txt");
+    let versions = &page["versions"];
+    assert_eq!(versions.as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        (
+            versions[0]["version_id"].clone(),
+            versions[0]["latest"].clone(),
+            versions[0]["size"].clone(),
+            versions[0]["delete_marker"].clone()
+        ),
+        (json!(v2), json!(true), json!(4), json!(false))
+    );
+    assert_eq!(
+        (
+            versions[1]["version_id"].clone(),
+            versions[1]["latest"].clone()
+        ),
+        (json!(v1), json!(false))
+    );
+    assert!(
+        versions[1]["uploaded"]
+            .as_str()
+            .is_some_and(|u| u.len() == 24 && u.ends_with('Z'))
+    );
+    let last = send(
+        "GET",
+        "/v1/buckets/archive/versions?cursor=docs%2Fv.txt&limit=1000",
+    )
+    .await
+    .json();
+    assert_eq!(last["truncated"], false);
+    assert_eq!(last["cursor"], Value::Null);
+    assert_eq!(last["versions"][0]["version_id"], json!(large_version));
+
+    // Removing one version for good.
+    let removed = send("DELETE", &at(&v1)).await;
+    assert_eq!(removed.status, 204);
+    assert_eq!(
+        header(&removed, "x-opngw-version-id").as_deref(),
+        Some(&*v1)
+    );
+    assert_eq!(send("GET", &at(&v1)).await.status, 404);
+    let docs = send("GET", "/v1/buckets/archive/versions?prefix=docs/")
+        .await
+        .json();
+    assert_eq!(docs["versions"].as_array().map(Vec::len), Some(1));
+
+    // A plain delete adds a delete marker, named in the answer.
+    let deleted = send("DELETE", key).await;
+    assert_eq!(deleted.status, 204);
+    assert_eq!(
+        header(&deleted, "x-opngw-delete-marker").as_deref(),
+        Some("true")
+    );
+    let marker = header(&deleted, "x-opngw-version-id").unwrap_or_default();
+    assert!(!marker.is_empty() && marker != v2);
+    let absent = send("GET", key).await;
+    assert_eq!(absent.json()["error"]["code"], "object_not_found");
+    for method in ["GET", "HEAD"] {
+        let at_marker = send(method, &at(&marker)).await;
+        assert_eq!(at_marker.status, 404, "{method}");
+        assert_eq!(at_marker.headers[super::ERROR_HEADER], "object_not_found");
+        assert_eq!(
+            header(&at_marker, "x-opngw-delete-marker").as_deref(),
+            Some("true")
+        );
+    }
+    assert_eq!(&send("GET", &at(&v2)).await.body[..], b"two!");
+    let docs = send("GET", "/v1/buckets/archive/versions?prefix=docs/")
+        .await
+        .json();
+    assert_eq!(
+        docs["versions"][0],
+        json!({
+            "key": "docs/v.txt",
+            "version_id": marker,
+            "latest": true,
+            "delete_marker": true,
+            "size": 0,
+            "etag": null,
+            "uploaded": docs["versions"][0]["uploaded"],
+        })
+    );
+    assert_eq!(docs["versions"][1]["version_id"], json!(v2));
+    assert_eq!(docs["versions"][1]["latest"], false);
+    // Removing the marker brings the newest version back.
+    assert_eq!(send("DELETE", &at(&marker)).await.status, 204);
+    assert_eq!(&send("GET", key).await.body[..], b"two!");
+
+    // Listing errors.
+    for query in ["limit=0", "limit=1001", "limit=x"] {
+        let bad = send("GET", &format!("/v1/buckets/archive/versions?{query}")).await;
+        assert_eq!(
+            (bad.status.as_u16(), bad.json()["error"]["code"].clone()),
+            (400, json!("invalid")),
+            "{query}"
+        );
+    }
+    let post = send("POST", "/v1/buckets/archive/versions").await;
+    assert_eq!(post.status, 405);
+    assert_eq!(post.headers["allow"], "GET");
+
+    // A bucket that never had versioning: no version ids but S3's `null`, no delete markers.
+    let plain = put("/v1/buckets/files/objects/plain.txt", "p").await;
+    assert_eq!(plain.json()["version_id"], Value::Null);
+    assert!(!plain.headers.contains_key("x-opngw-version-id"));
+    let listed = send("GET", "/v1/buckets/files/versions").await.json();
+    assert_eq!(listed["versions"][0]["version_id"], "null");
+    assert_eq!(listed["versions"][0]["latest"], true);
+    let gone = send("DELETE", "/v1/buckets/files/objects/plain.txt").await;
+    assert_eq!(gone.status, 204);
+    assert!(!gone.headers.contains_key("x-opngw-delete-marker"));
+    assert!(!gone.headers.contains_key("x-opngw-version-id"));
+}
+
 /// A service binding through the RPC reaches the target over the gateways' bindings listener,
 /// with `host: <component>` and the caller set (a forged caller header replaced); a target
 /// without a ready instance is `503 unavailable` (opngw ADR-0087).
@@ -1229,7 +1522,7 @@ async fn kv_and_queues_reach_the_database() {
 /// for `OPNGW_TEST_BINDINGS_RPC_SECONDS` (default 1800) or until the process is stopped. Without
 /// the variable it does nothing, so `cargo test` passes it by.
 ///
-/// Bindings: `files` (bucket), `cache` (SQLite), `gone` (SQLite whose database does not exist:
+/// Bindings: `files` (bucket), `archive` (bucket with versioning enabled), `cache` (SQLite), `gone` (SQLite whose database does not exist:
 /// `502 unavailable`), `db` (PostgreSQL; the accessor answers from the configuration, no server
 /// behind it), `config` (KV namespace), `jobs` and `jobs-dlq` (queues of one queue database;
 /// nothing delivers to push consumers here, pull them). Start it with
@@ -1263,7 +1556,7 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     // Printed for the scripts that start this mode (cargo test --nocapture).
     println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
     println!(
-        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"archive":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
     );
     println!("serving the bindings RPC for {seconds} s");
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;

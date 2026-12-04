@@ -12,6 +12,19 @@
 //! evaluates them (RFC 9110's order; a date condition needs an existing object) and pins what it
 //! read with the storage node's atomic `If-Match: "<etag>"` / `If-None-Match: *`, so an object
 //! that changes in between fails with `412` too.
+//!
+//! Versions (opngw ADR-0107): `GET`/`HEAD`/`DELETE …/objects/{key}?version_id={id}` address one
+//! version (S3's `versionId`, passed on percent-encoded; the ids are opaque). Answers carry the
+//! storage node's `x-amz-version-id` as `x-opngw-version-id` and `x-amz-delete-marker` as
+//! `x-opngw-delete-marker`; a `PUT` answers `"version_id"` (`null` when the bucket never had
+//! versioning). A version id naming a delete marker reads as `404 object_not_found` with
+//! `x-opngw-delete-marker: true` (S3 answers `405`). `DELETE` with a version id removes that
+//! version for good; without one, a versioned bucket gets a delete marker. Where the storage
+//! node leaves an id out (completing a multipart upload, adding a delete marker), the proxy reads
+//! it back: the current version if it still has the uploaded entity tag, or the key's newest
+//! version if it is a delete marker. `GET …/versions?prefix=&cursor=&limit=` lists versions and
+//! delete markers by key, newest first per key; `limit` counts keys and a page ends at a key
+//! boundary (the storage node's `ListObjectVersions`).
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -47,6 +60,10 @@ const DOCUMENT: usize = 8 << 20;
 const REGION: &str = "auto";
 const META_SDK: &str = "x-opngw-meta-";
 const META_S3: &str = "x-amz-meta-";
+const VERSION_S3: &str = "x-amz-version-id";
+const VERSION_SDK: &str = "x-opngw-version-id";
+const MARKER_S3: &str = "x-amz-delete-marker";
+const MARKER_SDK: &str = "x-opngw-delete-marker";
 /// Headers of an object passed to the SDK as they are.
 const OBJECT_HEADERS: [HeaderName; 10] = [
     CONTENT_TYPE,
@@ -74,6 +91,12 @@ pub(super) async fn serve(
         }
         return list(caller, binding, request.uri().query().unwrap_or("")).await;
     }
+    if rest == "versions" {
+        if request.method() != Method::GET {
+            return Err(super::method_not_allowed("GET"));
+        }
+        return list_versions(caller, binding, request.uri().query().unwrap_or("")).await;
+    }
     let Some(raw) = rest.strip_prefix("objects/") else {
         return Err(super::unknown());
     };
@@ -83,11 +106,54 @@ pub(super) async fn serve(
         return Err(Failure::invalid("a key has 1 to 1024 bytes"));
     }
     match *request.method() {
-        Method::GET | Method::HEAD => get(request, caller, binding, &key).await,
+        Method::GET | Method::HEAD => {
+            let version = version_id(request.uri().query())?;
+            get(request, caller, binding, &key, version.as_deref()).await
+        }
         Method::PUT => put(request, caller, binding, &key).await,
-        Method::DELETE => delete(caller, binding, &key).await,
+        Method::DELETE => {
+            let version = version_id(request.uri().query())?;
+            delete(caller, binding, &key, version.as_deref()).await
+        }
         _ => Err(super::method_not_allowed("GET, HEAD, PUT, DELETE")),
     }
+}
+
+/// The `version_id` of an object call's query (the last one if repeated); other parameters are
+/// ignored.
+fn version_id(query: Option<&str>) -> Result<Option<String>, Failure> {
+    let version = url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
+        .filter(|(name, _)| name == "version_id")
+        .map(|(_, value)| value.into_owned())
+        .last();
+    match version {
+        Some(v) if v.is_empty() || v.len() > MAX_KEY => {
+            Err(Failure::invalid("a version_id has 1 to 1024 bytes"))
+        }
+        version => Ok(version),
+    }
+}
+
+/// S3's `versionId` query for a version, if any.
+fn version_query(version: Option<&str>) -> String {
+    version.map_or_else(String::new, |v| query(&[("versionId", v)]))
+}
+
+/// The storage node's version headers as the SDK's.
+fn version_headers(headers: &HeaderMap) -> Vec<(&'static str, HeaderValue)> {
+    [(VERSION_S3, VERSION_SDK), (MARKER_S3, MARKER_SDK)]
+        .into_iter()
+        .filter_map(|(s3, sdk)| headers.get(s3).map(|v| (sdk, v.clone())))
+        .collect()
+}
+
+/// The `x-amz-version-id` of an answer.
+fn version_of(response: &Response<Incoming>) -> Option<String> {
+    response
+        .headers()
+        .get(VERSION_S3)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
 }
 
 fn object_path(binding: &Binding, key: &str) -> String {
@@ -115,7 +181,7 @@ fn query(pairs: &[(&str, &str)]) -> String {
 
 /// A request signed with the binding's key; the payload is not signed (the gateway connection
 /// is authenticated and encrypted).
-fn signed(
+pub(super) fn signed(
     binding: &Binding,
     method: Method,
     path: &str,
@@ -218,6 +284,7 @@ fn failure(status: StatusCode, body: &[u8]) -> Failure {
     let message = tag(&text, "Message").unwrap_or_else(|| status.to_string());
     match (status.as_u16(), code.as_str()) {
         (404, "NoSuchKey" | "") => Failure::new(404, "object_not_found", "no such object"),
+        (404, "NoSuchVersion") => Failure::new(404, "object_not_found", "no such version"),
         (404, "NoSuchUpload") => Failure::unavailable("the upload was cancelled"),
         (413, _) | (400, "EntityTooLarge") => {
             Failure::new(413, "too_large", "an object has at most 5 GiB")
@@ -234,14 +301,21 @@ fn failure(status: StatusCode, body: &[u8]) -> Failure {
     }
 }
 
-/// Reads the error document of an answer and turns it into a failure.
+/// Reads the error document of an answer and turns it into a failure (with the version headers
+/// the storage node sent).
 async fn refused(response: Response<Incoming>) -> Failure {
     let status = response.status();
     let range = response.headers().get(CONTENT_RANGE).cloned();
+    let versions = version_headers(response.headers());
     let body = read_limited(response.into_body(), DOCUMENT)
         .await
         .unwrap_or_else(|_| Bytes::new());
-    let failure = failure(status, &body);
+    let mut failure = failure(status, &body);
+    for (name, value) in versions {
+        if let Ok(value) = value.to_str() {
+            failure = failure.with_header(name, value.to_owned());
+        }
+    }
     match range.and_then(|r| r.to_str().ok().map(str::to_owned)) {
         Some(range) if status == StatusCode::RANGE_NOT_SATISFIABLE => {
             failure.with_header("content-range", range)
@@ -250,12 +324,14 @@ async fn refused(response: Response<Incoming>) -> Failure {
     }
 }
 
-/// `GET`/`HEAD …/objects/{key}`: the object streamed with its headers; `Range` → `206`.
+/// `GET`/`HEAD …/objects/{key}[?version_id=]`: the object (or that version) streamed with its
+/// headers; `Range` → `206`.
 async fn get(
     request: Request<Incoming>,
     caller: &Caller,
     binding: &Binding,
     key: &str,
+    version: Option<&str>,
 ) -> Result<Response<Body>, Failure> {
     let head = request.method() == Method::HEAD;
     // The storage node ignores a date it cannot read; the SDK hears about it instead.
@@ -278,13 +354,27 @@ async fn get(
         binding,
         method,
         &object_path(binding, key),
-        "",
+        &version_query(version),
         &extra,
         empty(),
     )?;
     let mut sender = upstream(caller, &binding.name).await?;
     let response = send(&mut sender, upstream_request, ANSWER).await?;
     let status = response.status();
+    // S3 refuses to read a delete marker by its version id with `405`.
+    let marker = response
+        .headers()
+        .get(MARKER_S3)
+        .is_some_and(|v| v.as_bytes() == b"true")
+        || (version.is_some() && status == StatusCode::METHOD_NOT_ALLOWED);
+    if marker && !status.is_success() {
+        let mut failure = Failure::new(404, "object_not_found", "the version is a delete marker")
+            .with_header(MARKER_SDK, "true".to_owned());
+        if let Some(version) = version_of(&response).or_else(|| version.map(str::to_owned)) {
+            failure = failure.with_header(VERSION_SDK, version);
+        }
+        return Err(failure);
+    }
     if !matches!(status.as_u16(), 200 | 206 | 304) {
         return Err(refused(response).await);
     }
@@ -293,6 +383,9 @@ async fn get(
         if let Some(value) = response.headers().get(name) {
             builder = builder.header(name, value);
         }
+    }
+    for (name, value) in version_headers(response.headers()) {
+        builder = builder.header(name, value);
     }
     for (name, value) in response.headers() {
         if let Some(rest) = name.as_str().strip_prefix(META_S3) {
@@ -329,7 +422,7 @@ fn object_headers(headers: &HeaderMap) -> Result<Vec<(HeaderName, HeaderValue)>,
     Ok(out)
 }
 
-/// `PUT …/objects/{key}` → `{"key", "size", "etag"}`.
+/// `PUT …/objects/{key}` → `{"key", "size", "etag", "version_id"}`.
 async fn put(
     request: Request<Incoming>,
     caller: &Caller,
@@ -366,7 +459,7 @@ async fn put(
             None => (IF_NONE_MATCH, HeaderValue::from_static("*")),
         });
     }
-    let (size, etag) = if let Some(length) = length {
+    let (size, etag, version) = if let Some(length) = length {
         if length > MAX_OBJECT {
             return Err(Failure::new(
                 413,
@@ -376,28 +469,62 @@ async fn put(
         }
         let stream = body.map_err(Into::into).boxed();
         headers.extend(pin);
-        (
-            length,
-            put_once(&mut sender, binding, &path, headers, stream, length).await?,
-        )
+        let (etag, version) =
+            put_once(&mut sender, binding, &path, headers, stream, length).await?;
+        (length, etag, version)
     } else {
         let (first, ended) = fill(&mut body).await?;
         if ended {
             let size = first.len() as u64;
             headers.extend(pin);
-            (
-                size,
-                put_once(&mut sender, binding, &path, headers, full(first), size).await?,
-            )
+            let (etag, version) =
+                put_once(&mut sender, binding, &path, headers, full(first), size).await?;
+            (size, etag, version)
         } else {
             // The pin goes with the completion, where the storage node decides.
-            multipart(&mut sender, binding, &path, headers, pin, first, &mut body).await?
+            let (size, etag, version) =
+                multipart(&mut sender, binding, &path, headers, pin, first, &mut body).await?;
+            // The storage node's completion carries no version id: the current version is the
+            // upload's while it has the upload's entity tag.
+            let version = match version {
+                Some(version) => Some(version),
+                None => version_with_etag(&mut sender, binding, &path, &etag).await,
+            };
+            (size, etag, version)
         }
     };
-    Ok(json_response(
+    let mut response = json_response(
         200,
-        &json!({ "key": key, "size": size, "etag": etag.trim_matches('"') }),
-    ))
+        &json!({
+            "key": key,
+            "size": size,
+            "etag": etag.trim_matches('"'),
+            "version_id": version,
+        }),
+    );
+    if let Some(version) = version.and_then(|v| HeaderValue::from_str(&v).ok()) {
+        response.headers_mut().insert(VERSION_SDK, version);
+    }
+    Ok(response)
+}
+
+/// The version id of the current object if it has entity tag `etag` (`None` without versioning,
+/// when the object changed meanwhile, or when the storage node does not answer).
+async fn version_with_etag(
+    sender: &mut SendRequest<Body>,
+    binding: &Binding,
+    path: &str,
+    etag: &str,
+) -> Option<String> {
+    let quoted = format!("\"{}\"", etag.trim_matches('"'));
+    let pin = (IF_MATCH, HeaderValue::from_str(&quoted).ok()?);
+    let request = signed(binding, Method::HEAD, path, "", &[pin], empty()).ok()?;
+    let response = send(sender, request, ANSWER).await.ok()?;
+    if response.status().is_success() {
+        version_of(&response)
+    } else {
+        None
+    }
 }
 
 fn header_value(value: &str) -> Result<HeaderValue, Failure> {
@@ -542,14 +669,14 @@ async fn put_once(
     mut headers: Vec<(HeaderName, HeaderValue)>,
     body: Body,
     length: u64,
-) -> Result<String, Failure> {
+) -> Result<(String, Option<String>), Failure> {
     headers.push((CONTENT_LENGTH, HeaderValue::from(length)));
     let request = signed(binding, Method::PUT, path, "", &headers, body)?;
     let response = send(sender, request, ANSWER).await?;
     if !response.status().is_success() {
         return Err(refused(response).await);
     }
-    Ok(etag_of(&response))
+    Ok((etag_of(&response), version_of(&response)))
 }
 
 fn etag_of(response: &Response<Incoming>) -> String {
@@ -588,7 +715,7 @@ async fn multipart(
     pin: Option<(HeaderName, HeaderValue)>,
     first: Bytes,
     body: &mut Incoming,
-) -> Result<(u64, String), Failure> {
+) -> Result<(u64, String, Option<String>), Failure> {
     let request = signed(
         binding,
         Method::POST,
@@ -631,7 +758,7 @@ async fn upload_parts(
     pin: Option<(HeaderName, HeaderValue)>,
     first: Bytes,
     body: &mut Incoming,
-) -> Result<(u64, String), Failure> {
+) -> Result<(u64, String, Option<String>), Failure> {
     let mut parts = Vec::new();
     let mut total = 0u64;
     let (mut chunk, mut ended) = (first, false);
@@ -691,6 +818,7 @@ async fn upload_parts(
     )?;
     let response = send(sender, request, ANSWER).await?;
     let status = response.status();
+    let version = version_of(&response);
     let answer = read_limited(response.into_body(), DOCUMENT)
         .await
         .unwrap_or_else(|_| Bytes::new());
@@ -706,16 +834,24 @@ async fn upload_parts(
             &answer,
         ));
     }
-    Ok((total, tag(&text, "ETag").unwrap_or_default()))
+    Ok((total, tag(&text, "ETag").unwrap_or_default(), version))
 }
 
-/// `DELETE …/objects/{key}` → `204`, also for a missing object.
-async fn delete(caller: &Caller, binding: &Binding, key: &str) -> Result<Response<Body>, Failure> {
+/// `DELETE …/objects/{key}[?version_id=]` → `204`, also for a missing object or version. With a
+/// version id that version goes for good; without one a versioned bucket gets a delete marker
+/// (`x-opngw-delete-marker: true`, its id in `x-opngw-version-id`).
+async fn delete(
+    caller: &Caller,
+    binding: &Binding,
+    key: &str,
+    version: Option<&str>,
+) -> Result<Response<Body>, Failure> {
+    let path = object_path(binding, key);
     let request = signed(
         binding,
         Method::DELETE,
-        &object_path(binding, key),
-        "",
+        &path,
+        &version_query(version),
         &[],
         empty(),
     )?;
@@ -724,10 +860,57 @@ async fn delete(caller: &Caller, binding: &Binding, key: &str) -> Result<Respons
     if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
         return Err(refused(response).await);
     }
-    Response::builder()
-        .status(204)
+    let mut headers = version_headers(response.headers());
+    let marker = version.is_none()
+        && response
+            .headers()
+            .get(MARKER_S3)
+            .is_some_and(|v| v.as_bytes() == b"true");
+    if marker && version_of(&response).is_none() {
+        // The storage node does not name the marker it added: the key's newest version is it,
+        // unless something was written since.
+        drop(response);
+        if let Some(id) = newest_marker(&mut sender, binding, key).await
+            && let Ok(value) = HeaderValue::from_str(&id)
+        {
+            headers.push((VERSION_SDK, value));
+        }
+    }
+    let mut builder = Response::builder().status(204);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder
         .body(empty())
         .map_err(|e| Failure::unavailable(e.to_string()))
+}
+
+/// The version id of `key`'s newest version if that is a delete marker.
+async fn newest_marker(
+    sender: &mut SendRequest<Body>,
+    binding: &Binding,
+    key: &str,
+) -> Option<String> {
+    // Keys come in order, so the first key with this prefix is the key itself.
+    let request = signed(
+        binding,
+        Method::GET,
+        &format!("/{}", binding.bucket),
+        &query(&[("versions", ""), ("prefix", key), ("max-keys", "1")]),
+        &[],
+        empty(),
+    )
+    .ok()?;
+    let response = send(sender, request, ANSWER).await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let document = read_limited(response.into_body(), DOCUMENT).await.ok()?;
+    let listing = versions_listing(&String::from_utf8_lossy(&document));
+    let newest = listing["versions"].get(0)?;
+    (newest["key"] == key && newest["delete_marker"] == true)
+        .then(|| newest["version_id"].as_str().map(str::to_owned))
+        .flatten()
 }
 
 /// `GET …/objects?prefix=&delimiter=&cursor=&limit=` → `{"objects", "prefixes", "truncated",
@@ -787,6 +970,112 @@ async fn list(caller: &Caller, binding: &Binding, raw: &str) -> Result<Response<
     ))
 }
 
+/// `GET …/versions?prefix=&cursor=&limit=` → `{"versions", "truncated", "cursor"}`; `limit`
+/// counts keys.
+async fn list_versions(
+    caller: &Caller,
+    binding: &Binding,
+    raw: &str,
+) -> Result<Response<Body>, Failure> {
+    let mut prefix = String::new();
+    let mut cursor = String::new();
+    let mut limit = 1000u32;
+    for (name, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        match name.as_ref() {
+            "prefix" => prefix = value.into_owned(),
+            "cursor" => cursor = value.into_owned(),
+            "limit" => {
+                limit = value
+                    .parse()
+                    .ok()
+                    .filter(|l| (1..=1000).contains(l))
+                    .ok_or_else(|| Failure::invalid("limit is 1 to 1000"))?;
+            }
+            _ => {}
+        }
+    }
+    let limit = limit.to_string();
+    let mut pairs = vec![("versions", ""), ("max-keys", limit.as_str())];
+    for (name, value) in [("prefix", &prefix), ("key-marker", &cursor)] {
+        if !value.is_empty() {
+            pairs.push((name, value.as_str()));
+        }
+    }
+    let request = signed(
+        binding,
+        Method::GET,
+        &format!("/{}", binding.bucket),
+        &query(&pairs),
+        &[],
+        empty(),
+    )?;
+    let mut sender = upstream(caller, &binding.name).await?;
+    let response = send(&mut sender, request, ANSWER).await?;
+    if !response.status().is_success() {
+        return Err(refused(response).await);
+    }
+    let document = read_limited(response.into_body(), DOCUMENT)
+        .await
+        .map_err(|_| Failure::unavailable("the listing was cut off"))?;
+    Ok(json_response(
+        200,
+        &versions_listing(&String::from_utf8_lossy(&document)),
+    ))
+}
+
+/// The `<Version>` and `<DeleteMarker>` entries of a `ListObjectVersions` answer in document
+/// order (keys ascending, newest first within a key), with whether each is a delete marker.
+fn version_entries(xml: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    loop {
+        let version = rest.find("<Version>");
+        let marker = rest.find("<DeleteMarker>");
+        let (start, name, is_marker) = match (version, marker) {
+            (Some(v), Some(m)) if m < v => (m, "DeleteMarker", true),
+            (Some(v), _) => (v, "Version", false),
+            (None, Some(m)) => (m, "DeleteMarker", true),
+            (None, None) => break,
+        };
+        let after = &rest[start + name.len() + 2..];
+        let close = format!("</{name}>");
+        let Some(end) = after.find(&close) else { break };
+        out.push((&after[..end], is_marker));
+        rest = &after[end + close.len()..];
+    }
+    out
+}
+
+/// The JSON of a `ListObjectVersions` answer.
+fn versions_listing(xml: &str) -> serde_json::Value {
+    let versions: Vec<serde_json::Value> = version_entries(xml)
+        .into_iter()
+        .map(|(entry, marker)| {
+            let etag = tag(entry, "ETag").map(|e| e.trim_matches('"').to_owned());
+            json!({
+                "key": tag(entry, "Key").unwrap_or_default(),
+                "version_id": tag(entry, "VersionId").unwrap_or_else(|| "null".to_owned()),
+                "latest": tag(entry, "IsLatest").as_deref() == Some("true"),
+                "delete_marker": marker,
+                "size": if marker {
+                    0
+                } else {
+                    tag(entry, "Size").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+                },
+                "etag": if marker { None } else { Some(etag.unwrap_or_default()) },
+                "uploaded": tag(entry, "LastModified").unwrap_or_default(),
+            })
+        })
+        .collect();
+    let truncated = tag(xml, "IsTruncated").as_deref() == Some("true");
+    let cursor = tag(xml, "NextKeyMarker").filter(|_| truncated);
+    json!({
+        "versions": versions,
+        "truncated": truncated,
+        "cursor": cursor,
+    })
+}
+
 /// The JSON of a `ListObjectsV2` answer.
 fn listing(xml: &str) -> serde_json::Value {
     let objects: Vec<serde_json::Value> = tags(xml, "Contents")
@@ -844,6 +1133,56 @@ mod tests {
     }
 
     #[test]
+    fn version_listings_become_json() {
+        // As the storage node writes them: versions and delete markers interleaved, keys
+        // ascending, newest first within a key.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><Prefix>a/</Prefix><KeyMarker></KeyMarker><MaxKeys>2</MaxKeys><IsTruncated>true</IsTruncated><NextKeyMarker>a/x &amp; y</NextKeyMarker><DeleteMarker><Key>a/one</Key><VersionId>m3</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-03T12:00:00.000Z</LastModified></DeleteMarker><Version><Key>a/one</Key><VersionId>v2</VersionId><IsLatest>false</IsLatest><LastModified>2026-12-03T11:00:00.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>12</Size><StorageClass>STANDARD</StorageClass></Version><DeleteMarker><Key>a/one</Key><VersionId>m1</VersionId><IsLatest>false</IsLatest><LastModified>2026-12-03T10:30:00.000Z</LastModified></DeleteMarker><Version><Key>a/x &amp; y</Key><VersionId>null</VersionId><IsLatest>true</IsLatest><LastModified>2026-12-03T10:00:00.000Z</LastModified><ETag>"def-2"</ETag><Size>0</Size><StorageClass>STANDARD</StorageClass></Version></ListVersionsResult>"#;
+        assert_eq!(
+            versions_listing(xml),
+            json!({
+                "versions": [
+                    { "key": "a/one", "version_id": "m3", "latest": true, "delete_marker": true, "size": 0, "etag": null, "uploaded": "2026-12-03T12:00:00.000Z" },
+                    { "key": "a/one", "version_id": "v2", "latest": false, "delete_marker": false, "size": 12, "etag": "abc", "uploaded": "2026-12-03T11:00:00.000Z" },
+                    { "key": "a/one", "version_id": "m1", "latest": false, "delete_marker": true, "size": 0, "etag": null, "uploaded": "2026-12-03T10:30:00.000Z" },
+                    { "key": "a/x & y", "version_id": "null", "latest": true, "delete_marker": false, "size": 0, "etag": "def-2", "uploaded": "2026-12-03T10:00:00.000Z" },
+                ],
+                "truncated": true,
+                "cursor": "a/x & y",
+            })
+        );
+        let done = versions_listing(
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>z</NextKeyMarker></ListVersionsResult>",
+        );
+        assert_eq!(
+            done,
+            json!({ "versions": [], "truncated": false, "cursor": null })
+        );
+    }
+
+    #[test]
+    fn version_ids_pass_percent_encoded() {
+        assert_eq!(version_id(None).ok(), Some(None));
+        assert_eq!(
+            version_id(Some("x=1&version_id=a%2Fb+c%3D")).ok(),
+            Some(Some("a/b c=".to_owned()))
+        );
+        assert!(version_id(Some("version_id=")).is_err());
+        assert_eq!(version_query(Some("a/b c=")), "versionId=a%2Fb%20c%3D");
+        assert_eq!(version_query(None), "");
+        let mut headers = HeaderMap::new();
+        headers.insert(VERSION_S3, HeaderValue::from_static("v1"));
+        headers.insert(MARKER_S3, HeaderValue::from_static("true"));
+        assert_eq!(
+            version_headers(&headers),
+            vec![
+                (VERSION_SDK, HeaderValue::from_static("v1")),
+                (MARKER_SDK, HeaderValue::from_static("true")),
+            ]
+        );
+    }
+
+    #[test]
     fn storage_errors_map_to_codes() {
         let error = |status: u16, code: &str| {
             failure(
@@ -852,6 +1191,7 @@ mod tests {
             )
         };
         assert_eq!(error(404, "NoSuchKey").code, "object_not_found");
+        assert_eq!(error(404, "NoSuchVersion").code, "object_not_found");
         assert_eq!(error(416, "InvalidRange").code, "range_not_satisfiable");
         assert_eq!(error(416, "InvalidRange").status, 416);
         assert_eq!(error(403, "AccessDenied").code, "unavailable");
