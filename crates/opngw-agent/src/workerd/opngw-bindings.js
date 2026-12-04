@@ -194,6 +194,7 @@ var CONDITION_HEADERS = [
   ["ifModifiedSince", "if-modified-since"]
 ];
 var META_PREFIX = "x-opngw-meta-";
+var VERSION_HEADER = "x-opngw-version-id";
 var KV_METADATA_HEADER = "x-opngw-kv-metadata";
 var KV_EXPIRATION_HEADER = "x-opngw-kv-expiration";
 var ERROR_HEADER = "x-opngw-error";
@@ -337,8 +338,9 @@ var BindingsRpc = class {
     return postSqliteQuery(this.fetch, this.sqliteUrl(name), {}, statements, `sqlite ${name}`);
   }
   // --- Buckets ------------------------------------------------------------------------------
-  objectUrl(name, key) {
-    return `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects/${encodeKey(key)}`;
+  objectUrl(name, key, versionId) {
+    const version = versionId === void 0 ? "" : `?version_id=${encodeURIComponent(versionId)}`;
+    return `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/objects/${encodeKey(key)}${version}`;
   }
   /**
    * `GET`/`HEAD` of an object; `null` for a missing object (`object_not_found`). A missing
@@ -354,7 +356,7 @@ var BindingsRpc = class {
       if (value) headers[header] = value;
     }
     const res = await this.call(
-      this.objectUrl(name, key),
+      this.objectUrl(name, key, options.versionId),
       { method: options.head ? "HEAD" : "GET", headers },
       ctx
     );
@@ -384,14 +386,49 @@ var BindingsRpc = class {
     if (body instanceof ReadableStream) init.duplex = "half";
     const res = await this.expectOk(await this.call(this.objectUrl(name, key), init, ctx), ctx);
     const stored = await res.json();
-    return { key: stored.key || key, size: stored.size, etag: stored.etag.replace(/"/g, "") };
+    const out = {
+      key: stored.key || key,
+      size: stored.size,
+      etag: stored.etag.replace(/"/g, "")
+    };
+    const version = stored.version_id ?? res.headers.get(VERSION_HEADER);
+    if (version) out.version = version;
+    return out;
   }
-  /** `DELETE` of an object (`204`, also for a missing object). */
-  async bucketDelete(name, key) {
+  /**
+   * `DELETE` of an object (`204`, also for a missing object); with `versionId` that version is
+   * removed for good (ADR-0107).
+   */
+  async bucketDelete(name, key, versionId) {
     const ctx = `bucket ${name}`;
-    const res = await this.call(this.objectUrl(name, key), { method: "DELETE" }, ctx);
+    const res = await this.call(this.objectUrl(name, key, versionId), { method: "DELETE" }, ctx);
     await this.expectOk(res, ctx);
     await res.body?.cancel();
+  }
+  /** `GET /v1/buckets/{name}/versions?prefix=&cursor=&limit=` (ADR-0107; limit counts keys). */
+  async bucketVersions(name, options) {
+    const ctx = `bucket ${name}`;
+    const query = new URLSearchParams();
+    if (options.prefix !== void 0) query.set("prefix", options.prefix);
+    if (options.cursor !== void 0) query.set("cursor", options.cursor);
+    if (options.limit !== void 0) query.set("limit", String(options.limit));
+    const qs = query.size ? `?${query.toString()}` : "";
+    const url = `${this.baseUrl}/v1/buckets/${encodeURIComponent(name)}/versions${qs}`;
+    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    const body = await res.json();
+    return {
+      versions: body.versions.map((v) => ({
+        key: v.key,
+        versionId: v.version_id,
+        latest: v.latest,
+        deleteMarker: v.delete_marker,
+        size: v.size,
+        etag: v.etag === null ? void 0 : v.etag.replace(/"/g, ""),
+        uploaded: new Date(v.uploaded)
+      })),
+      truncated: body.truncated,
+      cursor: body.cursor ?? void 0
+    };
   }
   /** `GET /v1/buckets/{name}/objects?prefix=&delimiter=&cursor=&limit=`. */
   async bucketList(name, options) {
@@ -693,7 +730,7 @@ function objectFromHeaders(key, headers) {
     range = { offset: Number(m[1]), length: Number(m[2]) - Number(m[1]) + 1 };
     if (m[3] !== "*") size = Number(m[3]);
   }
-  return {
+  const object = {
     key,
     size,
     etag: (headers.get("etag") ?? "").replace(/^W\//, "").replace(/"/g, ""),
@@ -702,6 +739,9 @@ function objectFromHeaders(key, headers) {
     customMetadata,
     range
   };
+  const version = headers.get(VERSION_HEADER);
+  if (version) object.version = version;
+  return object;
 }
 
 // src/bucket.ts
@@ -773,6 +813,7 @@ function makeObject(o) {
     writeHttpMetadata
   };
   if (o.range) obj.range = o.range;
+  if (o.version) obj.version = o.version;
   return obj;
 }
 function withBody(object, stream) {
@@ -790,6 +831,12 @@ function withBody(object, stream) {
     json: () => response.json(),
     blob: () => response.blob()
   });
+}
+function versionIdOf(versionId) {
+  if (typeof versionId !== "string" || !versionId || versionId.length > 1024) {
+    throw new InvalidRequestError("invalid", "a version id has 1 to 1024 characters");
+  }
+  return versionId;
 }
 var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 function validateKey(key) {
@@ -857,21 +904,31 @@ var BucketBinding = class {
     validateKey(key);
     const request = conditions(options.onlyIf);
     if (options.range) request.range = rangeHeader(options.range);
+    if (options.versionId !== void 0) request.versionId = versionIdOf(options.versionId);
     let found;
     try {
       found = await this.backend.get(key, request);
     } catch (err) {
       if (!(err instanceof PreconditionFailedError || err instanceof NotModifiedError)) throw err;
-      const meta = await this.backend.get(key, { head: true });
+      const meta = await this.backend.get(key, {
+        head: true,
+        ...request.versionId !== void 0 ? { versionId: request.versionId } : {}
+      });
       return meta ? makeObject(meta.object) : null;
     }
     if (!found) return null;
     return withBody(makeObject(found.object), found.body ?? new ReadableStream());
   }
-  /** Metadata only, or `null` when the object does not exist. */
-  async head(key) {
+  /**
+   * Metadata only, or `null` when the object does not exist; with `versionId` that version's
+   * (`null` also for a delete marker).
+   */
+  async head(key, options = {}) {
     validateKey(key);
-    const found = await this.backend.get(key, { head: true });
+    const found = await this.backend.get(key, {
+      head: true,
+      ...options.versionId !== void 0 ? { versionId: versionIdOf(options.versionId) } : {}
+    });
     return found ? makeObject(found.object) : null;
   }
   async put(key, value, options = {}) {
@@ -909,6 +966,41 @@ var BucketBinding = class {
     list.forEach(validateKey);
     await Promise.all(list.map((k) => this.backend.delete(k)));
   }
+  /**
+   * Removes one version of an object for good (opngw ADR-0107); the newest remaining version
+   * becomes current. A missing version is not an error.
+   */
+  async deleteVersion(key, versionId) {
+    validateKey(key);
+    await this.backend.delete(key, versionIdOf(versionId));
+  }
+  /**
+   * One page of every version and delete marker (opngw ADR-0107); pass `cursor` to continue
+   * while `truncated`. A bucket without versioning lists its objects with the version `"null"`.
+   */
+  async listVersions(options = {}) {
+    if (options.limit !== void 0 && (options.limit < 1 || options.limit > 1e3)) {
+      throw new InvalidRequestError("invalid", "limit must be between 1 and 1000");
+    }
+    const page = await this.backend.listVersions(options);
+    const listing = {
+      versions: page.versions.map((v) => {
+        const out = {
+          key: v.key,
+          versionId: v.versionId,
+          latest: v.latest,
+          deleteMarker: v.deleteMarker,
+          size: v.size,
+          uploaded: v.uploaded
+        };
+        if (v.etag !== void 0) out.etag = v.etag;
+        return out;
+      }),
+      truncated: page.truncated
+    };
+    if (page.cursor !== void 0) listing.cursor = page.cursor;
+    return listing;
+  }
   /** One page of objects; pass `cursor` to continue while `truncated` is true. */
   async list(options = {}) {
     if (options.limit !== void 0 && (options.limit < 1 || options.limit > 1e3)) {
@@ -941,8 +1033,9 @@ function rpcBucketBackend(rpc, name) {
   return {
     get: (key, options) => rpc.bucketGet(name, key, options),
     put: (key, body, options) => rpc.bucketPut(name, key, body, options),
-    delete: (key) => rpc.bucketDelete(name, key),
-    list: (options) => rpc.bucketList(name, options)
+    delete: (key, versionId) => rpc.bucketDelete(name, key, versionId),
+    list: (options) => rpc.bucketList(name, options),
+    listVersions: (options) => rpc.bucketVersions(name, options)
   };
 }
 
