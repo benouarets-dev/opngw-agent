@@ -47,6 +47,7 @@ x509-parser = "0.18"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1"
+rusqlite = "0.43"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 similar = { version = "3.2", default-features = false, features = ["std"] }

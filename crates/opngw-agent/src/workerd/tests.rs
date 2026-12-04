@@ -240,6 +240,8 @@ fn worker(name: &str, port: u16, network: &str, bindings: &[(&str, &str)]) -> Wo
             .collect(),
         network: network.into(),
         socket: format!("{network}.sock"),
+        namespaces: Vec::new(),
+        objects: Vec::new(),
     }
 }
 
@@ -250,6 +252,7 @@ fn configs_name_one_service_and_socket_per_isolate() {
             worker("shop-api", 8100, "app-prod", &[("cache", "sqlite")]),
             worker("shop-web", 8101, "app-prod", &[]),
         ],
+        objects: false,
         heap_mib: Some(128),
     });
     assert!(config.contains("v8Flags = [\"--max-old-space-size=128\"]"));
@@ -277,6 +280,7 @@ fn configs_name_one_service_and_socket_per_isolate() {
     // A host without bindings needs no extension module.
     let plain = render(&Host {
         workers: vec![worker("shop-web", 8101, "app-prod", &[])],
+        objects: false,
         heap_mib: None,
     });
     assert!(!plain.contains("extensions"));
@@ -356,6 +360,7 @@ async fn workerd_serves_the_generated_config() {
             worker("edge", edge, "app-prod", &[("cache", "sqlite")]),
             worker("other", other, "app-test", &[]),
         ],
+        objects: false,
         heap_mib: Some(64),
     })
     .replace("*:", "127.0.0.1:");
@@ -498,6 +503,8 @@ async fn workerd_passes_invocations_through_the_entry_module() {
             bindings: BTreeMap::new(),
             network: "app-prod".into(),
             socket: "app-prod.sock".into(),
+            namespaces: Vec::new(),
+            objects: Vec::new(),
         }
     };
     let config = render(&Host {
@@ -506,6 +513,7 @@ async fn workerd_passes_invocations_through_the_entry_module() {
             make("plain", plain, "index.js", Some("s3cret")),
             make("classy", classy, "index.js", None),
         ],
+        objects: false,
         heap_mib: Some(64),
     })
     .replace("*:", "127.0.0.1:")
@@ -689,4 +697,226 @@ async fn workerd_passes_invocations_through_the_entry_module() {
     child.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     result.expect("workerd did not answer in time");
+}
+
+#[test]
+fn object_hosts_define_namespaces_on_their_disk() {
+    let mut chat = worker("shop-chat", 8100, "app-prod", &[]);
+    chat.namespaces = vec![Namespace {
+        class_name: "ChatRoom".into(),
+        unique_key: unique_key("app-1", "production", "ChatRoom"),
+    }];
+    let rooms = ObjectBinding {
+        name: "rooms".into(),
+        class_name: "ChatRoom".into(),
+        service: "shop-chat".into(),
+    };
+    chat.objects = vec![rooms.clone()];
+    let mut web = worker("shop-web", 8101, "app-prod", &[]);
+    web.objects = vec![rooms];
+    let config = render(&Host {
+        workers: vec![chat, web],
+        objects: true,
+        heap_mib: None,
+    });
+    assert!(config.contains(
+        "(name = \"opngw-objects\", disk = (path = \"/var/lib/opngw-objects\", writable = true))"
+    ));
+    assert!(config.contains(
+        "durableObjectNamespaces = [(className = \"ChatRoom\", uniqueKey = \"app-1-production-ChatRoom\", enableSql = true)], durableObjectStorage = (localDisk = \"opngw-objects\")"
+    ));
+    assert_eq!(
+        config
+            .matches("(name = \"rooms\", durableObjectNamespace = (className = \"ChatRoom\", serviceName = \"shop-chat\"))")
+            .count(),
+        2
+    );
+    assert_eq!(config.matches("durableObjectNamespaces").count(), 1);
+}
+
+#[test]
+fn durable_objects_are_described_apart_from_the_proxys_bindings() {
+    let env = BTreeMap::from([(
+        "OPNGW_BINDINGS".to_owned(),
+        r#"{"rooms":{"kind":"durable_object","class_name":"ChatRoom","component":"chat"},"bad":{"kind":"durable_object","class_name":"1x","component":"chat"},"cache":{"kind":"sqlite"}}"#
+            .to_owned(),
+    )]);
+    assert_eq!(
+        described_objects(&env),
+        [DescribedObject {
+            name: "rooms".into(),
+            class_name: "ChatRoom".into(),
+            component: "chat".into(),
+        }]
+    );
+    let (_, bindings) = Worker::environment(&env, BTreeMap::new());
+    assert_eq!(
+        bindings,
+        BTreeMap::from([("cache".to_owned(), "sqlite".to_owned())])
+    );
+}
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`) with the generated config of an
+/// object host (opngw ADR-0091): a Durable Object counter in SQLite storage reached from its own
+/// worker and another one, an alarm, and the storage and a pending alarm across a restart.
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn workerd_runs_durable_objects_of_the_generated_config() {
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("opngw-objects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let objects = dir.join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(dir.join("w/chat")).unwrap();
+    std::fs::create_dir_all(dir.join("w/web")).unwrap();
+    std::fs::write(
+        dir.join("w/chat/index.js"),
+        r#"import { DurableObject } from "cloudflare:workers";
+        export class ChatRoom extends DurableObject {
+          constructor(ctx, env) {
+            super(ctx, env);
+            ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS n (k TEXT PRIMARY KEY, v INTEGER)");
+          }
+          async increment() {
+            this.ctx.storage.sql.exec("INSERT INTO n VALUES ('n', 1) ON CONFLICT(k) DO UPDATE SET v = v + 1");
+            return this.ctx.storage.sql.exec("SELECT v FROM n").one().v;
+          }
+          async arm(ms) { await this.ctx.storage.setAlarm(Date.now() + ms); return "armed"; }
+          async alarm() { await this.ctx.storage.put("alarms", ((await this.ctx.storage.get("alarms")) ?? 0) + 1); }
+          async alarms() { return (await this.ctx.storage.get("alarms")) ?? 0; }
+        }
+        export default { async fetch(request, env) {
+          const url = new URL(request.url);
+          const room = env.rooms.getByName(url.searchParams.get("room") ?? "lobby");
+          if (url.pathname === "/arm") return new Response(await room.arm(Number(url.searchParams.get("ms"))));
+          if (url.pathname === "/alarms") return new Response(String(await room.alarms()));
+          return new Response(String(await room.increment()));
+        } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("w/web/index.js"),
+        r#"export default { async fetch(request, env) {
+          return new Response("web " + await env.rooms.getByName("lobby").increment());
+        } }"#,
+    )
+    .unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, chat_port, web_port) = (free(), free(), free());
+    let rooms = ObjectBinding {
+        name: "rooms".into(),
+        class_name: "ChatRoom".into(),
+        service: "chat".into(),
+    };
+    let mut chat = worker("chat", chat_port, "app-prod", &[]);
+    chat.namespaces = vec![Namespace {
+        class_name: "ChatRoom".into(),
+        unique_key: unique_key("app-1", "production", "ChatRoom"),
+    }];
+    chat.objects = vec![rooms.clone()];
+    let mut web = worker("web", web_port, "app-prod", &[]);
+    web.objects = vec![rooms];
+    let config = render(&Host {
+        workers: vec![chat, web],
+        objects: true,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:");
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let start = || {
+        tokio::process::Command::new(&binary)
+            .arg("serve")
+            .arg(dir.join("config.capnp"))
+            .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+            .arg(format!(
+                "--directory-path={OBJECTS_SERVICE}={}",
+                objects.display()
+            ))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let get = |port: u16, path: String| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nhost: x\r\n\r\n").as_bytes())
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
+    };
+    let ready = async || {
+        for _ in 0..100 {
+            if get(health, "/".into()).await.is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("workerd did not start");
+    };
+    let mut child = start();
+    ready().await;
+    assert_eq!(get(chat_port, "/".into()).await.as_deref(), Some("1"));
+    assert_eq!(get(chat_port, "/".into()).await.as_deref(), Some("2"));
+    // Another isolate of the environment reaches the same object through its binding.
+    assert_eq!(get(web_port, "/".into()).await.as_deref(), Some("web 3"));
+    assert_eq!(
+        get(chat_port, "/?room=other".into()).await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        get(chat_port, "/arm?ms=300".into()).await.as_deref(),
+        Some("armed")
+    );
+    let mut fired = None;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        fired = get(chat_port, "/alarms".into()).await;
+        if fired.as_deref() == Some("1") {
+            break;
+        }
+    }
+    assert_eq!(fired.as_deref(), Some("1"));
+    // A pending alarm is in the namespace's metadata, where the runner reads it; it fires after
+    // a restart, and the storage is still there.
+    assert_eq!(
+        get(chat_port, "/arm?ms=1500".into()).await.as_deref(),
+        Some("armed")
+    );
+    let namespace = objects.join(unique_key("app-1", "production", "ChatRoom"));
+    let pending = crate::isolates::earliest_alarm(&namespace.join("metadata.sqlite"));
+    assert!(
+        pending.is_some_and(|at| at > std::time::SystemTime::now()),
+        "{pending:?}"
+    );
+    child.kill().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+    let mut child = start();
+    ready().await;
+    assert_eq!(get(chat_port, "/".into()).await.as_deref(), Some("4"));
+    let mut fired = None;
+    for _ in 0..50 {
+        fired = get(chat_port, "/alarms".into()).await;
+        if fired.as_deref() == Some("2") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(fired.as_deref(), Some("2"));
+    child.kill().await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }

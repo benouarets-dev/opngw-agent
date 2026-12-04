@@ -24,6 +24,11 @@ const MAX_FLAGS: usize = 32;
 pub const CONFIG_DIR: &str = "/etc/opngw-workerd";
 /// Where the bindings proxy's per-environment sockets are mounted in a host container.
 pub const SOCKETS_DIR: &str = "/run/opngw-bindings";
+/// Where an object host keeps its environment's Durable Objects (opngw ADR-0091): one directory
+/// per namespace (its unique key), one SQLite file per object and `metadata.sqlite` (alarms).
+pub const OBJECTS_DIR: &str = "/var/lib/opngw-objects";
+/// The disk service of an object host's Durable Object storage.
+pub const OBJECTS_SERVICE: &str = "opngw-objects";
 /// Container port of a host's health socket; isolates listen from [`FIRST_PORT`] upwards.
 pub const HEALTH_PORT: u16 = 8080;
 pub const FIRST_PORT: u16 = 8100;
@@ -353,6 +358,79 @@ pub struct Worker {
     pub network: String,
     /// The environment's bindings socket, relative to [`SOCKETS_DIR`].
     pub socket: String,
+    /// Durable Object namespaces whose class this isolate's main module exports (opngw
+    /// ADR-0091).
+    pub namespaces: Vec<Namespace>,
+    /// Durable Object namespaces of its environment as bindings: name, class and the service
+    /// (workload) that defines it.
+    pub objects: Vec<ObjectBinding>,
+}
+
+/// A Durable Object namespace an isolate defines (opngw ADR-0091).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespace {
+    pub class_name: String,
+    /// workerd's `uniqueKey`: `<application>-<environment>-<class>`; the directory of the
+    /// namespace's objects.
+    pub unique_key: String,
+}
+
+/// A Durable Object namespace binding (opngw ADR-0091).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectBinding {
+    pub name: String,
+    pub class_name: String,
+    /// The service (workload id) whose worker defines the namespace.
+    pub service: String,
+}
+
+/// A Durable Object namespace as `OPNGW_BINDINGS` describes it (opngw ADR-0091).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedObject {
+    /// The binding's name.
+    pub name: String,
+    pub class_name: String,
+    /// The isolate component that exports the class.
+    pub component: String,
+}
+
+/// The Durable Object namespaces of a workload's environment, from its `OPNGW_BINDINGS`.
+#[must_use]
+pub fn described_objects(env: &BTreeMap<String, String>) -> Vec<DescribedObject> {
+    env.get("OPNGW_BINDINGS")
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, Value>>(text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, value)| value.get("kind").and_then(Value::as_str) == Some(OBJECT_KIND))
+        .filter_map(|(name, value)| {
+            let field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+            let object = DescribedObject {
+                class_name: field("class_name")?,
+                component: field("component")?,
+                name,
+            };
+            (variable(&object.name) && class_name(&object.class_name)).then_some(object)
+        })
+        .collect()
+}
+
+/// The binding kind of Durable Object namespaces.
+pub const OBJECT_KIND: &str = "durable_object";
+
+/// A namespace's `uniqueKey` (one path component).
+#[must_use]
+pub fn unique_key(application: &str, environment: &str, class_name: &str) -> String {
+    format!("{application}-{environment}-{class_name}")
+}
+
+/// Whether `name` can be a JavaScript class name.
+fn class_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 impl Worker {
@@ -370,7 +448,8 @@ impl Worker {
             .into_iter()
             .filter_map(|(name, value)| {
                 let kind = value.get("kind")?.as_str()?.to_owned();
-                variable(&name).then_some((name, kind))
+                // Durable Object namespaces are workerd's own bindings, not the proxy's.
+                (variable(&name) && kind != OBJECT_KIND).then_some((name, kind))
             })
             .collect();
         let text = env
@@ -399,6 +478,8 @@ fn variable(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     pub workers: Vec<Worker>,
+    /// The host keeps Durable Objects in [`OBJECTS_DIR`] (an object host, opngw ADR-0091).
+    pub objects: bool,
     /// V8 heap limit of each isolate in MiB (`--max-old-space-size`).
     pub heap_mib: Option<u64>,
 }
@@ -468,6 +549,72 @@ fn worker_modules(worker: &Worker) -> Vec<String> {
     .collect()
 }
 
+/// A worker's service in the host's config: its modules, text and bindings, its Durable Object
+/// namespaces on the host's disk (`objects`: an object host), its outbound and tail.
+fn worker_service(worker: &Worker, objects: bool) -> String {
+    let modules = worker_modules(worker);
+    let mut bindings: Vec<String> = worker
+        .text
+        .iter()
+        .map(|(k, v)| format!("(name = {}, text = {})", quote(k), quote(v)))
+        .collect();
+    for (name, kind) in &worker.bindings {
+        bindings.push(format!(
+            "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [(name = \"rpc\", service = {}), (name = \"name\", text = {})]))",
+            quote(name),
+            quote(BINDINGS_MODULE),
+            quote(kind),
+            quote(&bindings_service(&worker.network)),
+            quote(name)
+        ));
+    }
+    for object in &worker.objects {
+        bindings.push(format!(
+            "(name = {}, durableObjectNamespace = (className = {}, serviceName = {}))",
+            quote(&object.name),
+            quote(&object.class_name),
+            quote(&object.service)
+        ));
+    }
+    let flags: Vec<String> = worker
+        .isolate
+        .compatibility_flags
+        .iter()
+        .map(|f| quote(f))
+        .collect();
+    // Durable Object namespaces it defines, SQLite-backed, on the host's disk (ADR-0091).
+    let objects = if worker.namespaces.is_empty() || !objects {
+        String::new()
+    } else {
+        let namespaces: Vec<String> = worker
+            .namespaces
+            .iter()
+            .map(|n| {
+                format!(
+                    "(className = {}, uniqueKey = {}, enableSql = true)",
+                    quote(&n.class_name),
+                    quote(&n.unique_key)
+                )
+            })
+            .collect();
+        format!(
+            ", durableObjectNamespaces = [{}], durableObjectStorage = (localDisk = {})",
+            namespaces.join(", "),
+            quote(OBJECTS_SERVICE)
+        )
+    };
+    format!(
+        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\"{objects}, tails = [(name = {}, props = (json = {}))]))",
+        quote(&worker.name),
+        modules.join(", "),
+        quote(&worker.isolate.compatibility_date),
+        flags.join(", "),
+        bindings.join(", "),
+        quote(TAIL_SERVICE),
+        quote(&serde_json::json!({ "worker": worker.name }).to_string())
+    )
+}
+
 /// The host's config. Every worker reaches the internet's public addresses only (no private
 /// network, no Unix sockets) and its environment's bindings through the wrapped module.
 #[must_use]
@@ -501,42 +648,18 @@ pub fn render(host: &Host) -> String {
             quote(&format!("unix:{SOCKETS_DIR}/{socket}"))
         ));
     }
+    if host.objects {
+        services.push(format!(
+            "(name = {}, disk = (path = {}, writable = true))",
+            quote(OBJECTS_SERVICE),
+            quote(OBJECTS_DIR)
+        ));
+    }
     let mut sockets = vec![format!(
         "(name = \"opngw-health\", address = \"*:{HEALTH_PORT}\", http = (), service = \"opngw-health\")"
     )];
     for worker in &host.workers {
-        let modules = worker_modules(worker);
-        let mut bindings: Vec<String> = worker
-            .text
-            .iter()
-            .map(|(k, v)| format!("(name = {}, text = {})", quote(k), quote(v)))
-            .collect();
-        for (name, kind) in &worker.bindings {
-            bindings.push(format!(
-                "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [(name = \"rpc\", service = {}), (name = \"name\", text = {})]))",
-                quote(name),
-                quote(BINDINGS_MODULE),
-                quote(kind),
-                quote(&bindings_service(&worker.network)),
-                quote(name)
-            ));
-        }
-        let flags: Vec<String> = worker
-            .isolate
-            .compatibility_flags
-            .iter()
-            .map(|f| quote(f))
-            .collect();
-        services.push(format!(
-            "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", tails = [(name = {}, props = (json = {}))]))",
-            quote(&worker.name),
-            modules.join(", "),
-            quote(&worker.isolate.compatibility_date),
-            flags.join(", "),
-            bindings.join(", "),
-            quote(TAIL_SERVICE),
-            quote(&serde_json::json!({ "worker": worker.name }).to_string())
-        ));
+        services.push(worker_service(worker, host.objects));
         sockets.push(format!(
             "(name = {}, address = \"*:{}\", http = (), service = {})",
             quote(&worker.name),

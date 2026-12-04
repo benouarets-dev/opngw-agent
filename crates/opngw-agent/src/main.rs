@@ -206,6 +206,18 @@ struct RunArgs {
     /// mount its `sockets/<tenant>` directory (opngw ADR-0086).
     #[arg(long, env = "OPNGW_BINDINGS_VOLUME")]
     bindings_volume: Option<String>,
+    /// Docker volume for Durable Objects (opngw ADR-0091), mounted at `--objects-dir`: each
+    /// environment with Durable Objects keeps them in `<tenant>/<application>/<environment>/`,
+    /// which only its object host mounts. Without it such environments fail.
+    #[arg(long, env = "OPNGW_OBJECTS_VOLUME")]
+    objects_volume: Option<String>,
+    /// Where the runner mounts `--objects-volume`.
+    #[arg(
+        long,
+        env = "OPNGW_OBJECTS_DIR",
+        default_value = "/var/lib/opngw-objects"
+    )]
+    objects_dir: PathBuf,
     /// The `opngw-workerd` image pinned by digest; without it the runner takes no isolates
     /// (opngw ADR-0086).
     #[arg(long, env = "OPNGW_WORKERD_IMAGE")]
@@ -682,6 +694,8 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         bindings_container,
         bindings_dir,
         bindings_volume,
+        objects_volume,
+        objects_dir,
         workerd_image,
         isolate_sharing,
         isolate_host_idle,
@@ -716,6 +730,10 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
             image: given(workerd_image),
             sharing: isolate_sharing,
             host_idle: isolate_host_idle,
+            objects: given(objects_volume).map(|volume| isolates::Objects {
+                volume,
+                local: objects_dir,
+            }),
             sockets: given(bindings_volume).map(|volume| isolates::Sockets {
                 volume,
                 subdir: "sockets".into(),

@@ -1367,7 +1367,10 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             .collect(),
             network: "net".into(),
             socket: "net.sock".into(),
+            namespaces: Vec::new(),
+            objects: Vec::new(),
         }],
+        objects: false,
         heap_mib: Some(64),
     })
     .replace("*:", "127.0.0.1:");

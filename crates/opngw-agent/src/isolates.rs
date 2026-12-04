@@ -11,6 +11,13 @@
 //! assignment, `asleep`. It stays loaded in its host, unrouted (the gateway's pool is empty), and
 //! is reported ready, so waking it needs no generation. A host whose isolates have all been asleep
 //! for [`Settings::host_idle`] is removed; such a group gets no new host until one wakes.
+//!
+//! Durable Objects (opngw ADR-0091): an environment with Durable Object namespaces gets a host of
+//! its own (an object host) with its storage directory from the `objects` volume. workerd keeps
+//! one instance per object only inside one process, so an object host's generations never
+//! overlap: the old one stops before the new one starts. Its namespaces' alarms are workerd's;
+//! the runner keeps the host running (or starts it) while one is due soon, also when every
+//! isolate of the environment sleeps.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -70,7 +77,23 @@ pub struct Settings {
     pub sockets: Option<Sockets>,
     /// How long a host stays warm after all its isolates went to sleep.
     pub host_idle: Duration,
+    /// Where Durable Objects are kept; without it environments with Durable Objects fail.
+    pub objects: Option<Objects>,
 }
+
+/// The `objects` volume (opngw ADR-0091): `<tenant>/<application>/<environment>/` per object
+/// host.
+#[derive(Debug, Clone)]
+pub struct Objects {
+    pub volume: String,
+    /// The volume in the runner's file system.
+    pub local: PathBuf,
+}
+
+/// User and group of workerd in a host container.
+const WORKERD_USER: u32 = 65534;
+/// A host whose isolates all sleep is started this long before its earliest alarm.
+const ALARM_LEAD: Duration = Duration::from_secs(5);
 
 /// Parses a host idle time: whole seconds, minutes or hours (`90s`, `30m`, `2h`), or `0`.
 ///
@@ -115,12 +138,27 @@ pub struct Desired {
     pub isolate: Isolate,
 }
 
-/// The group (process) a tenant's isolates go to.
-fn group(sharing: Sharing, tenant: &str) -> String {
+/// The group (process) an isolate goes to: its environment's object host when the environment
+/// has Durable Objects, else its tenant's host (or the one shared host).
+fn group(sharing: Sharing, workload: &Workload) -> String {
+    if !workerd::described_objects(&workload.env).is_empty() {
+        return format!("{OBJECTS_GROUP}{}", workload.network);
+    }
     match sharing {
-        Sharing::Tenant => tenant.to_owned(),
+        Sharing::Tenant => workload.tenant.clone(),
         Sharing::Host => "shared".to_owned(),
     }
+}
+
+/// Prefix of an object host's group.
+const OBJECTS_GROUP: &str = "objects-";
+
+/// The directory of an environment's Durable Objects in the `objects` volume.
+fn objects_subdir(workload: &Workload) -> String {
+    format!(
+        "{}/{}/{}",
+        workload.tenant, workload.application, workload.environment
+    )
 }
 
 /// A generation's container as the runner sees it.
@@ -186,6 +224,8 @@ struct Plan {
     cpu_millis: u32,
     /// Volume subdirectory with the tenant's sockets, if any isolate has bindings.
     sockets: Option<String>,
+    /// Subdirectory of the `objects` volume of an object host (opngw ADR-0091).
+    objects: Option<String>,
 }
 
 /// Runs the runner's isolate hosts.
@@ -262,11 +302,12 @@ impl Hosts {
         let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
         for d in desired {
             groups
-                .entry(group(self.settings.sharing, &d.workload.tenant))
+                .entry(group(self.settings.sharing, &d.workload))
                 .or_default()
                 .push(d);
         }
         let mut current: BTreeMap<String, String> = BTreeMap::new();
+        let mut stopped: BTreeSet<String> = BTreeSet::new();
         if !groups.is_empty()
             && let Err(error) = self.docker.ensure_isolated_network(NETWORK).await
         {
@@ -278,7 +319,7 @@ impl Hosts {
             if self.cold(name, members, &generations) {
                 continue;
             }
-            let plan = match self.plan(name, members, &mut failed).await {
+            let plan = match self.plan(members, &mut failed).await {
                 Ok(Some(plan)) => plan,
                 Ok(None) => continue,
                 Err(error) => {
@@ -292,6 +333,10 @@ impl Hosts {
             let existing = generations
                 .iter()
                 .find(|g| g.group == *name && g.spec == plan.spec);
+            if existing.is_none() && plan.objects.is_some() {
+                self.stop_object_host(name, &generations, &mut stopped, &mut errors)
+                    .await;
+            }
             match existing {
                 None => match self.create(name, &plan).await {
                     Ok(()) => self.created = true,
@@ -326,7 +371,7 @@ impl Hosts {
                 Some(_) => {}
             }
         }
-        for g in &generations {
+        for g in generations.iter().filter(|g| !stopped.contains(&g.id)) {
             if self.retire(g, &generations, &current) {
                 self.health.remove(&g.id);
                 if let Err(error) = self.docker.remove(&g.id).await {
@@ -338,6 +383,28 @@ impl Hosts {
         let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
         self.health.retain(|id, _| present.contains(id.as_str()));
         (report, errors)
+    }
+
+    /// Stops every generation of an object host before its next one starts: workerd keeps one
+    /// instance per object only inside one process (opngw ADR-0091).
+    async fn stop_object_host(
+        &mut self,
+        name: &str,
+        generations: &[Generation],
+        stopped: &mut BTreeSet<String>,
+        errors: &mut Vec<String>,
+    ) {
+        for g in generations.iter().filter(|g| g.group == name) {
+            tracing::info!(
+                group = name,
+                "stopping the object host before its next generation"
+            );
+            self.health.remove(&g.id);
+            stopped.insert(g.id.clone());
+            if let Err(error) = self.docker.remove(&g.id).await {
+                errors.push(error);
+            }
+        }
     }
 
     /// Whether a group stays without a host: all its isolates sleep, and it has no running host
@@ -354,6 +421,21 @@ impl Hosts {
         let running = generations
             .iter()
             .any(|g| g.group == name && g.state == "running");
+        // Alarms of Durable Objects fire in the host, also while the environment sleeps: keep it
+        // while one is due within the idle time, start it shortly before one (ADR-0091).
+        if let Some(alarm) = self.next_alarm(members) {
+            let until = alarm
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or(Duration::ZERO);
+            let window = if running {
+                self.settings.host_idle.max(ALARM_LEAD)
+            } else {
+                ALARM_LEAD
+            };
+            if until <= window {
+                return false;
+            }
+        }
         if running && since.elapsed() >= self.settings.host_idle {
             tracing::info!(
                 group = name,
@@ -362,6 +444,22 @@ impl Hosts {
             return true;
         }
         !running
+    }
+
+    /// The earliest alarm of an object host's namespaces (workerd keeps them in each namespace's
+    /// `metadata.sqlite`, table `_cf_ALARM`, in nanoseconds).
+    fn next_alarm(&self, members: &[&Desired]) -> Option<std::time::SystemTime> {
+        let objects = self.settings.objects.as_ref()?;
+        let first = members.first()?;
+        if workerd::described_objects(&first.workload.env).is_empty() {
+            return None;
+        }
+        let dir = objects.local.join(objects_subdir(&first.workload));
+        std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| earliest_alarm(&entry.path().join("metadata.sqlite")))
+            .min()
     }
 
     fn ready(&self, id: &str) -> bool {
@@ -449,12 +547,28 @@ impl Hosts {
     #[allow(clippy::too_many_lines)] // one host's config, files and limits, in order
     async fn plan(
         &mut self,
-        group: &str,
         members: &[&Desired],
         failed: &mut BTreeMap<String, String>,
     ) -> Result<Option<Plan>, String> {
         let mut members: Vec<&Desired> = members.to_vec();
         members.sort_by(|a, b| a.workload.id.cmp(&b.workload.id));
+        // An object host: its environment's Durable Object namespaces and where they are kept.
+        let described = members
+            .first()
+            .map_or_else(Vec::new, |d| workerd::described_objects(&d.workload.env));
+        let objects = if described.is_empty() {
+            None
+        } else if self.settings.objects.is_none() {
+            for d in &members {
+                failed.insert(
+                    d.workload.id.clone(),
+                    "this runner keeps no Durable Objects (--objects-volume)".into(),
+                );
+            }
+            return Ok(None);
+        } else {
+            members.first().map(|d| objects_subdir(&d.workload))
+        };
         let mut workers = Vec::new();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut memory = BASE_MEMORY;
@@ -462,7 +576,7 @@ impl Hosts {
         let mut heap = 0u64;
         let mut tenants = BTreeSet::new();
         let mut fingerprints = BTreeMap::new();
-        for d in members {
+        for d in &members {
             let w = &d.workload;
             let prepared = match self.prepare(d).await {
                 Ok(prepared) => prepared,
@@ -507,13 +621,46 @@ impl Hosts {
                 bindings,
                 network: w.network.clone(),
                 socket,
+                namespaces: described
+                    .iter()
+                    .filter(|o| o.component == w.component)
+                    .map(|o| workerd::Namespace {
+                        class_name: o.class_name.clone(),
+                        unique_key: workerd::unique_key(
+                            &w.application,
+                            &w.environment,
+                            &o.class_name,
+                        ),
+                    })
+                    .collect(),
+                objects: Vec::new(),
             });
         }
         if workers.is_empty() {
             return Ok(None);
         }
+        // Every isolate of the environment binds every namespace whose class an isolate of
+        // this generation defines (a failed one's namespaces are left out).
+        let defined: Vec<workerd::ObjectBinding> = described
+            .iter()
+            .filter_map(|o| {
+                let definer = members
+                    .iter()
+                    .find(|d| d.workload.component == o.component)
+                    .filter(|d| workers.iter().any(|w| w.name == d.workload.id))?;
+                Some(workerd::ObjectBinding {
+                    name: o.name.clone(),
+                    class_name: o.class_name.clone(),
+                    service: definer.workload.id.clone(),
+                })
+            })
+            .collect();
+        for worker in &mut workers {
+            worker.objects.clone_from(&defined);
+        }
         let host = workerd::Host {
             workers,
+            objects: objects.is_some(),
             heap_mib: Some(heap.max(16)),
         };
         let config = workerd::render(&host);
@@ -551,10 +698,10 @@ impl Hosts {
             writer.bytes(&format!("opngw-workerd/{path}"), data)?;
         }
         let archive = writer.finish()?;
-        let sockets = match (self.settings.sharing, tenants.is_empty()) {
-            (_, true) => None,
-            (Sharing::Tenant, false) => Some(group.to_owned()),
-            (Sharing::Host, false) => Some(String::new()),
+        let sockets = match (self.settings.sharing, tenants.first()) {
+            (_, None) => None,
+            (Sharing::Tenant, Some(tenant)) => Some(tenant.clone()),
+            (Sharing::Host, Some(_)) => Some(String::new()),
         };
         let serves = host
             .workers
@@ -566,6 +713,7 @@ impl Hosts {
             "memory": memory,
             "cpu": cpu_millis,
             "sockets": sockets,
+            "objects": objects,
             "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
         });
         let spec = workerd::hex(
@@ -580,6 +728,7 @@ impl Hosts {
             memory,
             cpu_millis,
             sockets,
+            objects,
         }))
     }
 
@@ -724,12 +873,18 @@ impl Hosts {
         {
             std::fs::create_dir_all(sockets.local.join(subdir)).map_err(|e| e.to_string())?;
         }
+        if let (Some(subdir), Some(objects)) = (&plan.objects, &self.settings.objects) {
+            objects_dir(&objects.local.join(subdir))?;
+        }
         let config = host_config(
             group,
             plan,
             image,
             &self.publish,
-            self.settings.sockets.as_ref(),
+            (
+                self.settings.sockets.as_ref(),
+                self.settings.objects.as_ref(),
+            ),
         );
         let name = format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]);
         let id = self.docker.create(&name, &config).await?;
@@ -778,7 +933,7 @@ impl Hosts {
         for d in desired {
             let w = &d.workload;
             let fingerprint = workerd::fingerprint(w, &d.isolate);
-            let name = group(self.settings.sharing, &w.tenant);
+            let name = group(self.settings.sharing, w);
             let spec = current.get(&name);
             // The current generation once it answers, else an older ready one that has it.
             let serving = generations
@@ -877,7 +1032,7 @@ fn host_config(
     plan: &Plan,
     image: &str,
     publish: &str,
-    sockets: Option<&Sockets>,
+    (sockets, objects): (Option<&Sockets>, Option<&Objects>),
 ) -> Value {
     let mut ports: Vec<u16> = plan.serves.values().copied().collect();
     ports.push(workerd::HEALTH_PORT);
@@ -913,6 +1068,16 @@ fn host_config(
         }
         mounts.push(mount);
     }
+    if let (Some(subdir), Some(objects)) = (&plan.objects, objects) {
+        // The environment's Durable Objects, read-write, mounted into this host only.
+        mounts.push(json!({
+            "Type": "volume",
+            "Source": objects.volume,
+            "Target": workerd::OBJECTS_DIR,
+            "ReadOnly": false,
+            "VolumeOptions": { "Subpath": subdir },
+        }));
+    }
     let serves = serde_json::to_string(&plan.serves).unwrap_or_default();
     json!({
         "Image": image,
@@ -943,6 +1108,39 @@ fn host_config(
             "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "3" } },
         },
     })
+}
+
+/// Creates an object host's directory for workerd, which runs as nobody and writes the objects'
+/// files itself: owned by nobody, or (a runner without `CAP_CHOWN`, as in the Compose file)
+/// writable for everyone — only the environment's object host mounts it.
+fn objects_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if std::os::unix::fs::chown(dir, Some(WORKERD_USER), Some(WORKERD_USER)).is_err() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// The earliest alarm in a namespace's `metadata.sqlite`, read-only; `None` without one.
+pub(crate) fn earliest_alarm(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    if !path.is_file() {
+        return None;
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let nanos: Option<i64> = connection
+        .query_row("SELECT MIN(scheduled_time) FROM _cf_ALARM", [], |row| {
+            row.get(0)
+        })
+        .ok()?;
+    let nanos = u64::try_from(nanos?).ok()?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
 }
 
 /// Whether the runner passes at the fast pace for isolate hosts: right after it started a

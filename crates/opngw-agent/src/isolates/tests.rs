@@ -12,6 +12,7 @@ fn plan(sockets: Option<&str>) -> Plan {
         memory: (64 + 128 + 128) << 20,
         cpu_millis: 200,
         sockets: sockets.map(str::to_owned),
+        objects: None,
     }
 }
 
@@ -27,7 +28,7 @@ fn hosts_are_hardened_containers_on_their_own_network() {
         &plan(Some("tenant-a")),
         "opngw-workerd@sha256:x",
         "10.0.0.5",
-        Some(&sockets),
+        (Some(&sockets), None),
     );
     let host = &config["HostConfig"];
     assert_eq!(config["User"], "65534:65534");
@@ -51,7 +52,13 @@ fn hosts_are_hardened_containers_on_their_own_network() {
         r#"{"shop-edge":8100,"shop-web":8101}"#
     );
     // Without bindings, no sockets.
-    let plain = host_config("tenant-a", &plan(None), "img", "10.0.0.5", Some(&sockets));
+    let plain = host_config(
+        "tenant-a",
+        &plan(None),
+        "img",
+        "10.0.0.5",
+        (Some(&sockets), None),
+    );
     assert_eq!(plain["HostConfig"]["Mounts"], json!([]));
 }
 
@@ -84,11 +91,171 @@ fn generations_map_their_isolates_to_published_ports() {
     assert_eq!(g.group, "tenant-a");
 }
 
+fn workload(tenant: &str, network: &str, bindings: Option<&str>) -> Workload {
+    Workload {
+        id: format!("{network}-chat"),
+        tenant: tenant.into(),
+        application: "app-1".into(),
+        environment: "production".into(),
+        component: "chat".into(),
+        network: network.into(),
+        env: bindings.map_or_else(BTreeMap::new, |b| {
+            BTreeMap::from([("OPNGW_BINDINGS".to_owned(), b.to_owned())])
+        }),
+        replicas: 1,
+        ..Workload::default()
+    }
+}
+
+const ROOMS: &str = r#"{"rooms":{"kind":"durable_object","class_name":"ChatRoom","component":"chat"},"cache":{"kind":"sqlite"}}"#;
+
 #[test]
 fn tenants_get_their_own_process_unless_the_host_is_shared() {
-    assert_eq!(group(Sharing::Tenant, "t1"), "t1");
-    assert_ne!(group(Sharing::Tenant, "t1"), group(Sharing::Tenant, "t2"));
-    assert_eq!(group(Sharing::Host, "t1"), group(Sharing::Host, "t2"));
+    let w = |tenant: &str| workload(tenant, "net-a", None);
+    assert_eq!(group(Sharing::Tenant, &w("t1")), "t1");
+    assert_ne!(
+        group(Sharing::Tenant, &w("t1")),
+        group(Sharing::Tenant, &w("t2"))
+    );
+    assert_eq!(
+        group(Sharing::Host, &w("t1")),
+        group(Sharing::Host, &w("t2"))
+    );
+    // An environment with Durable Objects gets a host of its own, shared or not (ADR-0091).
+    let objects = workload("t1", "net-a", Some(ROOMS));
+    assert_eq!(group(Sharing::Tenant, &objects), "objects-net-a");
+    assert_eq!(group(Sharing::Host, &objects), "objects-net-a");
+    assert_ne!(
+        group(Sharing::Tenant, &objects),
+        group(Sharing::Tenant, &workload("t1", "net-b", Some(ROOMS)))
+    );
+    assert_eq!(objects_subdir(&objects), "t1/app-1/production");
+}
+
+#[test]
+fn object_hosts_mount_their_environments_objects() {
+    let sockets = Sockets {
+        volume: "opngw_bindings".into(),
+        subdir: "sockets".into(),
+        local: "/var/lib/opngw-bindings/sockets".into(),
+    };
+    let objects = Objects {
+        volume: "opngw_objects".into(),
+        local: "/var/lib/opngw-objects".into(),
+    };
+    let objects_plan = Plan {
+        objects: Some("t1/app-1/production".into()),
+        ..plan(Some("t1"))
+    };
+    let config = host_config(
+        "objects-net-a",
+        &objects_plan,
+        "img",
+        "10.0.0.5",
+        (Some(&sockets), Some(&objects)),
+    );
+    let mounts = config["HostConfig"]["Mounts"].as_array().unwrap();
+    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts[0]["VolumeOptions"]["Subpath"], "sockets/t1");
+    assert_eq!(mounts[1]["Source"], "opngw_objects");
+    assert_eq!(mounts[1]["Target"], workerd::OBJECTS_DIR);
+    assert_eq!(mounts[1]["ReadOnly"], false);
+    assert_eq!(mounts[1]["VolumeOptions"]["Subpath"], "t1/app-1/production");
+    // Without objects nothing of the volume is mounted.
+    let plain = host_config("t1", &plan(None), "img", "10.0.0.5", (None, Some(&objects)));
+    assert_eq!(plain["HostConfig"]["Mounts"], json!([]));
+}
+
+/// The earliest alarm comes from the namespaces' `metadata.sqlite` (workerd's `_cf_ALARM`).
+#[test]
+fn alarms_are_read_from_workerds_metadata() {
+    let dir = std::env::temp_dir().join(format!("opngw-alarms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("metadata.sqlite");
+    assert_eq!(earliest_alarm(&path), None);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE _cf_ALARM (actor_id TEXT PRIMARY KEY, scheduled_time INTEGER, \
+         actor_name TEXT) WITHOUT ROWID;",
+    )
+    .unwrap();
+    assert_eq!(earliest_alarm(&path), None);
+    db.execute_batch(
+        "INSERT INTO _cf_ALARM VALUES ('a', 1796363302797000000, 'c'), \
+         ('b', 1796363292207000000, NULL);",
+    )
+    .unwrap();
+    assert_eq!(
+        earliest_alarm(&path),
+        std::time::UNIX_EPOCH.checked_add(Duration::from_millis(1_796_363_292_207))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An object host whose isolates all sleep stays while an alarm is due within the host idle
+/// time, and a stopped one is started shortly before its alarm (ADR-0091).
+#[tokio::test]
+async fn object_hosts_stay_for_their_alarms() {
+    let root = std::env::temp_dir().join(format!("opngw-object-hosts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut hosts = hosts(Duration::ZERO);
+    hosts.settings.objects = Some(Objects {
+        volume: "opngw_objects".into(),
+        local: root.clone(),
+    });
+    let mut asleep = sleeper("t1-a", true);
+    asleep.workload = Workload {
+        id: "t1-a".into(),
+        ..workload("t1", "net-a", Some(ROOMS))
+    };
+    let members = [&asleep];
+    let name = "objects-net-a";
+    let running = [Generation {
+        group: name.into(),
+        ..host("h1", "running")
+    }];
+    // No alarm: a host idle time of 0 stops it; without a host none is started.
+    assert!(hosts.cold(name, &members, &running));
+    assert!(hosts.cold(name, &members, &[]));
+    let namespace = root.join("t1/app-1/production").join(workerd::unique_key(
+        "app-1",
+        "production",
+        "ChatRoom",
+    ));
+    std::fs::create_dir_all(&namespace).unwrap();
+    let db = rusqlite::Connection::open(namespace.join("metadata.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE _cf_ALARM (actor_id TEXT PRIMARY KEY, scheduled_time INTEGER, \
+         actor_name TEXT) WITHOUT ROWID;",
+    )
+    .unwrap();
+    let at = |from_now: Duration| {
+        i64::try_from(
+            (std::time::SystemTime::now() + from_now)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap()
+    };
+    // Due in an hour: still stopped (outside the idle time and the lead).
+    db.execute(
+        "INSERT INTO _cf_ALARM VALUES ('x', ?1, NULL)",
+        [at(Duration::from_secs(3600))],
+    )
+    .unwrap();
+    assert!(hosts.cold(name, &members, &running));
+    assert!(hosts.cold(name, &members, &[]));
+    // Due now: kept, and started when there is none.
+    db.execute(
+        "UPDATE _cf_ALARM SET scheduled_time = ?1",
+        [at(Duration::from_secs(1))],
+    )
+    .unwrap();
+    assert!(!hosts.cold(name, &members, &running));
+    assert!(!hosts.cold(name, &members, &[]));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Real Docker: `OPNGW_TEST_DOCKER_SOCKET`, `OPNGW_TEST_WORKERD_IMAGE` (the Dockerfile's
@@ -120,6 +287,7 @@ async fn hosts_run_generations_on_docker() {
             sharing: Sharing::Tenant,
             sockets: None,
             host_idle: Duration::from_secs(3),
+            objects: None,
         },
         docker.clone(),
         publish,
@@ -394,6 +562,7 @@ fn hosts(host_idle: Duration) -> Hosts {
             sharing: Sharing::Tenant,
             sockets: None,
             host_idle,
+            objects: None,
         },
         Docker::new(std::path::Path::new("/nonexistent/docker.sock")),
         "10.0.0.5".into(),
