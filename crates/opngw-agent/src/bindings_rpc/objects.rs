@@ -300,6 +300,27 @@ async fn awake_address(env: &Arc<Served>, component: &str) -> Result<String, Str
     }
 }
 
+/// Connects to the target's class host. When nothing answers at its address (it stopped, or it
+/// starts again or moved while the proxy's configuration lags behind the runner), follows the
+/// configuration (asking for a sleeping one) until it answers, within [`HOST_WAIT`].
+async fn connect(target: &Target) -> Result<(tokio::net::TcpStream, Target), Failure> {
+    let deadline = tokio::time::Instant::now() + HOST_WAIT;
+    let mut current = target.clone();
+    loop {
+        match tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(&current.address)).await
+        {
+            Ok(Ok(stream)) => return Ok((stream, current)),
+            Ok(Err(_)) if tokio::time::Instant::now() < deadline => {}
+            Ok(Err(_)) => return Err(Failure::unavailable("the class host is not reachable")),
+            Err(_) => return Err(Failure::unavailable("the class host did not answer")),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(next) = awake_target(&current).await {
+            current = next;
+        }
+    }
+}
+
 /// The target with its class host awake (started for the event if it slept), as
 /// [`awake_address`] finds it; `None` if the environment or its class host is gone.
 async fn awake_target(target: &Target) -> Option<Target> {
@@ -382,6 +403,8 @@ async fn deliver(
         .parse()
         .map_err(|_| Failure::invalid("invalid event"))?;
     *request.version_mut() = hyper::Version::HTTP_11;
+    let (stream, current) = connect(target).await?;
+    let target = &current;
     let headers = request.headers_mut();
     let value = |text: &str| {
         hyper::header::HeaderValue::from_str(text)
@@ -395,10 +418,6 @@ async fn deliver(
     if let Some(name) = name {
         headers.insert(NAME, value(name)?);
     }
-    let stream = tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(&target.address))
-        .await
-        .map_err(|_| Failure::unavailable("the class host did not answer"))?
-        .map_err(|_| Failure::unavailable("the class host is not reachable"))?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| Failure::unavailable(e.to_string()))?;

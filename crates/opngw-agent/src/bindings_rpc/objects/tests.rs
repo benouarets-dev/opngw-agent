@@ -606,5 +606,23 @@ async fn sleeping_class_hosts_are_asked_for_and_awaited() {
         .unwrap_or_else(|e| fail(e))
         .unwrap_or_else(|e| fail(e));
     assert!(std::str::from_utf8(&buffer[..n]).is_ok_and(|t| t.contains("app1/sleeping")));
+    // The configuration lags behind: nothing answers at the address it names (the host stopped
+    // and started elsewhere); the event follows the next configuration.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let stale = gone.local_addr().unwrap_or_else(|e| fail(e));
+    drop(gone);
+    let (_, env) = served(&config(asleep(stale.to_string()), "sleeping"));
+    hosts_changed(std::slice::from_ref(&env));
+    let call = tokio::spawn(send(address, rpc_request(&lobby, "increment", None)));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (_, env) = served(&config(asleep(host.to_string()), "sleeping"));
+    hosts_changed(std::slice::from_ref(&env));
+    let (status, _, _) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap_or_else(|e| fail(e))
+        .unwrap_or_else(|e| fail(e));
+    assert_eq!(status, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);
 }
