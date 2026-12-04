@@ -55,6 +55,9 @@ var RangeNotSatisfiableError = class extends OpngwError {
 var TooLargeError = class extends OpngwError {
   name = "TooLargeError";
 };
+var FullError = class extends OpngwError {
+  name = "FullError";
+};
 var UnavailableError = class extends OpngwError {
   name = "UnavailableError";
 };
@@ -173,6 +176,8 @@ var CONDITION_HEADERS = [
   ["ifModifiedSince", "if-modified-since"]
 ];
 var META_PREFIX = "x-opngw-meta-";
+var KV_METADATA_HEADER = "x-opngw-kv-metadata";
+var KV_EXPIRATION_HEADER = "x-opngw-kv-expiration";
 var ERROR_HEADER = "x-opngw-error";
 function codeOfStatus(status, kind) {
   switch (status) {
@@ -181,7 +186,7 @@ function codeOfStatus(status, kind) {
     case 400:
       return kind.sqlite ? "sql" : "invalid";
     case 404:
-      return kind.object ? "object_not_found" : "binding_not_found";
+      return kind.object ? "object_not_found" : kind.key ? "key_not_found" : "binding_not_found";
     case 405:
       return "method_not_allowed";
     case 409:
@@ -190,6 +195,8 @@ function codeOfStatus(status, kind) {
       return "precondition_failed";
     case 413:
       return "too_large";
+    case 507:
+      return "full";
     case 416:
       return "range_not_satisfiable";
     case 502:
@@ -242,6 +249,8 @@ async function errorFromResponse(response, context, kind = {}) {
       const m = /^bytes \*\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
       return new RangeNotSatisfiableError(code, text, status, m ? { size: Number(m[1]) } : {});
     }
+    case "full":
+      return new FullError(code, text, status);
     case "unavailable":
       return new UnavailableError(code, text, status);
     case "timeout":
@@ -375,6 +384,120 @@ var BindingsRpc = class {
       truncated: body.truncated,
       cursor: body.cursor ?? void 0
     };
+  }
+  // --- KV (ADR-0090) ----------------------------------------------------------------------
+  kvUrl(name, rest) {
+    return `${this.baseUrl}/v1/kv/${encodeURIComponent(name)}/${rest}`;
+  }
+  /** `GET /v1/kv/{name}/values/{key}`: the value and its metadata, `null` for a missing key. */
+  async kvGet(name, key, cacheTtl) {
+    const ctx = `kv ${name}`;
+    const query = cacheTtl !== void 0 ? `?cache_ttl=${cacheTtl}` : "";
+    const res = await this.call(
+      this.kvUrl(name, `values/${encodeURIComponent(key)}${query}`),
+      {},
+      ctx
+    );
+    if (res.status === 404) {
+      const error = await errorFromResponse(res, ctx, { key: true });
+      if (error.code === "key_not_found") return null;
+      throw error;
+    }
+    await this.expectOk(res, ctx, { key: true });
+    const metadata = res.headers.get(KV_METADATA_HEADER);
+    const expiration = res.headers.get(KV_EXPIRATION_HEADER);
+    return {
+      value: new Uint8Array(await res.arrayBuffer()),
+      metadata: metadata === null ? null : JSON.parse(decodeURIComponent(metadata)),
+      ...expiration !== null ? { expiration: Number(expiration) } : {}
+    };
+  }
+  /** `PUT /v1/kv/{name}/values/{key}`. */
+  async kvPut(name, key, value, options) {
+    const ctx = `kv ${name}`;
+    const params = new URLSearchParams();
+    if (options.expiration !== void 0) params.set("expiration", String(options.expiration));
+    if (options.expirationTtl !== void 0) {
+      params.set("expiration_ttl", String(options.expirationTtl));
+    }
+    const query = params.size ? `?${params.toString()}` : "";
+    const headers = { "content-type": "application/octet-stream" };
+    if (options.metadata !== void 0 && options.metadata !== null) {
+      headers[KV_METADATA_HEADER] = encodeURIComponent(JSON.stringify(options.metadata));
+    }
+    const res = await this.call(
+      this.kvUrl(name, `values/${encodeURIComponent(key)}${query}`),
+      { method: "PUT", headers, body: value },
+      ctx
+    );
+    await this.expectOk(res, ctx);
+  }
+  /** `DELETE /v1/kv/{name}/values/{key}`. */
+  async kvDelete(name, key) {
+    const ctx = `kv ${name}`;
+    const res = await this.call(
+      this.kvUrl(name, `values/${encodeURIComponent(key)}`),
+      { method: "DELETE" },
+      ctx
+    );
+    await this.expectOk(res, ctx);
+  }
+  /** `GET /v1/kv/{name}/keys?prefix=&cursor=&limit=`. */
+  async kvList(name, options) {
+    const ctx = `kv ${name}`;
+    const params = new URLSearchParams();
+    if (options.prefix) params.set("prefix", options.prefix);
+    if (options.cursor) params.set("cursor", options.cursor);
+    if (options.limit !== void 0) params.set("limit", String(options.limit));
+    const query = params.size ? `?${params.toString()}` : "";
+    const res = await this.expectOk(await this.call(this.kvUrl(name, `keys${query}`), {}, ctx), ctx);
+    const body = await res.json();
+    return {
+      keys: body.keys,
+      complete: body.list_complete,
+      ...body.cursor ? { cursor: body.cursor } : {}
+    };
+  }
+  // --- Queues (ADR-0090) ------------------------------------------------------------------
+  async queuePost(name, call, body) {
+    const ctx = `queue ${name}`;
+    const res = await this.expectOk(
+      await this.call(
+        `${this.baseUrl}/v1/queue/${encodeURIComponent(name)}/${call}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        ctx
+      ),
+      ctx
+    );
+    return res.json();
+  }
+  /** `POST /v1/queue/{name}/messages` → the messages' ids. */
+  async queueSend(name, messages) {
+    const answer = await this.queuePost(name, "messages", { messages });
+    return answer.ids;
+  }
+  /** `POST /v1/queue/{name}/pull`. */
+  async queuePull(name, options) {
+    const body = {};
+    if (options.batchSize !== void 0) body.batch_size = options.batchSize;
+    if (options.visibilityTimeoutMs !== void 0) {
+      body.visibility_timeout_ms = options.visibilityTimeoutMs;
+    }
+    const answer = await this.queuePost(name, "pull", body);
+    return answer.messages;
+  }
+  /** `POST /v1/queue/{name}/ack`. */
+  async queueAck(name, request) {
+    return await this.queuePost(name, "ack", {
+      acks: request.acks ?? [],
+      retries: (request.retries ?? []).map(
+        (r) => r.delaySeconds === void 0 ? { lease_id: r.leaseId } : { lease_id: r.leaseId, delay_seconds: r.delaySeconds }
+      )
+    });
   }
   // --- Services -----------------------------------------------------------------------------
   /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
@@ -696,6 +819,244 @@ function rpcBucketBackend(rpc, name) {
   };
 }
 
+// src/kv.ts
+var KV_MAX_KEY = 512;
+var KV_MAX_VALUE = 2 << 20;
+var KV_MAX_METADATA = 1024;
+var encoder = new TextEncoder();
+var decoder = new TextDecoder();
+function checkKey(key) {
+  if (typeof key !== "string" || key === "") {
+    throw new InvalidRequestError("invalid", "a key is a non-empty string");
+  }
+  if (encoder.encode(key).length > KV_MAX_KEY) {
+    throw new TooLargeError("too_large", `a key has at most ${KV_MAX_KEY} bytes`);
+  }
+}
+function convert(bytes, type) {
+  switch (type) {
+    case "text":
+      return decoder.decode(bytes);
+    case "json":
+      return JSON.parse(decoder.decode(bytes));
+    case "arrayBuffer":
+      return bytes.slice().buffer;
+    case "stream":
+      return new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        }
+      });
+  }
+}
+async function bytesOf(value) {
+  if (typeof value === "string") return encoder.encode(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ReadableStream) {
+    return new Uint8Array(await new Response(value).arrayBuffer());
+  }
+  throw new InvalidRequestError(
+    "invalid",
+    "a value is a string, ArrayBuffer, ArrayBufferView or ReadableStream"
+  );
+}
+function optionsOf(options) {
+  if (options === void 0) return { type: "text" };
+  if (typeof options === "string") return { type: options };
+  return {
+    type: options.type ?? "text",
+    ...options.cacheTtl !== void 0 ? { cacheTtl: options.cacheTtl } : {}
+  };
+}
+var KvNamespace = class {
+  kind = "kv";
+  name;
+  backend;
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  async get(key, options) {
+    if (Array.isArray(key)) {
+      const result = await this.getWithMetadata(key, options);
+      return new Map([...result].map(([k, v]) => [k, v.value]));
+    }
+    return (await this.getWithMetadata(key, options)).value;
+  }
+  async getWithMetadata(key, options) {
+    const { type, cacheTtl } = optionsOf(options);
+    if (Array.isArray(key)) {
+      if (key.length > 100) {
+        throw new InvalidRequestError("invalid", "get takes at most 100 keys at once");
+      }
+      if (type !== "text" && type !== "json") {
+        throw new InvalidRequestError("invalid", "several keys are read as text or json");
+      }
+      const entries = await Promise.all(
+        key.map(async (k) => [k, await this.one(k, type, cacheTtl)])
+      );
+      return new Map(entries);
+    }
+    return this.one(key, type, cacheTtl);
+  }
+  async one(key, type, cacheTtl) {
+    checkKey(key);
+    if (cacheTtl !== void 0 && !(Number.isInteger(cacheTtl) && cacheTtl >= 30)) {
+      throw new InvalidRequestError("invalid", "cacheTtl is a whole number of at least 30 seconds");
+    }
+    const entry = await this.backend.get(key, cacheTtl);
+    if (!entry) return { value: null, metadata: null, cacheStatus: null };
+    return {
+      value: convert(entry.value, type),
+      metadata: entry.metadata ?? null,
+      cacheStatus: null
+    };
+  }
+  /** Stores `value` under `key`; last write wins. */
+  async put(key, value, options = {}) {
+    checkKey(key);
+    const bytes = await bytesOf(value);
+    if (bytes.length > KV_MAX_VALUE) {
+      throw new TooLargeError("too_large", "a value has at most 2 MiB");
+    }
+    if (options.metadata !== void 0 && options.metadata !== null) {
+      const text = JSON.stringify(options.metadata);
+      if (encoder.encode(text).length > KV_MAX_METADATA) {
+        throw new TooLargeError("too_large", "metadata has at most 1024 bytes as JSON");
+      }
+    }
+    await this.backend.put(key, bytes, options);
+  }
+  /** Removes `key`; a missing key is no error. */
+  async delete(key) {
+    checkKey(key);
+    await this.backend.delete(key);
+  }
+  /** Keys in the order of their UTF-8 bytes, a page of at most `limit`. */
+  async list(options = {}) {
+    const limit = options.limit ?? 1e3;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1e3) {
+      throw new InvalidRequestError("invalid", "limit is 1 to 1000");
+    }
+    const page = await this.backend.list({ ...options, limit });
+    const keys = page.keys;
+    return page.complete || !page.cursor ? { keys, list_complete: true, cacheStatus: null } : { keys, list_complete: false, cursor: page.cursor, cacheStatus: null };
+  }
+};
+
+// src/queue.ts
+var QUEUE_MAX_MESSAGE = 128 << 10;
+var QUEUE_MAX_BATCH = 100;
+var QUEUE_MAX_BATCH_BYTES = 256 << 10;
+var QUEUE_MAX_DELAY = 12 * 3600;
+var encoder2 = new TextEncoder();
+function wireMessage(body, contentType, delaySeconds) {
+  let type;
+  if (contentType === void 0 || contentType === "v8") {
+    type = body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? "bytes" : "json";
+  } else if (contentType === "json" || contentType === "text" || contentType === "bytes") {
+    type = contentType;
+  } else {
+    throw new InvalidRequestError("invalid", `unknown content type ${String(contentType)}`);
+  }
+  let wire;
+  let size;
+  if (type === "bytes") {
+    if (!(body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+      throw new InvalidRequestError("invalid", "a bytes message's body is an ArrayBuffer or view");
+    }
+    const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    wire = encodeBase64(bytes);
+    size = bytes.length;
+  } else if (type === "text") {
+    if (typeof body !== "string") {
+      throw new InvalidRequestError("invalid", "a text message's body is a string");
+    }
+    wire = body;
+    size = encoder2.encode(body).length;
+  } else {
+    const text = JSON.stringify(body);
+    if (text === void 0) {
+      throw new InvalidRequestError("invalid", "a json message's body must be JSON-serializable");
+    }
+    wire = body;
+    size = encoder2.encode(text).length;
+  }
+  if (size > QUEUE_MAX_MESSAGE) {
+    throw new TooLargeError("too_large", "a message has at most 128 KiB");
+  }
+  if (delaySeconds !== void 0 && !(Number.isInteger(delaySeconds) && delaySeconds >= 0 && delaySeconds <= QUEUE_MAX_DELAY)) {
+    throw new InvalidRequestError("invalid", "delaySeconds is a whole number from 0 to 43200");
+  }
+  return {
+    message: {
+      body: wire,
+      content_type: type,
+      ...delaySeconds !== void 0 ? { delay_seconds: delaySeconds } : {}
+    },
+    size
+  };
+}
+function messageBody(body, contentType) {
+  if (contentType !== "bytes") return body;
+  return decodeBase64(typeof body === "string" ? body : "").slice().buffer;
+}
+var QueueBinding = class {
+  kind = "queue";
+  name;
+  backend;
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  /** Sends one message; it is stored durably when the promise resolves. */
+  async send(body, options = {}) {
+    const { message } = wireMessage(body, options.contentType, options.delaySeconds);
+    await this.backend.send([message]);
+  }
+  /** Sends up to 100 messages (256 KiB together) in one call, all or none. */
+  async sendBatch(messages, options = {}) {
+    const wire = [];
+    let total = 0;
+    for (const m of messages) {
+      const { message, size } = wireMessage(
+        m.body,
+        m.contentType,
+        m.delaySeconds ?? options.delaySeconds
+      );
+      wire.push(message);
+      total += size;
+    }
+    if (wire.length === 0) return;
+    if (wire.length > QUEUE_MAX_BATCH) {
+      throw new TooLargeError("too_large", "a batch has at most 100 messages");
+    }
+    if (total > QUEUE_MAX_BATCH_BYTES) {
+      throw new TooLargeError("too_large", "a batch has at most 256 KiB");
+    }
+    await this.backend.send(wire);
+  }
+  /** Leases up to `batchSize` messages (a pull consumer); acknowledge them with `ack`. */
+  async pull(options = {}) {
+    const pulled = await this.backend.pull(options);
+    return pulled.map((m) => ({
+      id: m.id,
+      leaseId: m.lease_id,
+      timestamp: new Date(m.timestamp),
+      attempts: m.attempts,
+      body: messageBody(m.body, m.content_type)
+    }));
+  }
+  /** Deletes acknowledged messages and returns retried ones to the queue (after a delay). */
+  async ack(request) {
+    return this.backend.ack(Array.isArray(request) ? { acks: request } : request);
+  }
+};
+
 // src/service.ts
 var ServiceBinding = class {
   kind = "service";
@@ -923,6 +1284,23 @@ function service(env) {
   const rpc = rpcOf(env);
   return new ServiceBinding(env.name, (path, init) => rpc.service(env.name, path, init));
 }
+function kv(env) {
+  const rpc = rpcOf(env);
+  return new KvNamespace(env.name, {
+    get: (k, ttl) => rpc.kvGet(env.name, k, ttl),
+    put: (k, v, o) => rpc.kvPut(env.name, k, v, o),
+    delete: (k) => rpc.kvDelete(env.name, k),
+    list: (o) => rpc.kvList(env.name, o)
+  });
+}
+function queue(env) {
+  const rpc = rpcOf(env);
+  return new QueueBinding(env.name, {
+    send: (m) => rpc.queueSend(env.name, m),
+    pull: (o) => rpc.queuePull(env.name, o),
+    ack: (r) => rpc.queueAck(env.name, r)
+  });
+}
 function postgres(env) {
   const fail = () => {
     throw new ConfigurationError(
@@ -943,7 +1321,9 @@ function postgres(env) {
 }
 export {
   bucket,
+  kv,
   postgres,
+  queue,
   service,
   sqlite
 };

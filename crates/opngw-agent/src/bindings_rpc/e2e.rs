@@ -1088,9 +1088,16 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             const echo = await charge.json();
             let down = "";
             try { await env.down.fetch("/"); } catch (error) { down = error.name; }
+            await env.config.put("isolate/flag", "on", { metadata: { by: "edge" } });
+            const flag = await env.config.getWithMetadata("isolate/flag");
+            const keys = await env.config.list({ prefix: "isolate/" });
+            await env.jobs.send({ from: "edge" });
+            const pulled = await env.jobs.pull({ batchSize: 10 });
+            await env.jobs.ack(pulled.map((m) => m.leaseId));
             return Response.json({ answer: row.answer, text: await object.text(),
                 service: [charge.status, echo.path, echo.query, echo.host, echo.caller, echo.body].join(" "),
-                down });
+                down, kv: [flag.value, flag.metadata.by, keys.keys.length].join(" "),
+                queue: pulled.map((m) => m.body.from).join(",") });
         } }"#,
     )
     .unwrap_or_else(|e| fail(e));
@@ -1121,6 +1128,8 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
                 ("files", "bucket"),
                 ("payments", "service"),
                 ("down", "service"),
+                ("config", "kv"),
+                ("jobs", "queue"),
             ]
             .into_iter()
             .map(|(n, k)| (n.to_owned(), k.to_owned()))
@@ -1163,7 +1172,7 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
     assert_eq!(
         body.as_deref(),
         Some(
-            r#"{"answer":42,"text":"hello from an isolate","service":"200 /charges currency=EUR api a/production 7 EUR","down":"UnavailableError"}"#
+            r#"{"answer":42,"text":"hello from an isolate","service":"200 /charges currency=EUR api a/production 7 EUR","down":"UnavailableError","kv":"on edge 1","queue":"edge"}"#
         )
     );
     let _ = child.kill().await;
