@@ -82,14 +82,25 @@ async fn setup_at(address: &str) -> Setup {
     .await
     .unwrap_or_else(|e| fail(e));
     let database_id = Uuid::new_v4();
+    // A KV namespace and the environment's queue database (ADR-0090) are databases as well.
+    let (kv_id, queues_id) = (Uuid::new_v4(), Uuid::new_v4());
     databases
-        .sync(vec![opngw_database::DatabaseSpec {
-            id: database_id,
-            tenant,
-            token_hashes: vec![opngw_database::token_hash("test-token")],
-            max_bytes: 1 << 20,
-            restore: None,
-        }])
+        .sync(
+            [
+                (database_id, 1 << 20),
+                (kv_id, 16 << 20),
+                (queues_id, 16 << 20),
+            ]
+            .into_iter()
+            .map(|(id, max_bytes)| opngw_database::DatabaseSpec {
+                id,
+                tenant,
+                token_hashes: vec![opngw_database::token_hash("test-token")],
+                max_bytes,
+                restore: None,
+            })
+            .collect(),
+        )
         .await;
     let database_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -115,6 +126,9 @@ async fn setup_at(address: &str) -> Setup {
         vec![
             ("files.binding.opngw", storage_address),
             ("cache.binding.opngw", database_address),
+            ("config.binding.opngw", database_address),
+            ("jobs.binding.opngw", database_address),
+            ("jobs-dlq.binding.opngw", database_address),
             ("payments.binding.opngw", service_address),
         ],
     )
@@ -149,6 +163,27 @@ async fn setup_at(address: &str) -> Setup {
                     name: "gone".into(),
                     kind: "sqlite".into(),
                     database_id: Uuid::new_v4().to_string(),
+                    token: "test-token".into(),
+                    ..Binding::default()
+                },
+                Binding {
+                    name: "config".into(),
+                    kind: "kv".into(),
+                    database_id: kv_id.to_string(),
+                    token: "test-token".into(),
+                    ..Binding::default()
+                },
+                Binding {
+                    name: "jobs".into(),
+                    kind: "queue".into(),
+                    database_id: queues_id.to_string(),
+                    token: "test-token".into(),
+                    ..Binding::default()
+                },
+                Binding {
+                    name: "jobs-dlq".into(),
+                    kind: "queue".into(),
+                    database_id: queues_id.to_string(),
                     token: "test-token".into(),
                     ..Binding::default()
                 },
@@ -781,6 +816,180 @@ async fn service_bindings_reach_the_target_through_the_gateways() {
     assert_eq!(wrong.status, 409);
 }
 
+/// KV namespaces and queues (ADR-0090) on the database node through the gateways: values with
+/// metadata and expiration, ordered lists by prefix with cursors, the proxy's cache, and queue
+/// sends, pulls, acks and retries up to dead messages.
+#[tokio::test]
+async fn kv_and_queues_reach_the_database() {
+    let setup = setup().await;
+    let rpc = |method: &str, path: &str, payload: Body| {
+        call(
+            setup.rpc,
+            request(method, path)
+                .body(payload)
+                .unwrap_or_else(|e| fail(e)),
+        )
+    };
+    let missing = rpc("GET", "/v1/kv/config/values/nothing", super::empty()).await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.headers["x-opngw-error"], "key_not_found");
+    let put = call(
+        setup.rpc,
+        request("PUT", "/v1/kv/config/values/user%2F1?expiration_ttl=3600")
+            .header("x-opngw-kv-metadata", "%7B%22plan%22%3A%22pro%C3%A9%22%7D")
+            .body(body(&b"\x00binary\xff"[..]))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+    let got = rpc("GET", "/v1/kv/config/values/user%2F1", super::empty()).await;
+    assert_eq!(got.status, 200);
+    assert_eq!(&got.body[..], b"\x00binary\xff");
+    assert_eq!(
+        got.headers["x-opngw-kv-metadata"],
+        "%7B%22plan%22%3A%22pro%C3%A9%22%7D"
+    );
+    assert!(got.headers.contains_key("x-opngw-kv-expiration"));
+    for key in ["user%2F2", "user%2F3", "team%2F1"] {
+        let answer = rpc("PUT", &format!("/v1/kv/config/values/{key}"), body("v")).await;
+        assert_eq!(answer.status, 204);
+    }
+    let page = rpc(
+        "GET",
+        "/v1/kv/config/keys?prefix=user%2F&limit=2",
+        super::empty(),
+    )
+    .await
+    .json();
+    assert_eq!(page["keys"][0]["name"], "user/1");
+    assert_eq!(page["keys"][0]["metadata"]["plan"], "proé");
+    assert_eq!(page["keys"][1]["name"], "user/2");
+    assert_eq!(page["list_complete"], false);
+    let cursor = page["cursor"].as_str().unwrap_or_else(|| fail("no cursor"));
+    let next = rpc(
+        "GET",
+        &format!("/v1/kv/config/keys?prefix=user%2F&cursor={cursor}"),
+        super::empty(),
+    )
+    .await
+    .json();
+    assert_eq!(next["keys"], json!([{ "name": "user/3" }]));
+    assert_eq!(next["list_complete"], true);
+    assert_eq!(next["cursor"], Value::Null);
+    let short = rpc("PUT", "/v1/kv/config/values/x?expiration_ttl=10", body("v")).await;
+    assert_eq!(short.status, 400);
+    // With cache_ttl the proxy keeps the value; its own writes drop it.
+    let cached = rpc(
+        "GET",
+        "/v1/kv/config/values/team%2F1?cache_ttl=60",
+        super::empty(),
+    )
+    .await;
+    assert_eq!(&cached.body[..], b"v");
+    assert_eq!(
+        rpc("PUT", "/v1/kv/config/values/team%2F1", body("w"))
+            .await
+            .status,
+        204
+    );
+    let fresh = rpc(
+        "GET",
+        "/v1/kv/config/values/team%2F1?cache_ttl=60",
+        super::empty(),
+    )
+    .await;
+    assert_eq!(&fresh.body[..], b"w");
+    assert_eq!(
+        rpc("DELETE", "/v1/kv/config/values/team%2F1", super::empty())
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        rpc("GET", "/v1/kv/config/values/team%2F1", super::empty())
+            .await
+            .status,
+        404
+    );
+
+    // Queues: send, pull in order, retry until dead, ack.
+    let sent = rpc(
+        "POST",
+        "/v1/queue/jobs/messages",
+        body(
+            json!({ "messages": [
+                { "body": { "n": 1 } },
+                { "body": "zwei", "content_type": "text" },
+                { "body": "AAEC", "content_type": "bytes" },
+                { "body": 4, "delay_seconds": 3600 },
+            ] })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(sent.status, 200, "{:?}", sent.body);
+    assert_eq!(sent.json()["ids"].as_array().map(Vec::len), Some(4));
+    let pulled = rpc(
+        "POST",
+        "/v1/queue/jobs/pull",
+        body(json!({ "batch_size": 10, "visibility_timeout_ms": 1 }).to_string()),
+    )
+    .await
+    .json();
+    let messages = pulled["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 3, "{pulled}");
+    assert_eq!(messages[0]["body"], json!({ "n": 1 }));
+    assert_eq!(messages[1]["body"], "zwei");
+    assert_eq!(messages[2]["body"], "AAEC");
+    assert_eq!(messages[0]["attempts"], 1);
+    // The visibility timeout ran out: the messages come again, the attempt counted.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let again = rpc("POST", "/v1/queue/jobs/pull", body("{}")).await.json();
+    let again = again["messages"].as_array().cloned().unwrap_or_default();
+    assert_eq!(again.len(), 3);
+    assert_eq!(again[0]["attempts"], 2);
+    let settled = rpc(
+        "POST",
+        "/v1/queue/jobs/ack",
+        body(
+            json!({
+                "acks": [again[0]["lease_id"], again[1]["lease_id"]],
+                "retries": [{ "lease_id": again[2]["lease_id"], "delay_seconds": 0 }],
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .json();
+    assert_eq!(settled, json!({ "acked": 2, "retried": 1 }));
+    // A stale lease settles nothing.
+    let stale = rpc(
+        "POST",
+        "/v1/queue/jobs/ack",
+        body(json!({ "acks": [messages[0]["lease_id"]] }).to_string()),
+    )
+    .await
+    .json();
+    assert_eq!(stale["acked"], 0);
+    // The other queue of the database sees none of them.
+    let other = rpc("POST", "/v1/queue/jobs-dlq/pull", body("{}"))
+        .await
+        .json();
+    assert_eq!(other["messages"], json!([]));
+    let too_large = rpc(
+        "POST",
+        "/v1/queue/jobs/messages",
+        body(
+            json!({ "messages": [{ "body": "x".repeat(140_000), "content_type": "text" }] })
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(too_large.status, 413);
+    let wrong = rpc("POST", "/v1/queue/config/messages", body("{}")).await;
+    assert_eq!(wrong.status, 409);
+}
+
 /// Test-only mode for the SDKs' contract tests (opngw-sdk, `scripts/contract-tests.sh`): serves
 /// the bindings RPC on the loopback address in `OPNGW_TEST_BINDINGS_RPC_ADDR` (for example
 /// `127.0.0.1:7787`) against a real storage node and database node, as [`setup_at`] builds them,
@@ -789,7 +998,9 @@ async fn service_bindings_reach_the_target_through_the_gateways() {
 ///
 /// Bindings: `files` (bucket), `cache` (SQLite), `gone` (SQLite whose database does not exist:
 /// `502 unavailable`), `db` (PostgreSQL; the accessor answers from the configuration, no server
-/// behind it). Start it with `scripts/bindings-rpc-test-server.sh`.
+/// behind it), `config` (KV namespace), `jobs` and `jobs-dlq` (queues of one queue database;
+/// nothing delivers to push consumers here, pull them). Start it with
+/// `scripts/bindings-rpc-test-server.sh`.
 ///
 /// Why this is safe: this module is `#[cfg(test)]`, so the code exists only in the test binary
 /// that `cargo test` builds; the agent binary has no path to it and no setting enables it. The

@@ -1,7 +1,7 @@
 //! The SDK endpoint of the bindings proxy, `http://opngw-bindings` (opngw ADR-0083, bindings RPC
 //! version 1): discovery, SQLite queries (D1-like), bucket objects (R2-like), the PostgreSQL
-//! accessor (Hyperdrive-like) and service bindings (opngw ADR-0087), over HTTP/1.1 or HTTP/2 with
-//! prior knowledge.
+//! accessor (Hyperdrive-like), service bindings (opngw ADR-0087), KV namespaces and queues
+//! (opngw ADR-0090), over HTTP/1.1 or HTTP/2 with prior knowledge.
 //!
 //! The proxy holds the environment's credentials; the SDK sends none. Every call that reaches a
 //! data service goes over mutual TLS to the gateways' bindings listener, like the native
@@ -9,6 +9,8 @@
 
 #[cfg(test)]
 mod e2e;
+mod kv;
+mod queue;
 mod s3;
 mod service;
 
@@ -189,6 +191,8 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "buckets" => "bucket",
         "postgres" => "postgres",
         "service" => "service",
+        "kv" => "kv",
+        "queue" => "queue",
         _ => return Err(unknown()),
     };
     let (name, rest) = rest
@@ -235,6 +239,8 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
             }
             sqlite(request, caller, binding).await
         }
+        "kv" => kv::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "queue" => queue::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
 }
@@ -390,6 +396,138 @@ fn exact_integers(value: &mut Value) {
             exact(id);
         }
     }
+}
+
+/// Database ids whose KV or queue schema this process created (or found).
+static SCHEMAS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Runs `statements` (`{"sql", "params"}`) as one transaction on the database behind a KV or queue
+/// binding (opngw ADR-0090) and returns their results. The first call per database and process
+/// puts `schema` in front; a database that lost its tables (restored, recreated) gets it again.
+pub(crate) async fn transaction(
+    caller: &Caller,
+    binding: &Binding,
+    schema: &[&str],
+    statements: Vec<Value>,
+) -> Result<Vec<Value>, Failure> {
+    let lock = || {
+        SCHEMAS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    for attempt in 0..2 {
+        let known = attempt == 0 && lock().contains(&binding.database_id);
+        let skip = if known { 0 } else { schema.len() };
+        let batch: Vec<Value> = schema
+            .iter()
+            .take(skip)
+            .map(|sql| json!({ "sql": sql, "params": [] }))
+            .chain(statements.iter().cloned())
+            .collect();
+        match database(caller, binding, &json!({ "batch": batch })).await {
+            Ok(mut results) => {
+                lock().insert(binding.database_id.clone());
+                return Ok(results.split_off(skip.min(results.len())));
+            }
+            Err(Statement::Sql(message)) if known && message.contains("no such table") => {
+                lock().remove(&binding.database_id);
+            }
+            Err(Statement::Sql(message)) => {
+                tracing::warn!(
+                    environment = caller.env.id,
+                    binding = binding.name,
+                    message,
+                    "a statement of the proxy failed"
+                );
+                return Err(Failure::unavailable(format!(
+                    "the database refused a statement: {message}"
+                )));
+            }
+            Err(Statement::Failed(failure)) => return Err(failure),
+        }
+    }
+    Err(Failure::unavailable("the database has no schema"))
+}
+
+/// Why statements did not run.
+pub(crate) enum Statement {
+    /// The database refused a statement (`sql`, `denied`).
+    Sql(String),
+    Failed(Failure),
+}
+
+/// One request to the query API of the binding's database (ADR-0064) with the environment's
+/// token: the `results`, or the database node's error as the RPC's.
+pub(crate) async fn database(
+    caller: &Caller,
+    binding: &Binding,
+    body: &Value,
+) -> Result<Vec<Value>, Statement> {
+    let request = Request::post(format!("/v1/databases/{}/query", binding.database_id))
+        .header(HOST, &binding.name)
+        .header(AUTHORIZATION, format!("Bearer {}", binding.token))
+        .header(CONTENT_TYPE, "application/json")
+        .body(full(body.to_string()))
+        .map_err(|e| Statement::Failed(Failure::invalid(e.to_string())))?;
+    let mut sender = upstream(caller, &binding.name)
+        .await
+        .map_err(Statement::Failed)?;
+    let response = send(&mut sender, request, QUERY_TIMEOUT)
+        .await
+        .map_err(Statement::Failed)?;
+    let status = response.status();
+    let bytes = read_limited(response.into_body(), SQLITE_RESPONSE)
+        .await
+        .map_err(|_| {
+            Statement::Failed(Failure::unavailable("the database's answer was cut off"))
+        })?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if status.is_success() {
+        return match value.get("results").and_then(Value::as_array) {
+            Some(results) => Ok(results.clone()),
+            None => Err(Statement::Failed(Failure::unavailable(
+                "the database answered no results",
+            ))),
+        };
+    }
+    let code = value["error"]["code"].as_str().unwrap_or_default();
+    let message = value["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    Err(match (status.as_u16(), code) {
+        (_, "sql" | "denied") => Statement::Sql(message),
+        (401 | 404, _) | (_, "forbidden") => {
+            tracing::warn!(environment = caller.env.id, binding = binding.name, %status, "the database node refused the binding");
+            Statement::Failed(Failure::unavailable(
+                "the database refused the binding; redeploy the environment",
+            ))
+        }
+        (_, "full") => Statement::Failed(Failure::new(507, "full", message)),
+        (_, "too_large") => Statement::Failed(Failure::new(413, "too_large", message)),
+        (_, "timeout") => Statement::Failed(Failure::new(504, "timeout", message)),
+        _ => Statement::Failed(Failure::unavailable("the database is not reachable")),
+    })
+}
+
+/// A blob of a result row (`{"blob": "<base64>"}`); text is taken as its bytes.
+pub(crate) fn blob(value: &Value) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    match value {
+        Value::Object(map) => base64::engine::general_purpose::STANDARD
+            .decode(map.get("blob")?.as_str()?)
+            .ok(),
+        Value::String(text) => Some(text.clone().into_bytes()),
+        _ => None,
+    }
+}
+
+/// Milliseconds since the epoch.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// An HTTP/1.1 connection to the binding's data service through the gateways.

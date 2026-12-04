@@ -406,8 +406,8 @@ async fn workerd_serves_the_generated_config() {
 }
 
 /// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): the entry module passes the
-/// runner's invocations to `scheduled` and `workflow` with the token, and everything else to
-/// `fetch` (opngw ADR-0087).
+/// runner's invocations to `scheduled`, `workflow` and `queue` with the token, and everything
+/// else to `fetch` (opngw ADR-0087, ADR-0090).
 #[tokio::test]
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 async fn workerd_passes_invocations_through_the_entry_module() {
@@ -438,6 +438,13 @@ async fn workerd_passes_invocations_through_the_entry_module() {
                 async workflow(body, env) {
                     return { steps: [{ name: "a", output: body.instance.params }],
                              next: { kind: "complete", output: env.NAME } };
+                },
+                async queue(batch, env) {
+                    for (const m of batch.messages) {
+                        if (m.body === "later") m.retry({ delaySeconds: 30 });
+                        else if (m.body instanceof ArrayBuffer) m.ack();
+                    }
+                    if (batch.messages.some((m) => m.body?.fail)) throw new Error("bad batch");
                 },
             };"#,
         ),
@@ -621,6 +628,47 @@ async fn workerd_passes_invocations_through_the_entry_module() {
         let command: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(command["steps"][0]["output"]["n"], 1);
         assert_eq!(command["next"]["output"], "jobs");
+        // A queue batch (ADR-0090): the decisions, undecided acknowledged after a return and
+        // retried after a throw, except what was acknowledged before.
+        // The helper takes static text.
+        let batch = |messages: &str| -> &'static str {
+            Box::leak(
+                format!(r#"{{"version":1,"queue":"jobs","messages":[{messages}]}}"#)
+                    .into_boxed_str(),
+            )
+        };
+        let (status, body) = send(
+            jobs,
+            "POST",
+            "/.opngw/v1/queue",
+            bearer,
+            batch(
+                r#"{"id":"a","timestamp":1,"attempts":1,"content_type":"json","body":{"n":1}},{"id":"b","timestamp":1,"attempts":2,"content_type":"text","body":"later"}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            serde_json::json!({ "ack": ["a"], "retry": [{ "id": "b", "delay_seconds": 30 }] })
+        );
+        let (status, body) = send(
+            jobs,
+            "POST",
+            "/.opngw/v1/queue",
+            bearer,
+            batch(
+                r#"{"id":"c","timestamp":1,"attempts":1,"content_type":"bytes","body":"AAE="},{"id":"d","timestamp":1,"attempts":1,"content_type":"json","body":{"fail":true}}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["ack"], serde_json::json!(["c"]));
+        assert_eq!(answer["retry"], serde_json::json!([{ "id": "d" }]));
+        assert_eq!(answer["error"], "bad batch");
         // No scheduled or workflow handler: 501.
         let (status, body) = send(plain, "POST", "/.opngw/v1/workflow", bearer, "{}")
             .await
