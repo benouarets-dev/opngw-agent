@@ -31,8 +31,20 @@ pub const FIRST_PORT: u16 = 8100;
 pub const BINDINGS_MODULE: &str = "opngw:bindings";
 /// File name of that module next to the config.
 pub const BINDINGS_FILE: &str = "opngw-bindings.js";
-/// `OPNGW_` variables an isolate gets as text; the SDK reads them with `createEnv({ vars: env })`.
-const PASSED: [&str; 2] = ["OPNGW_BINDINGS", "OPNGW_BINDINGS_URL"];
+/// `OPNGW_` variables an isolate gets as text; the SDK reads them with `createEnv({ vars: env })`,
+/// and the entry module checks invocations against `OPNGW_INVOCATION_TOKEN` (opngw ADR-0087).
+const PASSED: [&str; 3] = [
+    "OPNGW_BINDINGS",
+    "OPNGW_BINDINGS_URL",
+    "OPNGW_INVOCATION_TOKEN",
+];
+/// Name of the generated module every isolate starts with (opngw ADR-0087); a bundle may not
+/// have a file of that name.
+pub const ENTRY_MODULE: &str = "opngw-entry.js";
+/// The entry module: invocations of the runner (cron fires and workflow calls, with the
+/// environment's invocation token) go to the main module's `scheduled` and `workflow`, every
+/// other request to its `fetch`. `__MAIN__` is the main module's specifier as a JSON string.
+const ENTRY_JS: &str = include_str!("workerd/opngw-entry.js");
 
 /// How an isolate runs (the manifest's `isolate` block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,7 +265,8 @@ pub struct Module {
     pub kind: ModuleKind,
 }
 
-/// The modules of a bundle directory, the main module first (workerd starts with the first).
+/// The modules of a bundle directory, the main module first ([`render`] puts the entry module in
+/// front of it; workerd starts with the first).
 ///
 /// # Errors
 ///
@@ -295,6 +308,9 @@ pub fn modules(dir: &Path, main: &str) -> Result<Vec<Module>, String> {
         }
     }
     found.sort();
+    if found.iter().any(|f| f == ENTRY_MODULE) {
+        return Err(format!("the bundle file name {ENTRY_MODULE:?} is reserved"));
+    }
     let Some(position) = found.iter().position(|f| f == main) else {
         return Err(format!("the bundle has no main module {main:?}"));
     };
@@ -410,7 +426,37 @@ const TAIL_WORKER: &str = "export default { tail(events, env, ctx) { const worke
 /// Name of the tail service.
 pub const TAIL_SERVICE: &str = "opngw-tail";
 
+/// The entry module of an isolate whose main module is `main` (a checked module path).
+#[must_use]
+pub fn entry_module(main: &str) -> String {
+    let specifier = serde_json::to_string(&format!("./{main}")).unwrap_or_default();
+    ENTRY_JS.replace("__MAIN__", &specifier)
+}
+
 const HEALTH_WORKER: &str = "export default { fetch() { return new Response(\"ok\") } }";
+
+/// A worker's modules in its config: the generated entry module first, which imports the main
+/// module (opngw ADR-0087), then the bundle's modules.
+fn worker_modules(worker: &Worker) -> Vec<String> {
+    let main = worker
+        .modules
+        .first()
+        .map_or(worker.isolate.main.as_str(), |m| m.name.as_str());
+    std::iter::once(format!(
+        "(name = {}, esModule = {})",
+        quote(ENTRY_MODULE),
+        quote(&entry_module(main))
+    ))
+    .chain(worker.modules.iter().map(|m| {
+        format!(
+            "(name = {}, {} = embed {})",
+            quote(&m.name),
+            m.kind.field(),
+            quote(&format!("{}/{}", worker.dir, m.name))
+        )
+    }))
+    .collect()
+}
 
 /// The host's config. Every worker reaches the internet's public addresses only (no private
 /// network, no Unix sockets) and its environment's bindings through the wrapped module.
@@ -449,18 +495,7 @@ pub fn render(host: &Host) -> String {
         "(name = \"opngw-health\", address = \"*:{HEALTH_PORT}\", http = (), service = \"opngw-health\")"
     )];
     for worker in &host.workers {
-        let modules: Vec<String> = worker
-            .modules
-            .iter()
-            .map(|m| {
-                format!(
-                    "(name = {}, {} = embed {})",
-                    quote(&m.name),
-                    m.kind.field(),
-                    quote(&format!("{}/{}", worker.dir, m.name))
-                )
-            })
-            .collect();
+        let modules = worker_modules(worker);
         let mut bindings: Vec<String> = worker
             .text
             .iter()

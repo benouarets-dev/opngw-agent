@@ -39,11 +39,16 @@ process per tenant (`--isolate-sharing tenant`, the default) or one for all (`ho
 takes isolates only with `--workerd-image` (pinned by digest); `--bindings-volume` names the Docker
 volume at `--bindings-dir`, whose `sockets/<tenant>/` the hosts mount read-only for bindings.
 workerd is Apache-2.0 (`NOTICE.workerd`); the Dockerfile pins its release by version and SHA-256.
+Every isolate starts with a generated entry module (`opngw-entry.js`, a reserved bundle file name)
+that passes the runner's cron fires and workflow calls (`POST /.opngw/v1/scheduled` and
+`/.opngw/v1/workflow` with `OPNGW_INVOCATION_TOKEN`, opngw ADR-0087) to the main module's
+`scheduled` and `workflow`, and every other request to its `fetch`.
 
 Tests with real workerd and Docker (skipped without the variables):
 
 ```sh
 OPNGW_TEST_WORKERD=/path/to/workerd cargo test workerd_serves_the_generated_config
+OPNGW_TEST_WORKERD=/path/to/workerd cargo test workerd_passes_invocations_through_the_entry_module
 OPNGW_TEST_DOCKER_SOCKET=… OPNGW_TEST_WORKERD_IMAGE=… OPNGW_TEST_BUNDLE_IMAGE=… \
   OPNGW_TEST_PUBLISH=<docker host address> cargo test hosts_run_generations_on_docker
 ```

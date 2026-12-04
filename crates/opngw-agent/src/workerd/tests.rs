@@ -118,6 +118,8 @@ fn bundles_list_the_main_module_first() {
         ]
     );
     assert!(modules(&dir, "main.js").is_err_and(|e| e.contains("no main module")));
+    std::fs::write(dir.join(ENTRY_MODULE), "export default {}").unwrap();
+    assert!(modules(&dir, "index.js").is_err_and(|e| e.contains("reserved")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -133,11 +135,21 @@ fn variables_become_text_and_the_description_becomes_bindings() {
         ),
         ("cache".to_owned(), "shadowed".to_owned()),
     ]);
-    let secrets = BTreeMap::from([("API_KEY".to_owned(), "s3cr3t".to_owned())]);
+    let secrets = BTreeMap::from([
+        ("API_KEY".to_owned(), "s3cr3t".to_owned()),
+        // A secret reference of the control plane (opngw ADR-0087).
+        ("OPNGW_INVOCATION_TOKEN".to_owned(), "t0ken".to_owned()),
+        ("OPNGW_OTHER".to_owned(), "x".to_owned()),
+    ]);
     let (text, bindings) = Worker::environment(&env, secrets);
     assert_eq!(
         text.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["API_KEY", "GREETING", "OPNGW_BINDINGS"]
+        [
+            "API_KEY",
+            "GREETING",
+            "OPNGW_BINDINGS",
+            "OPNGW_INVOCATION_TOKEN"
+        ]
     );
     assert_eq!(
         bindings,
@@ -210,6 +222,12 @@ fn configs_name_one_service_and_socket_per_isolate() {
     assert!(config.contains("(name = \"shop-web\", address = \"*:8101\""));
     assert!(config.contains("entrypoint = \"sqlite\""));
     assert!(config.contains("esModule = embed \"w/shop-api/index.js\""));
+    // The generated entry module comes first and imports the main module (opngw ADR-0087).
+    assert!(config.contains(
+        "worker = (modules = [(name = \"opngw-entry.js\", esModule = \"// Generated entry module"
+    ));
+    assert!(config.contains("import * as main from \\\"./index.js\\\";"));
+    assert_eq!(config.matches("(name = \"opngw-entry.js\"").count(), 2);
     assert!(config.contains("globalOutbound = \"internet\""));
     assert!(config.contains("allow = [\"public\"]"));
     assert_eq!(
@@ -347,4 +365,241 @@ async fn workerd_serves_the_generated_config() {
     assert_eq!(get(edge, "/private").await.as_deref(), Some("refused"));
     child.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): the entry module passes the
+/// runner's invocations to `scheduled` and `workflow` with the token, and everything else to
+/// `fetch` (opngw ADR-0087).
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn workerd_passes_invocations_through_the_entry_module() {
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sources = [
+        (
+            "jobs",
+            "src/main.js",
+            r#"import { tag } from "./tag.js";
+            export class Counter {}
+            export default {
+                async fetch(request, env) {
+                    const url = new URL(request.url);
+                    if (url.pathname === "/last") return new Response(globalThis.last ?? "none");
+                    return new Response(`${tag} fetch ${request.method} ${url.pathname}`);
+                },
+                async scheduled(controller, env, ctx) {
+                    if (controller.cron === "boom") throw new Error("boom");
+                    globalThis.last = `${controller.cron}@${controller.scheduledTime}:${env.NAME}`;
+                },
+                async workflow(body, env) {
+                    return { steps: [{ name: "a", output: body.instance.params }],
+                             next: { kind: "complete", output: env.NAME } };
+                },
+            };"#,
+        ),
+        (
+            "plain",
+            "index.js",
+            r#"export default { fetch(request) { return new Response("plain " + new URL(request.url).pathname) } };"#,
+        ),
+        (
+            "classy",
+            "index.js",
+            r#"import { WorkerEntrypoint } from "cloudflare:workers";
+            export default class extends WorkerEntrypoint {
+                fetch() { return new Response("class " + this.env.NAME) }
+                async scheduled(controller) { globalThis.fired = controller.cron }
+            };"#,
+        ),
+    ];
+    for (name, main, code) in sources {
+        let path = dir.join(format!("w/{name}/{main}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, code).unwrap();
+    }
+    std::fs::write(dir.join("w/jobs/src/tag.js"), r#"export const tag = "v1";"#).unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, jobs, plain, classy) = (free(), free(), free(), free());
+    let make = |name: &str, port: u16, main: &str, token: Option<&str>| {
+        let mut text = BTreeMap::from([("NAME".to_owned(), name.to_owned())]);
+        if let Some(token) = token {
+            text.insert("OPNGW_INVOCATION_TOKEN".to_owned(), token.to_owned());
+        }
+        let dir_path = dir.join(format!("w/{name}"));
+        Worker {
+            name: name.into(),
+            port,
+            dir: format!("w/{name}"),
+            modules: modules(&dir_path, main).unwrap(),
+            isolate: Isolate {
+                main: main.into(),
+                compatibility_date: "2025-06-01".into(),
+                compatibility_flags: Vec::new(),
+            },
+            text,
+            bindings: BTreeMap::new(),
+            network: "app-prod".into(),
+            socket: "app-prod.sock".into(),
+        }
+    };
+    let config = render(&Host {
+        workers: vec![
+            make("jobs", jobs, "src/main.js", Some("s3cret")),
+            make("plain", plain, "index.js", Some("s3cret")),
+            make("classy", classy, "index.js", None),
+        ],
+        heap_mib: Some(64),
+    })
+    .replace("*:", "127.0.0.1:")
+    // The tail worker runs on older workerd binaries too (e.g. one from npm).
+    .replace(&quote(WORKERD_DATE), &quote("2025-06-01"));
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let send = |port: u16,
+                method: &'static str,
+                path: &'static str,
+                auth: &'static str,
+                body: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("authorization: {auth}\r\n")
+        };
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.0\r\nhost: x\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        // Read by the answer's length: workerd may keep the connection open.
+        let mut out = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buffer).await.ok()?;
+            out.extend_from_slice(&buffer[..n]);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length || n == 0 {
+                    let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
+                    return Some((status, body.to_owned()));
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+        }
+    };
+    let mut ready = None;
+    for _ in 0..100 {
+        ready = send(health, "GET", "/", "", "").await;
+        if ready.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ready, Some((200, "ok".to_owned())));
+    let bearer = "Bearer s3cret";
+    let fire = r#"{"cron":"*/5 * * * *","scheduled_time":1700000000000}"#;
+    let outcome = async {
+        assert_eq!(
+            send(jobs, "GET", "/x", "", "").await,
+            Some((200, "v1 fetch GET /x".to_owned()))
+        );
+        assert_eq!(
+            send(jobs, "POST", "/.opngw/v1/scheduled", bearer, fire).await,
+            Some((200, r#"{"ok":true}"#.to_owned()))
+        );
+        assert_eq!(
+            send(jobs, "GET", "/last", "", "").await,
+            Some((200, "*/5 * * * *@1700000000000:jobs".to_owned()))
+        );
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/scheduled", "Bearer nope", fire)
+            .await
+            .unwrap();
+        assert_eq!(status, 401);
+        assert!(body.contains(r#""code":"unauthorized""#), "{body}");
+        let (status, _) = send(jobs, "POST", "/.opngw/v1/scheduled", "", fire)
+            .await
+            .unwrap();
+        assert_eq!(status, 401);
+        let (status, body) = send(
+            jobs,
+            "POST",
+            "/.opngw/v1/scheduled",
+            bearer,
+            r#"{"cron":"boom","scheduled_time":1}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 500);
+        assert!(
+            body.contains(r#""code":"failed""#) && body.contains("boom"),
+            "{body}"
+        );
+        let (status, body) = send(
+            jobs,
+            "POST",
+            "/.opngw/v1/workflow",
+            bearer,
+            r#"{"version":1,"workflow":"jobs","instance":{"id":"i","params":{"n":1}},"steps":{}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let command: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(command["steps"][0]["output"]["n"], 1);
+        assert_eq!(command["next"]["output"], "jobs");
+        // No scheduled or workflow handler: 501.
+        let (status, body) = send(plain, "POST", "/.opngw/v1/workflow", bearer, "{}")
+            .await
+            .unwrap();
+        assert_eq!(status, 501);
+        assert!(body.contains(r#""code":"no_handler""#), "{body}");
+        assert_eq!(
+            send(plain, "POST", "/other", bearer, "{}").await,
+            Some((200, "plain /other".to_owned()))
+        );
+        // Without the token variable the paths are the application's own.
+        assert_eq!(
+            send(classy, "POST", "/.opngw/v1/scheduled", bearer, fire).await,
+            Some((200, "class classy".to_owned()))
+        );
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), outcome).await;
+    child.kill().await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    result.expect("workerd did not answer in time");
 }
