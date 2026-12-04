@@ -1,4 +1,4 @@
-// @opngw/sdk dist/workerd-bindings.js, opngw-sdk commit bf96efa (AGPL-3.0-only). Vendored: the
+// @opngw/sdk dist/workerd-bindings.js, opngw-sdk commit 710f61f (AGPL-3.0-only). Vendored: the
 // runner loads it into workerd as the internal module opngw:bindings (opngw ADR-0086).
 // src/errors.ts
 var OpngwError = class extends Error {
@@ -168,6 +168,12 @@ var HTTP_METADATA_HEADERS = [
   ["contentEncoding", "content-encoding"],
   ["cacheControl", "cache-control"]
 ];
+var CONDITION_HEADERS = [
+  ["ifMatch", "if-match"],
+  ["ifNoneMatch", "if-none-match"],
+  ["ifUnmodifiedSince", "if-unmodified-since"],
+  ["ifModifiedSince", "if-modified-since"]
+];
 var META_PREFIX = "x-opngw-meta-";
 var ERROR_HEADER = "x-opngw-error";
 function codeOfStatus(status, kind) {
@@ -305,8 +311,10 @@ var BindingsRpc = class {
     const ctx = `bucket ${name}`;
     const headers = {};
     if (options.range) headers.range = options.range;
-    if (options.ifMatch) headers["if-match"] = options.ifMatch;
-    if (options.ifNoneMatch) headers["if-none-match"] = options.ifNoneMatch;
+    for (const [field, header] of CONDITION_HEADERS) {
+      const value = options[field];
+      if (value) headers[header] = value;
+    }
     const res = await this.call(
       this.objectUrl(name, key),
       { method: options.head ? "HEAD" : "GET", headers },
@@ -319,10 +327,14 @@ var BindingsRpc = class {
     }
     return { object: objectFromHeaders(key, res.headers), body: options.head ? null : res.body };
   }
-  /** `PUT` of an object with a streamed or buffered body. */
+  /** `PUT` of an object; a condition that does not hold throws `PreconditionFailedError`. */
   async bucketPut(name, key, body, options) {
     const ctx = `bucket ${name}`;
     const headers = {};
+    for (const [field, header] of CONDITION_HEADERS) {
+      const value = options.conditions?.[field];
+      if (value) headers[header] = value;
+    }
     for (const [field, header] of HTTP_METADATA_HEADERS) {
       const value = options.httpMetadata?.[field];
       if (value) headers[header] = value;
@@ -455,30 +467,28 @@ function quoteEtag(etag) {
   const t = etag.trim();
   return t === "*" || t.startsWith('"') || t.startsWith('W/"') ? t : `"${t}"`;
 }
+function httpDate(date, what) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new InvalidRequestError("invalid", `onlyIf: ${what} is not a valid Date`);
+  }
+  return date.toUTCString();
+}
 function conditions(onlyIf) {
   const out = {};
   if (!onlyIf) return out;
   if (onlyIf instanceof Headers) {
-    if (onlyIf.has("if-modified-since") || onlyIf.has("if-unmodified-since")) {
-      throw new InvalidRequestError(
-        "invalid",
-        "onlyIf: bindings RPC v1 has entity tag conditions only (if-match, if-none-match)"
-      );
+    for (const [field, header] of CONDITION_HEADERS) {
+      const value = onlyIf.get(header);
+      if (value) out[field] = value;
     }
-    const match = onlyIf.get("if-match");
-    const noneMatch = onlyIf.get("if-none-match");
-    if (match) out.ifMatch = match;
-    if (noneMatch) out.ifNoneMatch = noneMatch;
     return out;
-  }
-  if (onlyIf.uploadedBefore !== void 0 || onlyIf.uploadedAfter !== void 0) {
-    throw new InvalidRequestError(
-      "invalid",
-      "onlyIf: uploadedBefore/uploadedAfter are not part of bindings RPC v1; use etagMatches or etagDoesNotMatch"
-    );
   }
   if (onlyIf.etagMatches) out.ifMatch = quoteEtag(onlyIf.etagMatches);
   if (onlyIf.etagDoesNotMatch) out.ifNoneMatch = quoteEtag(onlyIf.etagDoesNotMatch);
+  if (onlyIf.uploadedBefore !== void 0)
+    out.ifUnmodifiedSince = httpDate(onlyIf.uploadedBefore, "uploadedBefore");
+  if (onlyIf.uploadedAfter !== void 0)
+    out.ifModifiedSince = httpDate(onlyIf.uploadedAfter, "uploadedAfter");
   return out;
 }
 function writeHttpMetadata(headers) {
@@ -601,11 +611,11 @@ var BucketBinding = class {
     const found = await this.backend.get(key, { head: true });
     return found ? makeObject(found.object) : null;
   }
-  /** Stores an object; streams are sent as they are read (≤ 5 GiB). */
   async put(key, value, options = {}) {
     validateKey(key);
     const customMetadata = normalizeCustomMetadata(options.customMetadata);
     const httpMetadata = httpMetadataOf(options.httpMetadata);
+    const wire = conditions(options.onlyIf);
     let body;
     if (value === null || typeof value === "string" || value instanceof ReadableStream) {
       body = value;
@@ -617,7 +627,17 @@ var BucketBinding = class {
     } else {
       body = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     }
-    const stored = await this.backend.put(key, body, { httpMetadata, customMetadata });
+    let stored;
+    try {
+      stored = await this.backend.put(key, body, {
+        httpMetadata,
+        customMetadata,
+        ...Object.keys(wire).length ? { conditions: wire } : {}
+      });
+    } catch (err) {
+      if (err instanceof PreconditionFailedError && options.onlyIf) return null;
+      throw err;
+    }
     return makeObject({ ...stored, uploaded: /* @__PURE__ */ new Date(), httpMetadata, customMetadata });
   }
   /** Deletes one or more objects; missing objects are not an error. */
