@@ -777,6 +777,7 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
                 main: "index.js".into(),
                 compatibility_date: "2026-11-01".into(),
                 compatibility_flags: Vec::new(),
+                asleep: false,
             },
             text: std::collections::BTreeMap::new(),
             bindings: [("cache", "sqlite"), ("files", "bucket")]

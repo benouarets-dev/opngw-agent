@@ -6,6 +6,11 @@
 //! generation stays until the new one has been ready for [`DRAIN`] and is removed then. A
 //! serving generation whose health socket stops answering for [`WATCHDOG`] (a runaway request
 //! blocks workerd's event loop) is replaced.
+//!
+//! Warm hosts (opngw ADR-0086 addendum): an isolate of a sleeping environment stays in the
+//! assignment, `asleep`. It stays loaded in its host, unrouted (the gateway's pool is empty), and
+//! is reported ready, so waking it needs no generation. A host whose isolates have all been asleep
+//! for [`Settings::host_idle`] is removed; such a group gets no new host until one wakes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -63,6 +68,34 @@ pub struct Settings {
     pub sharing: Sharing,
     /// The bindings proxy's socket directory: the Docker volume and where the runner mounts it.
     pub sockets: Option<Sockets>,
+    /// How long a host stays warm after all its isolates went to sleep.
+    pub host_idle: Duration,
+}
+
+/// Parses a host idle time: whole seconds, minutes or hours (`90s`, `30m`, `2h`), or `0`.
+///
+/// # Errors
+///
+/// Anything else.
+pub fn parse_host_idle(value: &str) -> Result<Duration, String> {
+    let value = value.trim();
+    if value == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let (number, unit) = value.split_at(value.len().saturating_sub(1));
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err(format!("{value:?}: a number with s, m or h, or 0")),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(seconds))
+        .filter(|s| *s <= 7 * 24 * 3600)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{value:?}: a number with s, m or h, at most a week"))
 }
 
 /// Where the bindings proxy puts one socket per environment, `<tenant>/<network>.sock`.
@@ -170,6 +203,8 @@ pub struct Hosts {
     /// Whether the last pass started a generation: it is listed, and probed, only in the next
     /// pass, which must come at the fast pace (a woken environment's cold start, ADR-0085).
     created: bool,
+    /// Groups whose isolates all sleep, and since when (this runner's pass that saw it first).
+    asleep_since: HashMap<String, Instant>,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -202,6 +237,7 @@ impl Hosts {
             health: HashMap::new(),
             secrets: HashMap::new(),
             created: false,
+            asleep_since: HashMap::new(),
         }
     }
 
@@ -236,7 +272,12 @@ impl Hosts {
         {
             errors.push(error);
         }
+        self.asleep_since
+            .retain(|name, _| groups.contains_key(name));
         for (name, members) in &groups {
+            if self.cold(name, members, &generations) {
+                continue;
+            }
             let plan = match self.plan(name, members, &mut failed).await {
                 Ok(Some(plan)) => plan,
                 Ok(None) => continue,
@@ -297,6 +338,30 @@ impl Hosts {
         let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
         self.health.retain(|id, _| present.contains(id.as_str()));
         (report, errors)
+    }
+
+    /// Whether a group stays without a host: all its isolates sleep, and it has no running host
+    /// or they have slept for the host idle time. Its generations are then retired.
+    fn cold(&mut self, name: &str, members: &[&Desired], generations: &[Generation]) -> bool {
+        if !members.iter().all(|d| d.isolate.asleep) {
+            self.asleep_since.remove(name);
+            return false;
+        }
+        let since = *self
+            .asleep_since
+            .entry(name.to_owned())
+            .or_insert_with(Instant::now);
+        let running = generations
+            .iter()
+            .any(|g| g.group == name && g.state == "running");
+        if running && since.elapsed() >= self.settings.host_idle {
+            tracing::info!(
+                group = name,
+                "every isolate of the host sleeps; stopping it"
+            );
+            return true;
+        }
+        !running
     }
 
     fn ready(&self, id: &str) -> bool {
@@ -736,6 +801,10 @@ impl Hosts {
                 (g.serves[&w.id], version)
             });
             let current = served.as_ref().is_some_and(|(_, v)| *v == fingerprint);
+            if d.isolate.asleep && served.is_none() && !failed.contains_key(&w.id) {
+                // Asleep without a host: nothing runs, as for a sleeping container.
+                continue;
+            }
             if let Some(message) = failed.get(&w.id).filter(|_| !current) {
                 out.push(entry(
                     "failed",

@@ -43,6 +43,9 @@ Every isolate starts with a generated entry module (`opngw-entry.js`, a reserved
 that passes the runner's cron fires and workflow calls (`POST /.opngw/v1/scheduled` and
 `/.opngw/v1/workflow` with `OPNGW_INVOCATION_TOKEN`, opngw ADR-0087) to the main module's
 `scheduled` and `workflow`, and every other request to its `fetch`.
+An isolate of a sleeping environment (scale to zero) stays in the assignment marked `asleep` and
+stays loaded in its warm host, so waking it needs no new process; a host whose isolates have all
+slept for `--isolate-host-idle` (default `30m`, `0` = at once) is removed (opngw ADR-0086 addendum).
 
 Tests with real workerd and Docker (skipped without the variables):
 

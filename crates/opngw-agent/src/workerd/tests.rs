@@ -5,6 +5,7 @@ fn isolate() -> Isolate {
         main: "index.js".into(),
         compatibility_date: "2026-11-01".into(),
         compatibility_flags: vec!["nodejs_compat".into()],
+        asleep: false,
     }
 }
 
@@ -47,6 +48,43 @@ fn assignments_lose_their_isolate_settings_before_parsing() {
     assert_eq!(split_assignment(plain).unwrap().0, plain);
     let broken = br#"{"version":1,"workloads":[{"id":"b","isolate":{"main":1}}]}"#;
     assert!(split_assignment(broken).is_err());
+    assert!(!isolates["b"].asleep);
+}
+
+/// opngw ADR-0086, warm isolate hosts: a sleeping isolate's `asleep` is taken out with its
+/// settings and changes neither its settings' JSON nor its fingerprint; on a container it stays
+/// (and the workload check refuses it).
+#[test]
+fn sleeping_isolates_keep_their_fingerprint() {
+    let json = serde_json::json!({
+        "version": 3,
+        "workloads": [
+            { "id": "a", "image": "x", "asleep": true },
+            { "id": "b", "image": "y", "asleep": true, "isolate": {
+                "main": "index.js", "compatibility_date": "2026-11-01" } }
+        ]
+    });
+    let (rest, isolates) = split_assignment(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(isolates["b"].asleep);
+    let rest: Value = serde_json::from_slice(&rest).unwrap();
+    assert!(rest["workloads"][1].get("asleep").is_none());
+    assert_eq!(rest["workloads"][0]["asleep"], true);
+    let mut asleep = isolate();
+    asleep.asleep = true;
+    assert_eq!(
+        serde_json::to_string(&asleep).unwrap(),
+        serde_json::to_string(&isolate()).unwrap()
+    );
+    let workload = opngw_core::workload::Workload {
+        id: "b".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        fingerprint(&workload, &asleep),
+        fingerprint(&workload, &isolate())
+    );
+    let wrong = br#"{"version":1,"workloads":[{"id":"b","asleep":"yes","isolate":{"main":"index.js","compatibility_date":"2026-11-01"}}]}"#;
+    assert!(split_assignment(wrong).is_err());
 }
 
 #[test]
@@ -447,6 +485,7 @@ async fn workerd_passes_invocations_through_the_entry_module() {
                 main: main.into(),
                 compatibility_date: "2025-06-01".into(),
                 compatibility_flags: Vec::new(),
+                asleep: false,
             },
             text,
             bindings: BTreeMap::new(),

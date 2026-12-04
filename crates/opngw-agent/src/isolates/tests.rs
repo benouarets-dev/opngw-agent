@@ -119,6 +119,7 @@ async fn hosts_run_generations_on_docker() {
             image: Some(workerd_image),
             sharing: Sharing::Tenant,
             sockets: None,
+            host_idle: Duration::from_secs(3),
         },
         docker.clone(),
         publish,
@@ -156,6 +157,7 @@ async fn hosts_run_generations_on_docker() {
         main: "index.js".into(),
         compatibility_date: "2026-11-01".into(),
         compatibility_flags: Vec::new(),
+        asleep: false,
     };
     let desired = |greeting: &str| {
         vec![
@@ -292,6 +294,46 @@ async fn hosts_run_generations_on_docker() {
     );
     let _ = spinning.await;
 
+    // Warm hosts: t1's isolate sleeps and stays loaded at the same address, no new generation;
+    // waking it is one pass. Asleep for the host idle time (3 s here), its host goes and it is
+    // left out of the report; the next wake starts a host again. t2 is untouched throughout.
+    let mut sleeping = desired("hey");
+    sleeping[0].isolate.asleep = true;
+    let running = docker.labeled(HOST).await.unwrap().len();
+    let (report, _) = hosts.reconcile(&sleeping).await;
+    assert_eq!(report[0].state, "healthy");
+    assert_eq!(report[0].address, third[0].address);
+    assert_eq!(docker.labeled(HOST).await.unwrap().len(), running);
+    let woken = Instant::now();
+    let (report, _) = hosts.reconcile(&desired("hey")).await;
+    eprintln!("woken on a warm host after {:?}", woken.elapsed());
+    assert_eq!(report[0].state, "healthy");
+    assert_eq!(report[0].address, third[0].address);
+    let slept = Instant::now();
+    loop {
+        let (report, _) = hosts.reconcile(&sleeping).await;
+        if report.len() == 1 {
+            assert_eq!(report[0].workload, "t2-edge");
+            assert_eq!(report[0].address, third[1].address);
+            break;
+        }
+        assert!(slept.elapsed() < Duration::from_secs(30), "{report:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(slept.elapsed() + Duration::from_secs(1) >= Duration::from_secs(3));
+    assert_eq!(docker.labeled(HOST).await.unwrap().len(), running - 1);
+    assert_eq!(
+        hosts.reconcile(&sleeping).await.0.len(),
+        1,
+        "no host while asleep"
+    );
+    let cold = Instant::now();
+    pass(&mut hosts, &desired("hey"), Duration::from_secs(60), |_| {
+        true
+    })
+    .await;
+    eprintln!("woken without a host after {:?}", cold.elapsed());
+
     // A broken version of one isolate: its generation never starts; it reports the reason, the
     // tenant's other isolate keeps serving from the running generation.
     if let Ok(broken) = std::env::var("OPNGW_TEST_BROKEN_BUNDLE_IMAGE") {
@@ -342,6 +384,130 @@ async fn hosts_run_generations_on_docker() {
     hosts.reconcile(&[]).await;
     assert_eq!(docker.labeled(HOST).await.unwrap(), Vec::new());
     std::fs::remove_dir_all(&state).unwrap();
+}
+
+fn hosts(host_idle: Duration) -> Hosts {
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+    Hosts::new(
+        Settings {
+            image: Some("opngw-workerd@sha256:x".into()),
+            sharing: Sharing::Tenant,
+            sockets: None,
+            host_idle,
+        },
+        Docker::new(std::path::Path::new("/nonexistent/docker.sock")),
+        "10.0.0.5".into(),
+        std::env::temp_dir(),
+        BTreeMap::new(),
+        RunnerClient::new(channel),
+        Arc::new(RwLock::new(String::new())),
+    )
+}
+
+fn sleeper(id: &str, asleep: bool) -> Desired {
+    Desired {
+        workload: Workload {
+            id: id.into(),
+            tenant: "t1".into(),
+            replicas: 1,
+            ..Workload::default()
+        },
+        isolate: Isolate {
+            main: "index.js".into(),
+            compatibility_date: "2026-11-01".into(),
+            compatibility_flags: Vec::new(),
+            asleep,
+        },
+    }
+}
+
+fn host(id: &str, state: &str) -> Generation {
+    Generation {
+        id: id.into(),
+        group: "t1".into(),
+        spec: "0123456789abcdef".into(),
+        state: state.into(),
+        serves: BTreeMap::from([("t1-a".to_owned(), 32768), ("t1-b".to_owned(), 32769)]),
+        members: vec!["t1-a".into(), "t1-b".into()],
+        fingerprints: BTreeMap::new(),
+        health: Some(32770),
+    }
+}
+
+/// opngw ADR-0086, warm isolate hosts: a host stays while one of its isolates is awake, and
+/// while all sleep until the host idle time; a group without a running host gets none.
+#[tokio::test]
+async fn hosts_stay_warm_until_all_isolates_slept_for_the_host_idle_time() {
+    let running = [host("g1", "running")];
+    let (a, b) = (sleeper("t1-a", true), sleeper("t1-b", false));
+    let mut warm = hosts(Duration::from_secs(3600));
+    assert!(!warm.cold("t1", &[&a, &b], &running), "one is awake");
+    assert!(!warm.asleep_since.contains_key("t1"));
+    let b = sleeper("t1-b", true);
+    assert!(!warm.cold("t1", &[&a, &b], &running), "asleep, still warm");
+    let since = warm.asleep_since["t1"];
+    assert!(!warm.cold("t1", &[&a, &b], &running));
+    assert_eq!(
+        warm.asleep_since["t1"], since,
+        "counted from the first pass"
+    );
+    assert!(warm.cold("t1", &[&a, &b], &[]), "no host: none is started");
+    assert!(warm.cold("t1", &[&a, &b], &[host("g1", "exited")]));
+    // Woken: the count starts over.
+    let awake = sleeper("t1-b", false);
+    assert!(!warm.cold("t1", &[&a, &awake], &[]));
+    assert!(!warm.asleep_since.contains_key("t1"));
+    // The host idle time passed (0 here): the host goes.
+    let mut short = hosts(Duration::ZERO);
+    assert!(short.cold("t1", &[&a, &b], &running));
+}
+
+/// A sleeping isolate is reported ready while its host serves it (so the wake needs no pass of
+/// the runner), and left out once the host is gone.
+#[tokio::test]
+async fn sleeping_isolates_are_reported_ready_while_their_host_runs() {
+    let mut warm = hosts(Duration::from_secs(3600));
+    let now = Instant::now();
+    warm.health.insert(
+        "g1".into(),
+        Health {
+            checked: now,
+            ready_since: Some(now),
+            last_ok: Some(now),
+            served: true,
+            running: true,
+        },
+    );
+    let desired = [sleeper("t1-a", true), sleeper("t1-b", false)];
+    let current = BTreeMap::from([("t1".to_owned(), "0123456789abcdef".to_owned())]);
+    let none = BTreeMap::new();
+    let report = warm.report(&desired, &[host("g1", "running")], &current, &none);
+    assert_eq!(report.len(), 2);
+    assert_eq!(report[0].state, "healthy");
+    assert_eq!(report[0].address, "10.0.0.5:32768");
+    let report = warm.report(&desired, &[], &BTreeMap::new(), &none);
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!(
+        (report[0].workload.as_str(), report[0].state.as_str()),
+        ("t1-b", "starting")
+    );
+    let failed = BTreeMap::from([("t1-a".to_owned(), "secrets: unavailable".to_owned())]);
+    let report = warm.report(&desired, &[], &BTreeMap::new(), &failed);
+    assert_eq!(
+        report[0].state, "failed",
+        "a failure is reported also while asleep"
+    );
+}
+
+#[test]
+fn host_idle_times() {
+    assert_eq!(parse_host_idle("30m"), Ok(Duration::from_mins(30)));
+    assert_eq!(parse_host_idle("90s"), Ok(Duration::from_secs(90)));
+    assert_eq!(parse_host_idle("2h"), Ok(Duration::from_hours(2)));
+    assert_eq!(parse_host_idle("0"), Ok(Duration::ZERO));
+    for bad in ["", "m", "30", "-1m", "1d", "200h", "1.5h"] {
+        assert!(parse_host_idle(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

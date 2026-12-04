@@ -55,6 +55,11 @@ pub struct Isolate {
     pub compatibility_date: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compatibility_flags: Vec<String>,
+    /// The workload's `asleep` (opngw ADR-0086, warm isolate hosts): its environment sleeps, the
+    /// host keeps it loaded. Not a setting of the isolate and not part of the fingerprint; taken
+    /// from the workload by [`split_assignment`].
+    #[serde(skip)]
+    pub asleep: bool,
 }
 
 impl Isolate {
@@ -125,8 +130,8 @@ fn module_path(path: &str) -> bool {
             .any(|b| b.is_ascii_control() || b == b'"' || b == b'\\')
 }
 
-/// Takes `isolate` out of every workload of an assignment's JSON: the assignment without it, and
-/// the settings by workload id.
+/// Takes `isolate` (and an isolate's `asleep`) out of every workload of an assignment's JSON: the
+/// assignment without them, and the settings by workload id.
 ///
 /// # Errors
 ///
@@ -147,8 +152,13 @@ pub fn split_assignment(bytes: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, Isola
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let settings: Isolate = serde_json::from_value(settings)
+            let mut settings: Isolate = serde_json::from_value(settings)
                 .map_err(|e| format!("workload {id}: isolate: {e}"))?;
+            settings.asleep = match object.remove("asleep") {
+                None => false,
+                Some(Value::Bool(asleep)) => asleep,
+                Some(_) => return Err(format!("workload {id}: asleep is not a boolean")),
+            };
             isolates.insert(id, settings);
         }
     }

@@ -219,6 +219,16 @@ struct RunArgs {
         default_value = "tenant"
     )]
     isolate_sharing: isolates::Sharing,
+    /// How long a tenant's isolate host keeps running after all its isolates went to sleep
+    /// (scale to zero; they stay loaded meanwhile, so waking takes milliseconds): `30m`, `90s`,
+    /// `2h`, or `0` to stop it at once (opngw ADR-0086, warm isolate hosts).
+    #[arg(
+        long,
+        env = "OPNGW_ISOLATE_HOST_IDLE",
+        default_value = "30m",
+        value_parser = isolates::parse_host_idle
+    )]
+    isolate_host_idle: std::time::Duration,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -674,6 +684,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         bindings_volume,
         workerd_image,
         isolate_sharing,
+        isolate_host_idle,
         pretty,
     } = options;
     init_logging(pretty);
@@ -704,6 +715,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         isolates: isolates::Settings {
             image: given(workerd_image),
             sharing: isolate_sharing,
+            host_idle: isolate_host_idle,
             sockets: given(bindings_volume).map(|volume| isolates::Sockets {
                 volume,
                 subdir: "sockets".into(),
