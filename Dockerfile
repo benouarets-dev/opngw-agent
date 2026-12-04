@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     if [ "$CARGO_BUILD_JOBS" = "0" ]; then unset CARGO_BUILD_JOBS; fi; \
     cargo build --release --locked -p opngw-agent \
     && mkdir -p /out /dirs/var/lib/opngw-agent /dirs/var/lib/opngw-storage \
-        /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings \
+        /dirs/var/lib/opngw-database /dirs/var/lib/opngw-bindings /dirs/var/lib/opngw-objects \
     && cp target/release/opngw-agent /out/
 
 # workerd for isolate hosts (opngw ADR-0086): its own image, `docker build --target workerd`, so
