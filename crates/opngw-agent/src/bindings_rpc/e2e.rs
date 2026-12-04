@@ -118,6 +118,14 @@ async fn setup_at(address: &str) -> Setup {
     tokio::spawn(async move {
         let _ = axum::serve(service_listener, axum::Router::new().fallback(echo)).await;
     });
+    // The control plane's bindings API behind the workflow binding `checkout` (ADR-0091).
+    let control_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let control_address = control_listener.local_addr().unwrap_or_else(|e| fail(e));
+    tokio::spawn(async move {
+        let _ = axum::serve(control_listener, workflows()).await;
+    });
     let pki = crate::testing::pki();
     // `down.binding.opngw` has no route: the gateway closes the connection as it does when no
     // instance of the target became ready.
@@ -130,6 +138,7 @@ async fn setup_at(address: &str) -> Setup {
             ("jobs.binding.opngw", database_address),
             ("jobs-dlq.binding.opngw", database_address),
             ("payments.binding.opngw", service_address),
+            ("checkout.binding.opngw", control_address),
         ],
     )
     .await;
@@ -201,6 +210,14 @@ async fn setup_at(address: &str) -> Setup {
                     caller: "a/production".into(),
                     ..Binding::default()
                 },
+                Binding {
+                    name: "checkout".into(),
+                    kind: "workflow".into(),
+                    component: "checkout".into(),
+                    caller: "a/production".into(),
+                    token: WORKFLOWS_TOKEN.into(),
+                    ..Binding::default()
+                },
                 // The proxy answers the accessor from its configuration; nothing listens there.
                 Binding {
                     name: "db".into(),
@@ -238,6 +255,125 @@ async fn setup_at(address: &str) -> Setup {
         }
     });
     Setup { rpc, _dir: dir }
+}
+
+/// The environment's workflows token the stand-in control plane takes.
+const WORKFLOWS_TOKEN: &str = "wf-token";
+
+/// A stand-in for the control plane's bindings API (opngw ADR-0091) for the workflow binding
+/// `checkout` of `a/production`: instances by id with their params, statuses as the control
+/// plane reports them (no engine runs them: `queued` until paused, terminated or restarted), the
+/// events they got, and the bindings RPC's errors.
+fn workflows() -> axum::Router {
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+
+    type Instances = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>;
+    fn problem(status: StatusCode, code: &'static str) -> axum::response::Response {
+        (
+            status,
+            [("x-opngw-error", code)],
+            axum::Json(json!({ "error": { "code": code, "message": code } })),
+        )
+            .into_response()
+    }
+    fn view(instance: &Value) -> Value {
+        json!({ "id": instance["id"], "status": instance["status"] })
+    }
+    let authorized = |headers: &HeaderMap| {
+        headers.get("authorization").and_then(|v| v.to_str().ok())
+            == Some(&format!("Bearer {WORKFLOWS_TOKEN}"))
+    };
+    let base = "/v1/environments/a/production/workflows/checkout/instances";
+    let instances: Instances = Arc::default();
+    axum::Router::new()
+        .route(
+            base,
+            axum::routing::post(
+                move |State(instances): State<Instances>, headers: HeaderMap, body: Bytes| async move {
+                    if !authorized(&headers) {
+                        return problem(StatusCode::UNAUTHORIZED, "denied");
+                    }
+                    // An empty body is `{}`, as for the control plane.
+                    let input: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                    let id = input["id"]
+                        .as_str()
+                        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+                    if id.starts_with('-') {
+                        return problem(StatusCode::BAD_REQUEST, "invalid");
+                    }
+                    let mut map = instances.lock().unwrap_or_else(|e| fail(e.to_string()));
+                    if map.contains_key(&id) {
+                        return problem(StatusCode::CONFLICT, "instance_exists");
+                    }
+                    let instance = json!({
+                        "id": id, "status": "queued", "params": input["params"], "events": [],
+                    });
+                    map.insert(id, instance.clone());
+                    (StatusCode::CREATED, axum::Json(view(&instance))).into_response()
+                },
+            ),
+        )
+        .route(
+            &format!("{base}/{{id}}"),
+            axum::routing::get(
+                move |State(instances): State<Instances>,
+                      headers: HeaderMap,
+                      Path(id): Path<String>| async move {
+                    if !authorized(&headers) {
+                        return problem(StatusCode::UNAUTHORIZED, "denied");
+                    }
+                    let map = instances.lock().unwrap_or_else(|e| fail(e.to_string()));
+                    match map.get(&id) {
+                        // The params and events come back as the output, for the tests.
+                        Some(i) => axum::Json(json!({
+                            "id": i["id"], "status": i["status"],
+                            "output": { "params": i["params"], "events": i["events"] },
+                        }))
+                        .into_response(),
+                        None => problem(StatusCode::NOT_FOUND, "instance_not_found"),
+                    }
+                },
+            ),
+        )
+        .route(
+            &format!("{base}/{{id}}/{{action}}"),
+            axum::routing::post(
+                move |State(instances): State<Instances>,
+                      headers: HeaderMap,
+                      Path((id, action)): Path<(String, String)>,
+                      body: Bytes| async move {
+                    if !authorized(&headers) {
+                        return problem(StatusCode::UNAUTHORIZED, "denied");
+                    }
+                    let mut map = instances.lock().unwrap_or_else(|e| fail(e.to_string()));
+                    let Some(instance) = map.get_mut(&id) else {
+                        return problem(StatusCode::NOT_FOUND, "instance_not_found");
+                    };
+                    let finished = instance["status"] == "terminated";
+                    let status = match action.as_str() {
+                        "events" => {
+                            let event: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            if let Some(events) = instance["events"].as_array_mut() {
+                                events.push(event);
+                            }
+                            return StatusCode::NO_CONTENT.into_response();
+                        }
+                        "pause" | "resume" if finished => {
+                            return problem(StatusCode::CONFLICT, "instance_finished");
+                        }
+                        "pause" => "paused",
+                        "resume" | "restart" => "queued",
+                        "terminate" => "terminated",
+                        _ => return problem(StatusCode::NOT_FOUND, "unknown_call"),
+                    };
+                    instance["status"] = json!(status);
+                    axum::Json(view(instance)).into_response()
+                },
+            ),
+        )
+        .with_state(instances)
 }
 
 /// The service binding's target: answers with what reached it (method, path, query, `host`,
@@ -816,6 +952,101 @@ async fn service_bindings_reach_the_target_through_the_gateways() {
     assert_eq!(wrong.status, 409);
 }
 
+/// A workflow binding through the RPC reaches the control plane's bindings API over the gateways'
+/// bindings listener, with the environment in the path and its workflows token; the control
+/// plane's statuses and error codes come back unchanged (opngw ADR-0091).
+#[tokio::test]
+async fn workflow_bindings_reach_the_control_plane() {
+    let setup = setup().await;
+    let rpc = async |method: &str, path: &str, payload: Option<Value>| {
+        let body = payload.map_or_else(super::empty, |v| super::full(v.to_string()));
+        call(
+            setup.rpc,
+            request(method, &format!("/v1/workflow/{path}"))
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap_or_else(|e| fail(e)),
+        )
+        .await
+    };
+    let created = rpc(
+        "POST",
+        "checkout/instances",
+        Some(json!({ "id": "order-7", "params": { "order": 7 } })),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    assert_eq!(
+        created.json(),
+        json!({ "id": "order-7", "status": "queued" })
+    );
+    let taken = rpc(
+        "POST",
+        "checkout/instances",
+        Some(json!({ "id": "order-7" })),
+    )
+    .await;
+    assert_eq!(taken.status, 409);
+    assert_eq!(taken.headers["x-opngw-error"], "instance_exists");
+    let generated = rpc("POST", "checkout/instances", None).await;
+    assert_eq!(generated.status, 201);
+    let paused = rpc("POST", "checkout/instances/order-7/pause", None).await;
+    assert_eq!(paused.json()["status"], "paused");
+    let event = rpc(
+        "POST",
+        "checkout/instances/order-7/events",
+        Some(json!({ "type": "approved", "payload": { "by": "ann" } })),
+    )
+    .await;
+    assert_eq!(event.status, 204);
+    let read = rpc("GET", "checkout/instances/order-7", None).await;
+    assert_eq!(read.json()["output"]["params"]["order"], 7);
+    assert_eq!(read.json()["output"]["events"][0]["payload"]["by"], "ann");
+    let terminated = rpc("POST", "checkout/instances/order-7/terminate", None).await;
+    assert_eq!(terminated.json()["status"], "terminated");
+    let finished = rpc("POST", "checkout/instances/order-7/resume", None).await;
+    assert_eq!(finished.headers["x-opngw-error"], "instance_finished");
+    for (method, path, status, code) in [
+        (
+            "GET",
+            "checkout/instances/order-8",
+            404,
+            "instance_not_found",
+        ),
+        ("GET", "checkout/instances/-bad", 404, "instance_not_found"),
+        ("GET", "checkout/instances", 405, "method_not_allowed"),
+        (
+            "POST",
+            "checkout/instances/order-7",
+            405,
+            "method_not_allowed",
+        ),
+        (
+            "POST",
+            "checkout/instances/order-7/stop",
+            404,
+            "unknown_call",
+        ),
+        ("POST", "files/instances", 409, "wrong_kind"),
+        ("POST", "nope/instances", 404, "binding_not_found"),
+    ] {
+        let answer = rpc(method, path, Some(json!({}))).await;
+        assert_eq!(answer.status, status, "{method} {path}");
+        assert_eq!(answer.headers["x-opngw-error"], code, "{method} {path}");
+    }
+    let discovered = call(
+        setup.rpc,
+        request("GET", "/v1/bindings")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(
+        discovered.json()["bindings"]["checkout"],
+        json!({ "kind": "workflow", "workflow": "checkout" })
+    );
+}
+
 /// KV namespaces and queues (ADR-0090) on the database node through the gateways: values with
 /// metadata and expiration, ordered lists by prefix with cursors, the proxy's cache, and queue
 /// sends, pulls, acks and retries up to dead messages.
@@ -1030,7 +1261,7 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     // Printed for the scripts that start this mode (cargo test --nocapture).
     println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
     println!(
-        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
     );
     println!("serving the bindings RPC for {seconds} s");
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;

@@ -1,7 +1,7 @@
 //! The SDK endpoint of the bindings proxy, `http://opngw-bindings` (opngw ADR-0083, bindings RPC
 //! version 1): discovery, SQLite queries (D1-like), bucket objects (R2-like), the PostgreSQL
 //! accessor (Hyperdrive-like), service bindings (opngw ADR-0087), KV namespaces and queues
-//! (opngw ADR-0090), over HTTP/1.1 or HTTP/2 with prior knowledge.
+//! (opngw ADR-0090) and workflows (opngw ADR-0091), over HTTP/1.1 or HTTP/2 with prior knowledge.
 //!
 //! The proxy holds the environment's credentials; the SDK sends none. Every call that reaches a
 //! data service goes over mutual TLS to the gateways' bindings listener, like the native
@@ -13,6 +13,7 @@ mod kv;
 mod queue;
 mod s3;
 mod service;
+mod workflow;
 
 pub use service::serve as serve_service;
 
@@ -193,6 +194,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "service" => "service",
         "kv" => "kv",
         "queue" => "queue",
+        "workflow" => "workflow",
         _ => return Err(unknown()),
     };
     let (name, rest) = rest
@@ -241,6 +243,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         }
         "kv" => kv::serve(request, caller, binding, rest.unwrap_or("")).await,
         "queue" => queue::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "workflow" => workflow::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
 }
@@ -259,6 +262,8 @@ fn discovery(bindings: &[Binding]) -> Value {
                     "database": b.database,
                     "user": b.user,
                 })
+            } else if b.kind == "workflow" {
+                json!({ "kind": "workflow", "workflow": b.component })
             } else {
                 json!({ "kind": b.kind })
             };

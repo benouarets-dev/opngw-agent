@@ -26,6 +26,21 @@ var NotFoundError = class extends OpngwError {
 var ObjectNotFoundError = class extends NotFoundError {
   name = "ObjectNotFoundError";
 };
+var InstanceNotFoundError = class extends NotFoundError {
+  name = "InstanceNotFoundError";
+};
+var WorkflowNotFoundError = class extends NotFoundError {
+  name = "WorkflowNotFoundError";
+};
+var InstanceExistsError = class extends OpngwError {
+  name = "InstanceExistsError";
+};
+var InstanceFinishedError = class extends OpngwError {
+  name = "InstanceFinishedError";
+};
+var InstanceBusyError = class extends OpngwError {
+  name = "InstanceBusyError";
+};
 var UnknownCallError = class extends OpngwError {
   name = "UnknownCallError";
 };
@@ -251,6 +266,16 @@ async function errorFromResponse(response, context, kind = {}) {
     }
     case "full":
       return new FullError(code, text, status);
+    case "instance_not_found":
+      return new InstanceNotFoundError(code, text, status);
+    case "workflow_not_found":
+      return new WorkflowNotFoundError(code, text, status);
+    case "instance_exists":
+      return new InstanceExistsError(code, text, status);
+    case "instance_finished":
+      return new InstanceFinishedError(code, text, status);
+    case "busy":
+      return new InstanceBusyError(code, text, status);
     case "unavailable":
       return new UnavailableError(code, text, status);
     case "timeout":
@@ -498,6 +523,37 @@ var BindingsRpc = class {
         (r) => r.delaySeconds === void 0 ? { lease_id: r.leaseId } : { lease_id: r.leaseId, delay_seconds: r.delaySeconds }
       )
     });
+  }
+  // --- Workflows (ADR-0091) ---------------------------------------------------------------
+  async workflowCall(name, method, rest, body) {
+    const ctx = `workflow ${name}`;
+    const init = method === "GET" ? {} : {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body ?? {})
+    };
+    const url = `${this.baseUrl}/v1/workflow/${encodeURIComponent(name)}/instances${rest}`;
+    return this.expectOk(await this.call(url, init, ctx), ctx);
+  }
+  /** `POST /v1/workflow/{name}/instances` `{"id"?, "params"?}` → `201 {"id", "status"}`. */
+  async workflowCreate(name, body) {
+    const res = await this.workflowCall(name, "POST", "", body);
+    return await res.json();
+  }
+  /** `GET /v1/workflow/{name}/instances/{id}`. */
+  async workflowStatus(name, id) {
+    const res = await this.workflowCall(name, "GET", `/${encodeURIComponent(id)}`);
+    return await res.json();
+  }
+  /** `POST /v1/workflow/{name}/instances/{id}/{pause|resume|terminate|restart}`. */
+  async workflowAction(name, id, action) {
+    const res = await this.workflowCall(name, "POST", `/${encodeURIComponent(id)}/${action}`, {});
+    return await res.json();
+  }
+  /** `POST /v1/workflow/{name}/instances/{id}/events` `{"type", "payload"?}` → `204`. */
+  async workflowEvent(name, id, event) {
+    const res = await this.workflowCall(name, "POST", `/${encodeURIComponent(id)}/events`, event);
+    await res.body?.cancel();
   }
   // --- Services -----------------------------------------------------------------------------
   /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
@@ -1266,6 +1322,153 @@ var SqliteBinding = class {
   }
 };
 
+// src/workflow-binding.ts
+var WORKFLOW_MAX_BATCH = 100;
+var WORKFLOW_MAX_JSON = 1 << 20;
+var WORKFLOW_MAX_EVENT_TYPE = 256;
+var STATUSES = /* @__PURE__ */ new Set([
+  "queued",
+  "running",
+  "paused",
+  "errored",
+  "terminated",
+  "complete",
+  "waiting",
+  "waitingForPause"
+]);
+var ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
+function isWorkflowInstanceId(id) {
+  return typeof id === "string" && ID.test(id);
+}
+function checkId(id) {
+  if (!isWorkflowInstanceId(id)) {
+    throw new InvalidRequestError(
+      "invalid",
+      "an instance id has 1\u2013100 characters of [A-Za-z0-9_-] and does not start with -"
+    );
+  }
+  return id;
+}
+var encoder3 = new TextEncoder();
+function checkJson(value, what) {
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch (cause) {
+    throw new InvalidRequestError("invalid", `${what} is not JSON`, 0, { cause });
+  }
+  if (text !== void 0 && encoder3.encode(text).length > WORKFLOW_MAX_JSON) {
+    throw new TooLargeError("too_large", `${what} has at most 1 MiB as JSON`);
+  }
+}
+function statusName(status) {
+  return typeof status === "string" && STATUSES.has(status) ? status : "unknown";
+}
+var WorkflowInstance = class {
+  id;
+  backend;
+  constructor(id, backend) {
+    this.id = id;
+    this.backend = backend;
+  }
+  /** The instance's status, with its output once complete and its error once errored. */
+  async status() {
+    const wire = await this.backend.status(this.id);
+    return {
+      status: statusName(wire.status),
+      ...wire.output !== void 0 && wire.output !== null ? { output: wire.output } : {},
+      ...wire.error ? { error: { name: wire.error.name, message: wire.error.message } } : {}
+    };
+  }
+  /**
+   * Pauses the instance: the engine does not call it until `resume` (a call in flight finishes
+   * first, `waitingForPause`). Throws `InstanceFinishedError` once it has ended.
+   */
+  async pause() {
+    await this.backend.action(this.id, "pause");
+  }
+  /** Resumes a paused instance. Throws `InstanceFinishedError` once it has ended. */
+  async resume() {
+    await this.backend.action(this.id, "resume");
+  }
+  /** Ends the instance as `terminated`. */
+  async terminate() {
+    await this.backend.action(this.id, "terminate");
+  }
+  /**
+   * Starts the instance again with its params, dropping its steps and events (also once it has
+   * ended). Throws `InstanceBusyError` while a call of the engine holds it.
+   */
+  async restart() {
+    await this.backend.action(this.id, "restart");
+  }
+  /** Delivers an event to `step.waitForEvent(…, { type })`; kept until a step waits for it. */
+  async sendEvent(event) {
+    if (typeof event?.type !== "string" || event.type.trim() === "" || encoder3.encode(event.type).length > WORKFLOW_MAX_EVENT_TYPE) {
+      throw new InvalidRequestError("invalid", "an event's type has 1\u2013256 characters");
+    }
+    if (event.payload !== void 0) checkJson(event.payload, "an event's payload");
+    await this.backend.event(
+      this.id,
+      event.payload === void 0 ? { type: event.type } : { type: event.type, payload: event.payload }
+    );
+  }
+};
+var WorkflowBinding = class {
+  kind = "workflow";
+  name;
+  backend;
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  body(options) {
+    const body = {};
+    if (options?.id !== void 0) body.id = checkId(options.id);
+    if (options?.params !== void 0) {
+      checkJson(options.params, "params");
+      body.params = options.params;
+    }
+    return body;
+  }
+  /**
+   * Starts an instance (with the engine's UUID as its id unless `id` is given). Throws
+   * `InstanceExistsError` when the id is taken, `WorkflowNotFoundError` when no live deployment
+   * has the workflow.
+   */
+  async create(options) {
+    const created = await this.backend.create(this.body(options));
+    return new WorkflowInstance(created.id, this.backend);
+  }
+  /**
+   * Starts up to 100 instances, one after another. Like Cloudflare's, it is idempotent: an id
+   * that exists already gives a handle to that instance instead of an error.
+   */
+  async createBatch(batch) {
+    if (batch.length > WORKFLOW_MAX_BATCH) {
+      throw new InvalidRequestError("invalid", "createBatch takes at most 100 instances");
+    }
+    const bodies = batch.map((options) => this.body(options));
+    const instances = [];
+    for (const body of bodies) {
+      try {
+        const created = await this.backend.create(body);
+        instances.push(new WorkflowInstance(created.id, this.backend));
+      } catch (error) {
+        if (!(error instanceof InstanceExistsError) || body.id === void 0) throw error;
+        instances.push(new WorkflowInstance(body.id, this.backend));
+      }
+    }
+    return instances;
+  }
+  /** The instance of that id; throws `InstanceNotFoundError` when there is none. */
+  async get(id) {
+    checkId(id);
+    const found = await this.backend.status(id);
+    return new WorkflowInstance(found.id || id, this.backend);
+  }
+};
+
 // src/workerd.ts
 var BASE = "http://opngw-bindings";
 function rpcOf(env) {
@@ -1301,6 +1504,15 @@ function queue(env) {
     ack: (r) => rpc.queueAck(env.name, r)
   });
 }
+function workflow(env) {
+  const rpc = rpcOf(env);
+  return new WorkflowBinding(env.name, {
+    create: (b) => rpc.workflowCreate(env.name, b),
+    status: (id) => rpc.workflowStatus(env.name, id),
+    action: (id, a) => rpc.workflowAction(env.name, id, a),
+    event: (id, e) => rpc.workflowEvent(env.name, id, e)
+  });
+}
 function postgres(env) {
   const fail = () => {
     throw new ConfigurationError(
@@ -1325,5 +1537,6 @@ export {
   postgres,
   queue,
   service,
-  sqlite
+  sqlite,
+  workflow
 };
