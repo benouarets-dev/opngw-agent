@@ -14,6 +14,7 @@ fn plan(sockets: Option<&str>) -> Plan {
         sockets: sockets.map(str::to_owned),
         objects: None,
         restore: None,
+        namespaces: Vec::new(),
     }
 }
 
@@ -247,6 +248,24 @@ async fn object_hosts_stay_for_their_alarms() {
     )
     .unwrap();
     assert!(hosts.cold(name, &members, &running));
+    assert!(hosts.cold(name, &members, &[]));
+    // The alarms of namespaces a restore replaced do not count (opngw ADR-0092).
+    let replaced = root.join("t1/app-1/production/.opngw-replaced.x");
+    std::fs::create_dir_all(&replaced).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    std::fs::copy(
+        namespace.join("metadata.sqlite"),
+        replaced.join("metadata.sqlite"),
+    )
+    .unwrap();
+    rusqlite::Connection::open(replaced.join("metadata.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE _cf_ALARM SET scheduled_time = ?1",
+            [at(Duration::from_secs(1))],
+        )
+        .unwrap();
+    assert!(earliest_alarm(&replaced.join("metadata.sqlite")).is_some());
     assert!(hosts.cold(name, &members, &[]));
     // Due now: kept, and started when there is none.
     db.execute(

@@ -18,7 +18,16 @@
 //! the copy and no `-wal` appeared. Every copy passes `PRAGMA quick_check`.
 //!
 //! A restore ([`restore`]) runs before an object host's next generation starts, once per request
-//! (the marker [`MARKER`] in the environment's directory).
+//! (the marker [`MARKER`] in the environment's directory); its outcome goes to the control plane
+//! with the next call ([`RestoreReports`]).
+//!
+//! **Directories** (ADR-0092 addendum): the runner makes each namespace directory itself before
+//! the host starts ([`namespace_dir`]): without `CAP_CHOWN` it stays the runner's, with mode
+//! [`GUARDED`] (workerd writes as "others", the runner only reads), so the runner can move it
+//! while the host is stopped but none of its read-only SQLite connections can create a `-wal` or
+//! `-shm` workerd could not write. A restore moves data only inside the environment's directory:
+//! a namespace directory workerd made itself (agents before 0.1.6) can be renamed there, not into
+//! another directory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -45,8 +54,16 @@ const RETENTION: Duration = Duration::from_hours(7 * 24);
 pub const RESTORE_VARIABLE: &str = "OPNGW_OBJECTS_RESTORE";
 /// The id of the restore applied to an environment's directory.
 pub const MARKER: &str = ".opngw-restored";
-/// Where a restore moves the namespaces it replaced (one set, the last one).
+/// A restore moves each namespace it replaces to `.opngw-replaced.<namespace>` next to it (one set,
+/// the last one); agent 0.1.5 used a directory of this name.
 const REPLACED: &str = ".opngw-replaced";
+/// A replaced namespace the runner cannot remove (workerd made it, before agent 0.1.6) is moved to
+/// `.opngw-stale-<unix ms>-<n>` instead, once.
+const STALE: &str = ".opngw-stale";
+/// Mode of a namespace directory the runner made and could not give to workerd's user (no
+/// `CAP_CHOWN`): workerd ("others") reads and writes, the runner (its owner) only reads and
+/// lists. The runner lifts it only while the host is stopped, under [`Lock`].
+pub const GUARDED: u32 = 0o577;
 /// Where a restore puts the downloaded files before they replace the current ones.
 const STAGING: &str = ".opngw-restore";
 /// Attempts to copy a database that keeps changing.
@@ -62,6 +79,67 @@ pub type Lock = Arc<Mutex<()>>;
 pub struct ObjectBackupsRequest {
     #[prost(message, repeated, tag = "1")]
     pub reports: Vec<ObjectBackupReport>,
+    #[prost(message, repeated, tag = "2")]
+    pub restores: Vec<ObjectRestoreReport>,
+}
+
+/// `opngw.runner.v1.ObjectRestoreReport`: a restore applied to an environment, or why it failed.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ObjectRestoreReport {
+    #[prost(string, tag = "1")]
+    pub application: String,
+    #[prost(string, tag = "2")]
+    pub environment: String,
+    /// The restore's id (`OPNGW_OBJECTS_RESTORE`).
+    #[prost(string, tag = "3")]
+    pub id: String,
+    /// Empty when it was applied.
+    #[prost(string, tag = "4")]
+    pub error: String,
+    /// Database files put in place.
+    #[prost(uint64, tag = "5")]
+    pub files: u64,
+}
+
+impl ObjectRestoreReport {
+    /// The report of a restore of the environment in `subdir` (`<tenant>/<application>/<environment>`).
+    #[must_use]
+    pub fn new(subdir: &str, id: &str, outcome: Result<usize, String>) -> Self {
+        let mut parts = subdir.split('/').skip(1);
+        let (files, error) = match outcome {
+            Ok(files) => (files as u64, String::new()),
+            Err(error) => (0, error.chars().take(1024).collect()),
+        };
+        Self {
+            application: parts.next().unwrap_or_default().to_owned(),
+            environment: parts.next().unwrap_or_default().to_owned(),
+            id: id.to_owned(),
+            error,
+            files,
+        }
+    }
+}
+
+/// Outcomes of restores, from the isolate hosts to the next `ObjectBackups` call, which they wake.
+#[derive(Debug, Default)]
+pub struct RestoreReports {
+    queue: std::sync::Mutex<Vec<ObjectRestoreReport>>,
+    wake: tokio::sync::Notify,
+}
+
+impl RestoreReports {
+    pub fn push(&self, report: ObjectRestoreReport) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.push(report);
+        }
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Vec<ObjectRestoreReport> {
+        self.queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut queue| std::mem::take(&mut *queue))
+    }
 }
 
 /// `opngw.runner.v1.ObjectBackupReport`.
@@ -280,13 +358,32 @@ pub fn snapshot(src: &Path, dst: &Path) -> Result<Option<(String, u64)>, String>
     Err(format!("{}: {last}", src.display()))
 }
 
-fn online(src: &Path, dst: &Path) -> Result<(), String> {
-    use rusqlite::OpenFlags;
-    let source = rusqlite::Connection::open_with_flags(
-        src,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+/// A URI of `path` for SQLite with `params`.
+pub(crate) fn uri(path: &Path, params: &str) -> String {
+    format!(
+        "file:{}?{params}",
+        path.to_string_lossy()
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
     )
-    .map_err(|e| e.to_string())?;
+}
+
+/// A read-only connection to a database workerd may have open: its `-shm` opened read-only
+/// (`readonly_shm`) whatever its mode, as §1 of ADR-0092 measured, so the runner never writes
+/// into a file of workerd's.
+pub(crate) fn read_only(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    rusqlite::Connection::open_with_flags(
+        uri(path, "mode=ro&readonly_shm=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
+}
+
+fn online(src: &Path, dst: &Path) -> Result<(), String> {
+    let source = read_only(src).map_err(|e| e.to_string())?;
     let mut target = rusqlite::Connection::open(dst).map_err(|e| e.to_string())?;
     {
         let backup =
@@ -538,22 +635,65 @@ async fn prune(bucket: &dyn ObjectStore, prefix: &str, now: u64) -> Result<Vec<u
     Ok(removed)
 }
 
-/// Makes a restored path writable for workerd: owned by its user, or (a runner without
+/// Makes a restored file writable for workerd: owned by its user, or (a runner without
 /// `CAP_CHOWN`) writable for everyone, as the environment's directory (ADR-0091).
-fn hand_over(path: &Path, dir: bool) -> Result<(), String> {
+fn hand_over(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if std::os::unix::fs::chown(path, Some(WORKERD_USER), Some(WORKERD_USER)).is_err() {
-        let mode = if dir { 0o777 } else { 0o666 };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }
 
+/// Gives a namespace directory to workerd: owned by its user, or (a runner without `CAP_CHOWN`)
+/// the runner's with mode [`GUARDED`]. One workerd made itself (agents before 0.1.6) stays as it
+/// is.
+fn guard(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::os::unix::fs::chown(path, Some(WORKERD_USER), Some(WORKERD_USER)).is_ok() {
+        return Ok(());
+    }
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(GUARDED)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Takes a guarded namespace directory back from workerd (its host is stopped): the runner's, not
+/// writable for workerd any more, so it can be moved and removed. Others stay as they are.
+fn unguard(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let guarded = std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o777 == GUARDED);
+    if guarded
+        && let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    {
+        tracing::warn!(path = %path.display(), %error, "cannot take a namespace directory back");
+    }
+}
+
+/// Makes a namespace directory of an object host before it starts (opngw ADR-0092 addendum), so
+/// workerd only creates files in it: created when missing, then [`guard`]ed.
+///
+/// # Errors
+///
+/// It cannot be created, or its mode not set.
+pub fn namespace_dir(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    guard(path)
+}
+
 /// Puts a backup in place of an environment's namespaces (the object host is stopped): downloads
-/// every file into a staging directory and checks it, moves the current namespaces to
-/// [`REPLACED`], moves the restored ones in, and records the restore in [`MARKER`]. The current
-/// data stays untouched when anything fails before the swap. Returns the number of files.
+/// every file into a staging directory and checks it, moves the current namespaces aside
+/// (`.opngw-replaced.<namespace>`, replacing the set of an earlier restore), moves the restored
+/// ones in, and records the restore in [`MARKER`]. The current data stays untouched when anything
+/// fails before the swap. Returns the number of files.
 ///
 /// # Errors
 ///
@@ -616,34 +756,73 @@ pub async fn restore(
     Ok(manifest.files.len())
 }
 
-/// Moves the namespaces of `dir` to [`REPLACED`] and those of `staging` into `dir`.
+/// Moves the namespaces of `dir` aside and those of `staging` in; the object host is stopped.
+/// Namespaces move only inside `dir`: moving a directory into another one needs write access to
+/// the directory itself, which a namespace directory workerd made (agents before 0.1.6, user
+/// 65534, `0755`) does not give the runner.
 fn swap(dir: &Path, staging: &Path) -> Result<(), String> {
-    let io = |e: std::io::Error| e.to_string();
-    let replaced = dir.join(REPLACED);
-    match std::fs::remove_dir_all(&replaced) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", replaced.display())),
-    }
-    std::fs::create_dir_all(&replaced).map_err(io)?;
-    for entry in std::fs::read_dir(dir).map_err(io)?.filter_map(Result::ok) {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with('.') && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            std::fs::rename(entry.path(), replaced.join(&name)).map_err(io)?;
+    let io = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    discard_replaced(dir)?;
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| io(dir, e))?
+        .filter_map(Result::ok)
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
         }
+        unguard(&entry.path());
+        std::fs::rename(entry.path(), dir.join(format!("{REPLACED}.{name}")))
+            .map_err(|e| io(&entry.path(), e))?;
     }
     for entry in std::fs::read_dir(staging)
-        .map_err(io)?
+        .map_err(|e| io(staging, e))?
         .filter_map(Result::ok)
     {
         let target = dir.join(entry.file_name());
-        std::fs::rename(entry.path(), &target).map_err(io)?;
-        hand_over(&target, true)?;
+        std::fs::rename(entry.path(), &target).map_err(|e| io(&entry.path(), e))?;
         for file in std::fs::read_dir(&target)
-            .map_err(io)?
+            .map_err(|e| io(&target, e))?
             .filter_map(Result::ok)
         {
-            hand_over(&file.path(), false)?;
+            hand_over(&file.path())?;
+        }
+        // Last: from here on the runner only reads in it.
+        guard(&target)?;
+    }
+    Ok(())
+}
+
+/// Removes the namespaces an earlier restore replaced. One the runner cannot remove (workerd made
+/// it) is moved to [`STALE`] once, inside `dir`, for an operator to remove.
+fn discard_replaced(dir: &Path) -> Result<(), String> {
+    let mut stale = 0;
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != REPLACED && !name.starts_with(&format!("{REPLACED}.")) {
+            continue;
+        }
+        let path = entry.path();
+        if name == REPLACED {
+            // Agent 0.1.5's layout: a directory of namespaces.
+            for namespace in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                unguard(&namespace.path());
+            }
+        }
+        unguard(&path);
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            let aside = dir.join(format!("{STALE}-{}-{stale}", now_ms()));
+            stale += 1;
+            std::fs::rename(&path, &aside).map_err(|e| format!("{}: {e}", path.display()))?;
+            tracing::warn!(
+                path = %path.display(),
+                aside = %aside.display(),
+                %error,
+                "cannot remove Durable Objects an earlier restore replaced; moved aside"
+            );
         }
     }
     Ok(())
@@ -680,6 +859,8 @@ pub struct Settings {
     /// This runner's name (in each manifest).
     pub runner: String,
     pub lock: Lock,
+    /// Outcomes of restores from the isolate hosts.
+    pub restores: Arc<RestoreReports>,
 }
 
 /// A label, as the control plane's names are.
@@ -762,6 +943,25 @@ async fn due_report(
     Some(report)
 }
 
+/// Restores applied to this runner's environments that the control plane has not been told of in
+/// this process (after a restart, or when the report was lost): read from each marker.
+fn applied_restores(
+    here: &HashMap<String, Option<Restore>>,
+    local: &Path,
+    told: &BTreeSet<String>,
+    queued: &[ObjectRestoreReport],
+) -> Vec<ObjectRestoreReport> {
+    here.iter()
+        .filter_map(|(subdir, restore)| Some((subdir, restore.as_ref()?)))
+        .filter(|(subdir, r)| {
+            !told.contains(&r.id)
+                && !queued.iter().any(|q| q.id == r.id)
+                && !pending(&local.join(subdir), r)
+        })
+        .map(|(subdir, r)| ObjectRestoreReport::new(subdir, &r.id, Ok(0)))
+        .collect()
+}
+
 /// Runs until the process ends.
 pub async fn run(
     channel: Channel,
@@ -770,18 +970,33 @@ pub async fn run(
     settings: Settings,
 ) {
     let mut reports: Vec<ObjectBackupReport> = Vec::new();
+    let mut restores: Vec<ObjectRestoreReport> = Vec::new();
+    // Restores the control plane was told were applied.
+    let mut told: BTreeSet<String> = BTreeSet::new();
     let mut known: HashMap<String, Known> = HashMap::new();
     let mut store: Cached = None;
     let mut unsupported_until: Option<Instant> = None;
     let mut wait = TICK;
     loop {
-        tokio::time::sleep(wait).await;
+        // A restore's outcome goes out at once.
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = settings.restores.wake.notified() => {}
+        }
         wait = TICK;
         if unsupported_until.is_some_and(|until| Instant::now() < until) {
             continue;
         }
+        let here = assignment
+            .borrow()
+            .as_ref()
+            .map_or_else(HashMap::new, |a| object_environments(a));
+        restores.extend(settings.restores.take());
+        let found = applied_restores(&here, &settings.local, &told, &restores);
+        restores.extend(found);
         let request = ObjectBackupsRequest {
             reports: reports.clone(),
+            restores: restores.clone(),
         };
         let due = match call(channel.clone(), &token, request).await {
             Ok(response) => response.due,
@@ -789,6 +1004,7 @@ pub async fn run(
                 tracing::debug!("the control plane schedules no object backups");
                 unsupported_until = Some(Instant::now() + UNSUPPORTED_RETRY);
                 reports.clear();
+                restores.clear();
                 continue;
             }
             Err(status) => {
@@ -800,13 +1016,15 @@ pub async fn run(
             }
         };
         reports.clear();
+        told.extend(
+            restores
+                .drain(..)
+                .filter(|r| r.error.is_empty())
+                .map(|r| r.id),
+        );
         if due.is_empty() {
             continue;
         }
-        let here = assignment
-            .borrow()
-            .as_ref()
-            .map_or_else(HashMap::new, |a| object_environments(a));
         if store
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() > Duration::from_hours(1))

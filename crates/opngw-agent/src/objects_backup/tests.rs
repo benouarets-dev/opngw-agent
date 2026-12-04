@@ -27,11 +27,16 @@ fn object(dir: &Path, namespace: &str, id: &str, n: i64) -> rusqlite::Connection
     c
 }
 
+/// An object's counter, read as immutable: a guarded directory lets nobody but workerd create its
+/// `-wal` and `-shm`.
 fn value(path: &Path) -> i64 {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row("SELECT v FROM n WHERE k = 'n'", [], |r| r.get(0))
-        .unwrap()
+    rusqlite::Connection::open_with_flags(
+        format!("file:{}?immutable=1", path.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap()
+    .query_row("SELECT v FROM n WHERE k = 'n'", [], |r| r.get(0))
+    .unwrap()
 }
 
 #[test]
@@ -174,9 +179,13 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     assert_eq!(value(&dir.join("t-a-e-Counter/a.sqlite")), 1);
     assert_eq!(value(&dir.join("t-a-e-Counter/b.sqlite")), 10);
     assert_eq!(
-        value(&dir.join(".opngw-replaced/t-a-e-Counter/a.sqlite")),
+        value(&dir.join(".opngw-replaced.t-a-e-Counter/a.sqlite")),
         3
     );
+    // Agent 0.1.5's set of replaced namespaces is gone; the restored namespace is guarded.
+    assert!(!dir.join(".opngw-replaced").exists());
+    assert_eq!(mode(&dir.join("t-a-e-Counter")), GUARDED);
+    assert_eq!(mode(&dir.join("t-a-e-Counter/a.sqlite")), 0o666);
     assert!(!pending(&dir, &restore));
     assert!(!dir.join(".opngw-restore-r1").exists());
     // A damaged file leaves the data untouched.
@@ -210,8 +219,198 @@ async fn backups_upload_changes_only_and_restore_into_place() {
             .unwrap_err()
             .contains("not found")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    release(&dir);
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Makes a test directory writable again and removes it.
+fn release(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            set_mode(&entry.path(), 0o755);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A restore on the runner that holds the objects (opngw ADR-0092 addendum): a namespace
+/// directory workerd made (here: one the runner cannot write, as user 65534's `0755` is for the
+/// runner) is moved aside inside the environment's directory, never into another directory, and
+/// one the runner cannot remove later is moved aside once more instead of failing the restore.
+#[tokio::test]
+async fn restores_on_the_same_runner_move_workerds_directories_inside_the_environment() {
+    let dir = temp("same-runner");
+    let bucket = MemoryStore::default();
+    let prefix = prefix("t/a/production");
+    drop(object(&dir, "t-a-e-Counter", "a", 1));
+    let mut known = Known::default();
+    let backup = back_up(
+        &bucket,
+        (&dir, &prefix),
+        &mut known,
+        ("runner-1", ""),
+        &temp("same-runner-scratch"),
+    )
+    .await
+    .unwrap()
+    .backup
+    .unwrap();
+    drop(object(&dir, "t-a-e-Counter", "a", 2));
+    // As workerd left it: the runner can read and list it, not write it.
+    set_mode(&dir.join("t-a-e-Counter"), 0o555);
+    // Moving it into another directory fails (the old layout of agent 0.1.5).
+    std::fs::create_dir_all(dir.join(".elsewhere")).unwrap();
+    assert_eq!(
+        std::fs::rename(dir.join("t-a-e-Counter"), dir.join(".elsewhere/x"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let restore = |id: &str| Restore {
+        id: id.into(),
+        backup: backup.to_string(),
+    };
+    assert_eq!(
+        super::restore(&bucket, (&dir, &prefix), &restore("r1"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(value(&dir.join("t-a-e-Counter/a.sqlite")), 1);
+    assert_eq!(
+        value(&dir.join(".opngw-replaced.t-a-e-Counter/a.sqlite")),
+        2
+    );
+    assert_eq!(mode(&dir.join("t-a-e-Counter")), GUARDED);
+    // The next restore: workerd's old directory cannot be removed, so it is moved aside; the
+    // runner's own (guarded) one is taken back and replaced.
+    assert_eq!(
+        super::restore(&bucket, (&dir, &prefix), &restore("r2"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!pending(&dir, &restore("r2")));
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let stale: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with(".opngw-stale-"))
+        .collect();
+    assert_eq!(stale.len(), 1, "{names:?}");
+    assert_eq!(value(&dir.join(stale[0]).join("a.sqlite")), 2);
+    assert_eq!(mode(&dir.join(".opngw-replaced.t-a-e-Counter")), 0o755);
+    assert_eq!(
+        value(&dir.join(".opngw-replaced.t-a-e-Counter/a.sqlite")),
+        1
+    );
+    assert_eq!(value(&dir.join("t-a-e-Counter/a.sqlite")), 1);
+    // A third one removes the runner's replaced set.
+    super::restore(&bucket, (&dir, &prefix), &restore("r3"))
+        .await
+        .unwrap();
+    let replaced = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".opngw-replaced")
+        })
+        .count();
+    assert_eq!(replaced, 1);
+    release(&dir);
+}
+
+/// The runner's read-only SQLite connections never leave a `-wal` or `-shm` in a guarded namespace
+/// directory: workerd could not write files of the runner's user (ADR-0092 addendum).
+#[test]
+fn guarded_namespace_directories_keep_the_runner_from_creating_files() {
+    let dir = temp("guarded");
+    let namespace = dir.join("t-a-e-Counter");
+    namespace_dir(&namespace).unwrap();
+    assert_eq!(mode(&namespace), GUARDED);
+    // workerd's own file, closed (no -wal, no -shm), as after an eviction.
+    set_mode(&namespace, 0o755);
+    drop(object(&dir, "t-a-e-Counter", "a", 5));
+    namespace_dir(&namespace).unwrap();
+    assert_eq!(mode(&namespace), GUARDED);
+    let src = namespace.join("a.sqlite");
+    assert!(!sibling(&src, "-wal").exists());
+    // An online backup racing an eviction fails instead of creating the files.
+    assert!(online(&src, &dir.join("copy.sqlite")).is_err());
+    assert!(!sibling(&src, "-wal").exists());
+    assert!(!sibling(&src, "-shm").exists());
+    // A closed object is copied as a file.
+    let (_, size) = snapshot(&src, &dir.join("copy.sqlite")).unwrap().unwrap();
+    assert!(size > 0);
+    assert_eq!(value(&dir.join("copy.sqlite")), 5);
+    release(&dir);
+}
+
+#[test]
+fn restore_outcomes_name_their_environment() {
+    let applied = ObjectRestoreReport::new("t/app-1/production", "r1", Ok(3));
+    assert_eq!(
+        (
+            applied.application.as_str(),
+            applied.environment.as_str(),
+            applied.id.as_str(),
+            applied.error.as_str(),
+            applied.files
+        ),
+        ("app-1", "production", "r1", "", 3)
+    );
+    let failed = ObjectRestoreReport::new("t/app-1/production", "r2", Err("x".repeat(5000)));
+    assert_eq!(failed.error.len(), 1024);
+    assert_eq!(failed.files, 0);
+    // Applied restores are found from their markers until the control plane was told.
+    let dir = temp("applied");
+    std::fs::create_dir_all(dir.join("t/app-1/production")).unwrap();
+    std::fs::write(dir.join("t/app-1/production").join(MARKER), "r1").unwrap();
+    let r = |id: &str| {
+        Some(Restore {
+            id: id.into(),
+            backup: "1".into(),
+        })
+    };
+    let here = HashMap::from([
+        ("t/app-1/production".to_owned(), r("r1")),
+        ("t/app-2/production".to_owned(), r("r9")),
+        ("t/app-3/production".to_owned(), None),
+    ]);
+    let found = applied_restores(&here, &dir, &BTreeSet::new(), &[]);
+    assert_eq!(
+        found,
+        vec![ObjectRestoreReport::new("t/app-1/production", "r1", Ok(0))]
+    );
+    let none: Vec<ObjectRestoreReport> = Vec::new();
+    assert_eq!(
+        applied_restores(&here, &dir, &BTreeSet::from(["r1".to_owned()]), &[]),
+        none
+    );
+    assert_eq!(
+        applied_restores(&here, &dir, &BTreeSet::new(), &found),
+        none
+    );
+    let reports = RestoreReports::default();
+    reports.push(failed.clone());
+    assert_eq!(reports.take(), vec![failed]);
+    assert_eq!(reports.take(), none);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

@@ -231,6 +231,9 @@ struct Plan {
     /// A restore of the object host's Durable Objects, applied before it starts (opngw
     /// ADR-0092).
     restore: Option<crate::objects_backup::Restore>,
+    /// The directories of the object host's namespaces (their `uniqueKey`s), made by the runner
+    /// before it starts (opngw ADR-0092 addendum).
+    namespaces: Vec<String>,
 }
 
 /// Runs the runner's isolate hosts.
@@ -251,8 +254,12 @@ pub struct Hosts {
     /// Groups whose isolates all sleep, and since when (this runner's pass that saw it first).
     asleep_since: HashMap<String, Instant>,
     /// Where restores of Durable Objects come from (opngw ADR-0092): the control plane's channel
-    /// (for the backup bucket) and the `objects` volume's lock.
-    backups: Option<(Channel, crate::objects_backup::Lock)>,
+    /// (for the backup bucket), the `objects` volume's lock, and where their outcomes go.
+    backups: Option<(
+        Channel,
+        crate::objects_backup::Lock,
+        Arc<crate::objects_backup::RestoreReports>,
+    )>,
     /// Restores that failed, by id: when and why; tried again after [`RESTORE_RETRY`].
     restore_failed: HashMap<String, (Instant, String)>,
 }
@@ -294,10 +301,15 @@ impl Hosts {
     }
 
     /// Restores Durable Objects from the runner's backup bucket before an object host starts
-    /// (opngw ADR-0092).
+    /// (opngw ADR-0092) and reports each outcome to `reports`.
     #[must_use]
-    pub fn with_backups(mut self, channel: Channel, lock: crate::objects_backup::Lock) -> Self {
-        self.backups = Some((channel, lock));
+    pub fn with_backups(
+        mut self,
+        channel: Channel,
+        lock: crate::objects_backup::Lock,
+        reports: Arc<crate::objects_backup::RestoreReports>,
+    ) -> Self {
+        self.backups = Some((channel, lock, reports));
         self
     }
 
@@ -478,6 +490,8 @@ impl Hosts {
         std::fs::read_dir(dir)
             .ok()?
             .filter_map(Result::ok)
+            // Not what a restore replaced (`.opngw-replaced.<namespace>`).
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
             .filter_map(|entry| earliest_alarm(&entry.path().join("metadata.sqlite")))
             .min()
     }
@@ -594,6 +608,19 @@ impl Hosts {
                 .iter()
                 .find_map(|d| crate::objects_backup::requested(&d.workload.env))
         });
+        let namespaces: Vec<String> = match (&objects, members.first()) {
+            (Some(_), Some(first)) => described
+                .iter()
+                .map(|o| {
+                    workerd::unique_key(
+                        &first.workload.application,
+                        &first.workload.environment,
+                        &o.class_name,
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut workers = Vec::new();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut memory = BASE_MEMORY;
@@ -756,6 +783,7 @@ impl Hosts {
             sockets,
             objects,
             restore,
+            namespaces,
         }))
     }
 
@@ -909,6 +937,9 @@ impl Hosts {
             if let Some(restore) = &plan.restore {
                 self.restore_objects(&dir, subdir, restore).await?;
             }
+            for namespace in &plan.namespaces {
+                crate::objects_backup::namespace_dir(&dir.join(namespace))?;
+            }
         }
         let config = host_config(
             group,
@@ -958,12 +989,21 @@ impl Hosts {
         }
         let result = self.restore_now(dir, subdir, restore).await;
         match &result {
-            Ok(()) => self.restore_failed.remove(&restore.id),
+            Ok(_) => self.restore_failed.remove(&restore.id),
             Err(error) => self
                 .restore_failed
                 .insert(restore.id.clone(), (Instant::now(), error.clone())),
         };
-        result
+        // The control plane learns the outcome at once: an applied restore is archived, a failed
+        // one fails the deployment that carries it instead of letting it wait for its timeout.
+        if let Some((_, _, reports)) = &self.backups {
+            reports.push(crate::objects_backup::ObjectRestoreReport::new(
+                subdir,
+                &restore.id,
+                result.clone(),
+            ));
+        }
+        result.map(|_| ())
     }
 
     async fn restore_now(
@@ -971,8 +1011,8 @@ impl Hosts {
         dir: &std::path::Path,
         subdir: &str,
         restore: &crate::objects_backup::Restore,
-    ) -> Result<(), String> {
-        let (channel, lock) = self
+    ) -> Result<usize, String> {
+        let (channel, lock, _) = self
             .backups
             .as_ref()
             .ok_or("this runner restores no Durable Objects")?;
@@ -995,7 +1035,7 @@ impl Hosts {
             ms = started.elapsed().as_millis(),
             "Durable Objects restored"
         );
-        Ok(())
+        Ok(files)
     }
 
     async fn exit_message(&self, id: &str) -> String {
@@ -1219,8 +1259,9 @@ fn objects_dir(dir: &std::path::Path) -> Result<(), String> {
 /// The earliest alarm in a namespace's `metadata.sqlite`, read-only; `None` without one.
 ///
 /// workerd deletes `-wal` and `-shm` when it closes the database (its host stopped); a read-only
-/// connection would have to create `-shm` then, in a directory of workerd's user (opngw
-/// ADR-0092), so a closed file is read as immutable (it changes only after workerd opened it).
+/// connection would have to create them then, which the runner may not (a directory of workerd's
+/// user, or one it guards, opngw ADR-0092), so a closed file is read as immutable (it changes
+/// only after workerd opened it).
 pub(crate) fn earliest_alarm(path: &std::path::Path) -> Option<std::time::SystemTime> {
     use rusqlite::OpenFlags;
     if !path.is_file() {
@@ -1231,18 +1272,15 @@ pub(crate) fn earliest_alarm(path: &std::path::Path) -> Option<std::time::System
         name.push(suffix);
         std::path::PathBuf::from(name).exists()
     };
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = if with("-wal") || with("-shm") {
-        rusqlite::Connection::open_with_flags(path, flags)
+        crate::objects_backup::read_only(path)
     } else {
-        let uri = format!(
-            "file:{}?immutable=1",
-            path.to_string_lossy()
-                .replace('%', "%25")
-                .replace('?', "%3f")
-                .replace('#', "%23")
-        );
-        rusqlite::Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+        rusqlite::Connection::open_with_flags(
+            crate::objects_backup::uri(path, "immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
     }
     .ok()?;
     let nanos: Option<i64> = connection
