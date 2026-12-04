@@ -40,9 +40,12 @@ takes isolates only with `--workerd-image` (pinned by digest); `--bindings-volum
 volume at `--bindings-dir`, whose `sockets/<tenant>/` the hosts mount read-only for bindings.
 workerd is Apache-2.0 (`NOTICE.workerd`); the Dockerfile pins its release by version and SHA-256.
 Every isolate starts with a generated entry module (`opngw-entry.js`, a reserved bundle file name)
-that passes the runner's cron fires and workflow calls (`POST /.opngw/v1/scheduled` and
-`/.opngw/v1/workflow` with `OPNGW_INVOCATION_TOKEN`, opngw ADR-0087) to the main module's
-`scheduled` and `workflow`, and every other request to its `fetch`.
+that passes the runner's cron fires, workflow calls, queue batches and received mail
+(`POST /.opngw/v1/scheduled`, `/.opngw/v1/workflow`, `/.opngw/v1/queue` and `/.opngw/v1/email`
+with `OPNGW_INVOCATION_TOKEN`, opngw ADR-0087, ADR-0090, ADR-0111) to the main module's
+`scheduled`, `workflow`, `queue` and `email`, and every other request to its `fetch`. `email`
+gets a `ForwardableEmailMessage`-like message whose `setReject`, `forward` and `reply` calls
+become the answer to the control plane (ADR-0111 §6).
 An isolate of a sleeping environment (scale to zero) stays in the assignment marked `asleep` and
 stays loaded in its warm host, so waking it needs no new process; a host whose isolates have all
 slept for `--isolate-host-idle` (default `30m`, `0` = at once) is removed (opngw ADR-0086 addendum).

@@ -1,8 +1,9 @@
 // Generated entry module of an opngw isolate (opngw ADR-0087). workerd starts with it; it
 // imports the bundle's main module and passes everything on to it, except the runner's
 // invocations: `POST /.opngw/v1/scheduled` (a cron fire), `POST /.opngw/v1/workflow` (a
-// workflow call) and `POST /.opngw/v1/queue` (a batch of a queue, opngw ADR-0090), which carry
-// the environment's OPNGW_INVOCATION_TOKEN as a bearer token.
+// workflow call), `POST /.opngw/v1/queue` (a batch of a queue, opngw ADR-0090) and
+// `POST /.opngw/v1/email` (a received message, opngw ADR-0111 §6), which carry the
+// environment's OPNGW_INVOCATION_TOKEN as a bearer token.
 import * as main from __MAIN__;
 export * from __MAIN__;
 
@@ -43,13 +44,18 @@ function handler(name, env, ctx) {
   return null;
 }
 
+// The bytes of base64 text.
+function decode(base64) {
+  const raw = atob(String(base64 ?? ""));
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
 // A message's body from its JSON form: the value, the text, or an ArrayBuffer for bytes.
 function messageBody(body, contentType) {
   if (contentType !== "bytes") return body;
-  const raw = atob(String(body ?? ""));
-  const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  return bytes.buffer;
+  return decode(body).buffer;
 }
 
 // A MessageBatch like Cloudflare Queues': the first decision per message wins, ackAll and
@@ -90,6 +96,135 @@ function messageBatch(body) {
   return { batch, answer };
 }
 
+// Base64 of bytes.
+function encode(bytes) {
+  let raw = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(raw);
+}
+
+// The bytes of a raw message: a string, an ArrayBuffer, a typed array or a ReadableStream.
+async function rawBytes(raw) {
+  if (typeof raw === "string") return encoder.encode(raw);
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw instanceof ReadableStream) return new Uint8Array(await new Response(raw).arrayBuffer());
+  throw new TypeError("a raw message is a string, an ArrayBuffer, a typed array or a ReadableStream");
+}
+
+// Headers of forward() and reply() as a plain object, from a Headers, an object or pairs; the
+// names of an object or of pairs keep their case.
+function plainHeaders(headers) {
+  const out = {};
+  if (headers === undefined || headers === null) return out;
+  const pairs =
+    headers instanceof Headers || Array.isArray(headers) ? [...headers] : Object.entries(headers);
+  for (const [name, value] of pairs) {
+    new Headers([[name, value]]); // throws for an invalid name or value
+    out[String(name)] = String(value);
+  }
+  return out;
+}
+
+// A ForwardableEmailMessage like Cloudflare Email Workers' (opngw ADR-0111 §6): the calls are
+// collected and become the answer after the handler returns.
+function emailMessage(body) {
+  const raw = decode(body.raw);
+  const headers = new Headers();
+  for (const pair of Array.isArray(body.headers) ? body.headers : []) {
+    try {
+      headers.append(String(pair[0]), String(pair[1]));
+    } catch {
+      // A header Headers does not take (an invalid name or value) stays in `raw` only.
+    }
+  }
+  let reject;
+  const forward = [];
+  const reply = [];
+  const pending = [];
+  let stream;
+  const message = {
+    from: String(body.from ?? ""),
+    to: String(body.to ?? ""),
+    headers,
+    get raw() {
+      stream ??= new Response(raw).body;
+      return stream;
+    },
+    rawSize: Number(body.raw_size ?? raw.length),
+    parsed: {
+      id: String(body.id ?? ""),
+      domain: String(body.domain ?? ""),
+      receivedAt: body.received_at ? new Date(body.received_at) : undefined,
+      subject: body.subject ?? undefined,
+      messageId: body.message_id ?? undefined,
+      text: body.text ?? undefined,
+      html: body.html ?? undefined,
+      attachments: (Array.isArray(body.attachments) ? body.attachments : []).map((a) => ({
+        filename: a.filename ?? undefined,
+        contentType: String(a.content_type ?? "application/octet-stream"),
+        size: Number(a.size ?? 0),
+      })),
+      truncated: body.truncated === true,
+      auth: {
+        spf: body.auth?.spf ?? "none",
+        dkim: body.auth?.dkim ?? "none",
+        dmarc: body.auth?.dmarc ?? "none",
+        dmarcPolicy: body.auth?.dmarc_policy ?? undefined,
+      },
+    },
+    setReject(reason) {
+      reject = String(reason ?? "");
+    },
+    async forward(rcptTo, extra) {
+      const fields = plainHeaders(extra);
+      for (const name of Object.keys(fields)) {
+        const lower = name.toLowerCase();
+        if (!lower.startsWith("x-") || lower.startsWith("x-opngw-")) {
+          throw new TypeError(`forward() takes only X- headers, not ${name}`);
+        }
+      }
+      forward.push({ to: String(rcptTo), headers: fields });
+    },
+    reply(outgoing) {
+      if (reply.length > 0 || pending.length > 0) {
+        return Promise.reject(new Error("reply() can be called once"));
+      }
+      const recorded = (async () => {
+        if (outgoing === null || typeof outgoing !== "object") {
+          throw new TypeError("reply() takes an EmailMessage or { subject, text, html, headers }");
+        }
+        if (outgoing.raw !== undefined) {
+          reply.push({ raw: encode(await rawBytes(outgoing.raw)) });
+          return;
+        }
+        const out = {};
+        for (const key of ["subject", "text", "html"]) {
+          if (outgoing[key] !== undefined) out[key] = String(outgoing[key]);
+        }
+        const fields = plainHeaders(outgoing.headers);
+        if (Object.keys(fields).length > 0) out.headers = fields;
+        reply.push(out);
+      })();
+      pending.push(recorded);
+      return recorded;
+    },
+  };
+  // After a return: a reject alone, or the forwards and the reply (a reply that failed to be
+  // recorded is left out; its promise rejected for the handler).
+  const answer = async () => {
+    await Promise.allSettled(pending);
+    if (reject !== undefined) return { reject };
+    const out = {};
+    if (forward.length > 0) out.forward = forward;
+    if (reply.length > 0) out.reply = reply;
+    return out;
+  };
+  return { message, answer };
+}
+
 async function invoke(kind, request, env, ctx) {
   const token = env.OPNGW_INVOCATION_TOKEN;
   if (!same(request.headers.get("authorization") ?? "", `Bearer ${token}`)) {
@@ -127,6 +262,11 @@ async function invoke(kind, request, env, ctx) {
       }
       return Response.json(answer(false));
     }
+    if (kind === "email") {
+      const { message, answer } = emailMessage(body);
+      await call(message);
+      return Response.json(await answer());
+    }
     return Response.json(await call(body));
   } catch (error) {
     return problem(500, "failed", text(error));
@@ -141,6 +281,7 @@ export default {
       if (path === "/.opngw/v1/scheduled") return invoke("scheduled", request, env, ctx);
       if (path === "/.opngw/v1/workflow") return invoke("workflow", request, env, ctx);
       if (path === "/.opngw/v1/queue") return invoke("queue", request, env, ctx);
+      if (path === "/.opngw/v1/email") return invoke("email", request, env, ctx);
     }
     const fetch = handler("fetch", env, ctx);
     if (!fetch) {

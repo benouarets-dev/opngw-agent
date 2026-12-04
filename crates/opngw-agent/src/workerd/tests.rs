@@ -411,8 +411,8 @@ async fn workerd_serves_the_generated_config() {
 }
 
 /// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): the entry module passes the
-/// runner's invocations to `scheduled`, `workflow` and `queue` with the token, and everything
-/// else to `fetch` (opngw ADR-0087, ADR-0090).
+/// runner's invocations to `scheduled`, `workflow`, `queue` and `email` with the token, and
+/// everything else to `fetch` (opngw ADR-0087, ADR-0090, ADR-0111).
 #[tokio::test]
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 async fn workerd_passes_invocations_through_the_entry_module() {
@@ -450,6 +450,23 @@ async fn workerd_passes_invocations_through_the_entry_module() {
                         else if (m.body instanceof ArrayBuffer) m.ack();
                     }
                     if (batch.messages.some((m) => m.body?.fail)) throw new Error("bad batch");
+                },
+                async email(message, env) {
+                    const subject = message.headers.get("subject");
+                    if (subject === "spam") return message.setReject("no spam");
+                    if (subject === "boom") throw new Error("mail boom");
+                    if (subject === "raw") {
+                        return message.reply({ from: message.to, to: message.from,
+                                               raw: new Response("Subject: x\r\n\r\nhi").body });
+                    }
+                    const raw = await new Response(message.raw).text();
+                    await message.forward("me@example.net", { "X-Ticket": `${raw.length}` });
+                    await message.reply({
+                        subject: `Re: ${message.parsed.subject}`,
+                        text: `${message.from}>${message.to}:${message.rawSize}:${message.parsed.auth.dmarc}:${env.NAME}`,
+                        headers: { "X-Ref": message.parsed.messageId },
+                    });
+                    await message.reply({ text: "twice" }).catch((e) => message.forward("err@example.net", { "X-Error": e.message }));
                 },
             };"#,
         ),
@@ -677,6 +694,56 @@ async fn workerd_passes_invocations_through_the_entry_module() {
         assert_eq!(answer["ack"], serde_json::json!(["c"]));
         assert_eq!(answer["retry"], serde_json::json!([{ "id": "d" }]));
         assert_eq!(answer["error"], "bad batch");
+        // A received message (ADR-0111 §6): the calls of the handler become the answer.
+        let mail = |subject: &str| -> &'static str {
+            Box::leak(
+                format!(
+                    r#"{{"version":1,"id":"m1","from":"alice@example.org","to":"orders+42@example.com","domain":"example.com","received_at":"2026-12-04T10:00:00Z","headers":[["Subject","{subject}"],["Bad Name","x"]],"subject":"Order 42","message_id":"<abc@example.org>","text":"hello","attachments":[],"raw":"U3ViamVjdDogT3JkZXIgNDINCg0KaGVsbG8=","raw_size":26,"truncated":false,"auth":{{"spf":"pass","dkim":"pass","dmarc":"pass","dmarc_policy":"none"}}}}"#
+                )
+                .into_boxed_str(),
+            )
+        };
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/email", bearer, mail("Order 42"))
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            serde_json::json!({
+                "forward": [
+                    { "to": "me@example.net", "headers": { "X-Ticket": "26" } },
+                    { "to": "err@example.net", "headers": { "X-Error": "reply() can be called once" } },
+                ],
+                "reply": [{
+                    "subject": "Re: Order 42",
+                    "text": "alice@example.org>orders+42@example.com:26:pass:jobs",
+                    "headers": { "X-Ref": "<abc@example.org>" },
+                }],
+            })
+        );
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/email", bearer, mail("raw"))
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"reply":[{"raw":"U3ViamVjdDogeA0KDQpoaQ=="}]}"#);
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/email", bearer, mail("spam"))
+            .await
+            .unwrap();
+        assert_eq!((status, body.as_str()), (200, r#"{"reject":"no spam"}"#));
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/email", bearer, mail("boom"))
+            .await
+            .unwrap();
+        assert_eq!(status, 500);
+        assert!(body.contains("mail boom"), "{body}");
+        let (status, body) = send(jobs, "POST", "/.opngw/v1/email", "Bearer nope", mail("x"))
+            .await
+            .unwrap();
+        assert_eq!(status, 401, "{body}");
+        let (status, body) = send(plain, "POST", "/.opngw/v1/email", bearer, mail("x"))
+            .await
+            .unwrap();
+        assert_eq!(status, 501);
+        assert!(body.contains("no email handler"), "{body}");
         // No scheduled or workflow handler: 501.
         let (status, body) = send(plain, "POST", "/.opngw/v1/workflow", bearer, "{}")
             .await

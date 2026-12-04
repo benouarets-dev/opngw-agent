@@ -46,9 +46,9 @@ const PASSED: [&str; 3] = [
 /// Name of the generated module every isolate starts with (opngw ADR-0087); a bundle may not
 /// have a file of that name.
 pub const ENTRY_MODULE: &str = "opngw-entry.js";
-/// The entry module: invocations of the runner (cron fires and workflow calls, with the
-/// environment's invocation token) go to the main module's `scheduled` and `workflow`, every
-/// other request to its `fetch`. `__MAIN__` is the main module's specifier as a JSON string.
+/// The entry module: invocations of the runner (cron fires, workflow calls, queue batches and
+/// received mail, with the environment's invocation token) go to the main module's `scheduled`,
+/// `workflow`, `queue` and `email`, every other request to its `fetch`. `__MAIN__` is the main module's specifier as a JSON string.
 const ENTRY_JS: &str = include_str!("workerd/opngw-entry.js");
 
 /// How an isolate runs (the manifest's `isolate` block).
