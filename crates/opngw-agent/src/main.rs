@@ -13,6 +13,7 @@ mod bindsync;
 mod build;
 mod database;
 mod docker;
+mod invocations;
 mod isolates;
 mod pgbackup;
 mod pgjobs;

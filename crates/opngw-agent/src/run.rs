@@ -240,6 +240,16 @@ pub async fn run(options: Options) -> Result<(), String> {
         Docker::new(&options.docker_socket),
         updates.clone(),
     ));
+    // The instances of the last report: where invocations go (opngw ADR-0087).
+    let (instances_tx, instances) = watch::channel(Arc::new(Vec::new()));
+    tokio::spawn(crate::invocations::run(
+        channel.clone(),
+        Arc::clone(&token),
+        crate::invocations::State {
+            assignment: updates.clone(),
+            instances,
+        },
+    ));
 
     let mut client = RunnerClient::new(channel.clone());
     let hosts = crate::isolates::Hosts::new(
@@ -278,6 +288,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         if let Some(assignment) = current {
             let isolates = isolates_rx.borrow().clone();
             let report = runner.reconcile(&assignment, &isolates).await;
+            instances_tx.send_replace(Arc::new(report.containers.clone()));
             let due = sent
                 .as_ref()
                 .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
