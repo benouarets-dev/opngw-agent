@@ -5,6 +5,13 @@
 //! travels as `x-opngw-meta-<name>` (S3's `x-amz-meta-<name>`). A `PUT` without
 //! `content-length` (a streamed body) is stored in parts of 8 MiB (a multipart upload); a
 //! shorter one in a single request.
+//!
+//! Conditions (R2's `onlyIf`): `if-match`, `if-none-match`, `if-unmodified-since` and
+//! `if-modified-since` (IMF-fixdate, to the second). On `GET`/`HEAD` the storage node evaluates
+//! them (`412`, or `304` for the last two). On `PUT` the proxy reads the current object,
+//! evaluates them (RFC 9110's order; a date condition needs an existing object) and pins what it
+//! read with the storage node's atomic `If-Match: "<etag>"` / `If-None-Match: *`, so an object
+//! that changes in between fails with `412` too.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -16,7 +23,8 @@ use hyper::client::conn::http1::SendRequest;
 use hyper::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
     CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST, HeaderMap,
-    HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, RANGE,
+    HeaderName, HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE,
+    LAST_MODIFIED, RANGE,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use opngw_storage::sigv4;
@@ -250,13 +258,21 @@ async fn get(
     key: &str,
 ) -> Result<Response<Body>, Failure> {
     let head = request.method() == Method::HEAD;
-    let extra: Vec<(HeaderName, HeaderValue)> = [RANGE, IF_MATCH, IF_NONE_MATCH]
-        .into_iter()
-        .filter_map(|name| {
-            let value = request.headers().get(&name)?.clone();
-            Some((name, value))
-        })
-        .collect();
+    // The storage node ignores a date it cannot read; the SDK hears about it instead.
+    Conditions::read(request.headers())?;
+    let extra: Vec<(HeaderName, HeaderValue)> = [
+        RANGE,
+        IF_MATCH,
+        IF_NONE_MATCH,
+        IF_UNMODIFIED_SINCE,
+        IF_MODIFIED_SINCE,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let value = request.headers().get(&name)?.clone();
+        Some((name, value))
+    })
+    .collect();
     let method = if head { Method::HEAD } else { Method::GET };
     let upstream_request = signed(
         binding,
@@ -321,7 +337,8 @@ async fn put(
     key: &str,
 ) -> Result<Response<Body>, Failure> {
     let (parts, mut body) = request.into_parts();
-    let headers = object_headers(&parts.headers)?;
+    let mut headers = object_headers(&parts.headers)?;
+    let conditions = Conditions::read(&parts.headers)?;
     let length = match parts.headers.get(CONTENT_LENGTH) {
         Some(value) => Some(
             value
@@ -334,6 +351,21 @@ async fn put(
     };
     let path = object_path(binding, key);
     let mut sender = upstream(caller, &binding.name).await?;
+    let mut pin = None;
+    if !conditions.is_empty() {
+        let current = current(&mut sender, binding, &path).await?;
+        if !conditions.hold(current.as_ref()) {
+            return Err(Failure::new(
+                412,
+                "precondition_failed",
+                "a condition of the upload does not hold",
+            ));
+        }
+        pin = Some(match current {
+            Some(object) => (IF_MATCH, header_value(&format!("\"{}\"", object.etag))?),
+            None => (IF_NONE_MATCH, HeaderValue::from_static("*")),
+        });
+    }
     let (size, etag) = if let Some(length) = length {
         if length > MAX_OBJECT {
             return Err(Failure::new(
@@ -343,6 +375,7 @@ async fn put(
             ));
         }
         let stream = body.map_err(Into::into).boxed();
+        headers.extend(pin);
         (
             length,
             put_once(&mut sender, binding, &path, headers, stream, length).await?,
@@ -351,18 +384,155 @@ async fn put(
         let (first, ended) = fill(&mut body).await?;
         if ended {
             let size = first.len() as u64;
+            headers.extend(pin);
             (
                 size,
                 put_once(&mut sender, binding, &path, headers, full(first), size).await?,
             )
         } else {
-            multipart(&mut sender, binding, &path, headers, first, &mut body).await?
+            // The pin goes with the completion, where the storage node decides.
+            multipart(&mut sender, binding, &path, headers, pin, first, &mut body).await?
         }
     };
     Ok(json_response(
         200,
         &json!({ "key": key, "size": size, "etag": etag.trim_matches('"') }),
     ))
+}
+
+fn header_value(value: &str) -> Result<HeaderValue, Failure> {
+    HeaderValue::from_str(value).map_err(|e| Failure::unavailable(e.to_string()))
+}
+
+/// The conditions of a request: entity tag lists and dates (seconds since the epoch).
+#[derive(Debug, Default)]
+struct Conditions {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+    unmodified_since: Option<i64>,
+    modified_since: Option<i64>,
+}
+
+/// The current object as a conditional upload sees it.
+#[derive(Debug)]
+struct Current {
+    etag: String,
+    /// Upload time, seconds since the epoch.
+    modified: i64,
+}
+
+/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) in seconds since the epoch.
+fn http_date(text: &str) -> Option<i64> {
+    let format = time::format_description::parse_borrowed::<1>(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT",
+    )
+    .ok()?;
+    time::PrimitiveDateTime::parse(text.trim(), &format)
+        .ok()
+        .map(|t| t.assume_utc().unix_timestamp())
+}
+
+/// Whether an `If-Match` / `If-None-Match` list (`*`, `"a", W/"b"`) names this entity tag.
+fn etag_listed(list: &str, etag: &str) -> bool {
+    list.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == "*" || candidate.trim_matches('"') == etag
+    })
+}
+
+impl Conditions {
+    fn read(headers: &HeaderMap) -> Result<Self, Failure> {
+        let text = |name: &HeaderName| -> Result<Option<String>, Failure> {
+            headers
+                .get(name)
+                .map(|v| {
+                    v.to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| Failure::invalid(format!("{name} is not ASCII")))
+                })
+                .transpose()
+        };
+        let date = |name: &HeaderName| -> Result<Option<i64>, Failure> {
+            text(name)?
+                .map(|v| {
+                    http_date(&v).ok_or_else(|| {
+                        Failure::invalid(format!(
+                            "{name} is an HTTP date (Sun, 06 Nov 1994 08:49:37 GMT)"
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        Ok(Self {
+            if_match: text(&IF_MATCH)?,
+            if_none_match: text(&IF_NONE_MATCH)?,
+            unmodified_since: date(&IF_UNMODIFIED_SINCE)?,
+            modified_since: date(&IF_MODIFIED_SINCE)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.if_match.is_none()
+            && self.if_none_match.is_none()
+            && self.unmodified_since.is_none()
+            && self.modified_since.is_none()
+    }
+
+    /// Whether an upload may replace `current` (`None`: no object), in RFC 9110's order: a date
+    /// condition yields to the entity tag condition of its side; a date condition does not hold
+    /// without an object.
+    fn hold(&self, current: Option<&Current>) -> bool {
+        if let Some(list) = &self.if_match {
+            if !current.is_some_and(|c| etag_listed(list, &c.etag)) {
+                return false;
+            }
+        } else if let Some(since) = self.unmodified_since
+            && current.is_none_or(|c| c.modified > since)
+        {
+            return false;
+        }
+        if let Some(list) = &self.if_none_match {
+            if current.is_some_and(|c| etag_listed(list, &c.etag)) {
+                return false;
+            }
+        } else if let Some(since) = self.modified_since
+            && current.is_none_or(|c| c.modified <= since)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// The object as it is now (`HEAD`), `None` when there is none.
+async fn current(
+    sender: &mut SendRequest<Body>,
+    binding: &Binding,
+    path: &str,
+) -> Result<Option<Current>, Failure> {
+    let request = signed(binding, Method::HEAD, path, "", &[], empty())?;
+    let response = send(sender, request, ANSWER).await?;
+    match response.status() {
+        StatusCode::NOT_FOUND => Ok(None),
+        status if status.is_success() => {
+            let header = |name| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let modified = http_date(&header(LAST_MODIFIED))
+                .ok_or_else(|| Failure::unavailable("the storage sent no last-modified"))?;
+            Ok(Some(Current {
+                etag: header(ETAG).trim_matches('"').to_owned(),
+                modified,
+            }))
+        }
+        _ => Err(refused(response).await),
+    }
 }
 
 async fn put_once(
@@ -415,6 +585,7 @@ async fn multipart(
     binding: &Binding,
     path: &str,
     headers: Vec<(HeaderName, HeaderValue)>,
+    pin: Option<(HeaderName, HeaderValue)>,
     first: Bytes,
     body: &mut Incoming,
 ) -> Result<(u64, String), Failure> {
@@ -435,7 +606,7 @@ async fn multipart(
         .unwrap_or_else(|_| Bytes::new());
     let upload = tag(&String::from_utf8_lossy(&document), "UploadId")
         .ok_or_else(|| Failure::unavailable("the storage started no upload"))?;
-    let result = upload_parts(sender, binding, path, &upload, first, body).await;
+    let result = upload_parts(sender, binding, path, &upload, pin, first, body).await;
     if result.is_err() {
         let abort = signed(
             binding,
@@ -457,6 +628,7 @@ async fn upload_parts(
     binding: &Binding,
     path: &str,
     upload: &str,
+    pin: Option<(HeaderName, HeaderValue)>,
     first: Bytes,
     body: &mut Incoming,
 ) -> Result<(u64, String), Failure> {
@@ -504,15 +676,17 @@ async fn upload_parts(
     }
     document.push_str("</CompleteMultipartUpload>");
     let length = document.len() as u64;
+    let mut headers = vec![
+        (CONTENT_LENGTH, HeaderValue::from(length)),
+        (CONTENT_TYPE, HeaderValue::from_static("application/xml")),
+    ];
+    headers.extend(pin);
     let request = signed(
         binding,
         Method::POST,
         path,
         &query(&[("uploadId", upload)]),
-        &[
-            (CONTENT_LENGTH, HeaderValue::from(length)),
-            (CONTENT_TYPE, HeaderValue::from_static("application/xml")),
-        ],
+        &headers,
         full(document),
     )?;
     let response = send(sender, request, ANSWER).await?;
@@ -724,6 +898,57 @@ mod tests {
             "UNSIGNED-PAYLOAD"
         );
         assert_eq!(query(&[("uploads", "")]), "uploads");
+    }
+
+    #[test]
+    fn upload_conditions_follow_rfc_9110() {
+        let headers = |pairs: &[(HeaderName, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(
+                    name.clone(),
+                    HeaderValue::from_str(value).unwrap_or_else(|_| panic!()),
+                );
+            }
+            Conditions::read(&map).unwrap_or_else(|_| panic!())
+        };
+        // 2026-12-03 10:00:00 UTC and one second either side.
+        let at = http_date("Thu, 03 Dec 2026 10:00:00 GMT").unwrap_or_else(|| panic!());
+        assert_eq!(at, 1_796_292_000);
+        let current = Current {
+            etag: "abc".into(),
+            modified: at,
+        };
+        let some = Some(&current);
+        assert!(headers(&[]).is_empty());
+        assert!(headers(&[(IF_MATCH, "\"abc\"")]).hold(some));
+        assert!(headers(&[(IF_MATCH, "\"x\", W/\"abc\"")]).hold(some));
+        assert!(!headers(&[(IF_MATCH, "\"x\"")]).hold(some));
+        assert!(!headers(&[(IF_MATCH, "*")]).hold(None));
+        assert!(headers(&[(IF_MATCH, "*")]).hold(some));
+        assert!(headers(&[(IF_NONE_MATCH, "*")]).hold(None));
+        assert!(!headers(&[(IF_NONE_MATCH, "*")]).hold(some));
+        assert!(!headers(&[(IF_NONE_MATCH, "\"abc\"")]).hold(some));
+        assert!(headers(&[(IF_NONE_MATCH, "\"old\"")]).hold(some));
+        let before = |d: &str| headers(&[(IF_UNMODIFIED_SINCE, d)]);
+        let after = |d: &str| headers(&[(IF_MODIFIED_SINCE, d)]);
+        assert!(before("Thu, 03 Dec 2026 10:00:00 GMT").hold(some));
+        assert!(!before("Thu, 03 Dec 2026 09:59:59 GMT").hold(some));
+        assert!(!before("Thu, 03 Dec 2026 10:00:00 GMT").hold(None));
+        assert!(after("Thu, 03 Dec 2026 09:59:59 GMT").hold(some));
+        assert!(!after("Thu, 03 Dec 2026 10:00:00 GMT").hold(some));
+        assert!(!after("Thu, 03 Dec 2026 09:59:59 GMT").hold(None));
+        // A date condition yields to the entity tag condition of its side.
+        assert!(
+            headers(&[
+                (IF_MATCH, "\"abc\""),
+                (IF_UNMODIFIED_SINCE, "Thu, 03 Dec 2026 09:00:00 GMT")
+            ])
+            .hold(some)
+        );
+        let mut bad = HeaderMap::new();
+        bad.insert(IF_MODIFIED_SINCE, HeaderValue::from_static("yesterday"));
+        assert!(Conditions::read(&bad).is_err());
     }
 
     #[test]

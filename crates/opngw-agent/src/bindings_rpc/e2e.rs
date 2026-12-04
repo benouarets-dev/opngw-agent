@@ -390,6 +390,99 @@ async fn sdk_calls_reach_the_data_services() {
     );
     assert_eq!(unsatisfiable.headers["content-range"], "bytes */11");
 
+    // Conditions (R2's onlyIf) on reads, evaluated by the storage node.
+    let conditional = |method: &str, path: &str, name: &str, value: &str| {
+        request(method, path)
+            .header(name, value)
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e))
+    };
+    let quoted = format!("\"{etag}\"");
+    let past = "Thu, 01 Jan 2015 00:00:00 GMT";
+    let future = "Fri, 01 Jan 2100 00:00:00 GMT";
+    for (method, name, value, status) in [
+        ("GET", "if-match", quoted.as_str(), 200),
+        ("GET", "if-match", "\"other\"", 412),
+        ("GET", "if-none-match", quoted.as_str(), 304),
+        ("GET", "if-unmodified-since", future, 200),
+        ("GET", "if-unmodified-since", past, 412),
+        ("GET", "if-modified-since", past, 200),
+        ("GET", "if-modified-since", future, 304),
+        ("HEAD", "if-unmodified-since", past, 412),
+        ("GET", "if-modified-since", "yesterday", 400),
+    ] {
+        let answer = call(rpc, conditional(method, key, name, value)).await;
+        assert_eq!(answer.status.as_u16(), status, "{method} {name}: {value}");
+    }
+
+    // Conditional uploads: evaluated by the proxy, pinned at the storage node.
+    let upload = |name: &str, value: &str, chunked: bool| {
+        let builder = request("PUT", "/v1/buckets/files/objects/docs/cond.txt").header(name, value);
+        if chunked {
+            builder.body(streamed(10)).unwrap_or_else(|e| fail(e))
+        } else {
+            builder
+                .header("content-length", "2")
+                .body(body("v1"))
+                .unwrap_or_else(|e| fail(e))
+        }
+    };
+    let first = call(rpc, upload("if-none-match", "*", false)).await;
+    assert_eq!(first.status, 200, "{:?}", first.body);
+    let first_etag = format!("\"{}\"", first.json()["etag"].as_str().unwrap_or_default());
+    for (name, value, chunked, status) in [
+        ("if-none-match", "*", false, 412),
+        ("if-match", "\"other\"", false, 412),
+        ("if-match", "\"other\"", true, 412),
+        ("if-none-match", first_etag.as_str(), true, 412),
+        ("if-unmodified-since", past, false, 412),
+        ("if-modified-since", future, false, 412),
+        ("if-modified-since", "nonsense", false, 400),
+        ("if-match", first_etag.as_str(), true, 200),
+    ] {
+        let answer = call(rpc, upload(name, value, chunked)).await;
+        assert_eq!(
+            answer.status.as_u16(),
+            status,
+            "PUT {name}: {value} ({:?})",
+            answer.body
+        );
+        if status == 412 {
+            assert_eq!(answer.json()["error"]["code"], "precondition_failed");
+        }
+    }
+    let replaced = call(
+        rpc,
+        conditional(
+            "GET",
+            "/v1/buckets/files/objects/docs/cond.txt",
+            "if-match",
+            "*",
+        ),
+    )
+    .await;
+    assert_eq!(replaced.body.len(), 10);
+    let gone = call(rpc, upload("if-match", "*", false)).await;
+    assert_eq!(gone.status, 200);
+    let absent_match = call(
+        rpc,
+        request("PUT", "/v1/buckets/files/objects/docs/never.txt")
+            .header("if-match", "*")
+            .header("content-length", "1")
+            .body(body("x"))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(absent_match.status, 412);
+    let deleted = call(
+        rpc,
+        request("DELETE", "/v1/buckets/files/objects/docs/cond.txt")
+            .body(super::empty())
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(deleted.status, 204);
+
     // Streamed bodies: small in one request, large in parts.
     let small = call(
         rpc,
@@ -418,6 +511,26 @@ async fn sdk_calls_reach_the_data_services() {
             .unwrap_or_default()
             .ends_with("-2")
     );
+    // A conditional upload in parts: the pin goes with the completion.
+    let large_etag = format!("\"{}\"", large.json()["etag"].as_str().unwrap_or_default());
+    let again = call(
+        rpc,
+        request("PUT", "/v1/buckets/files/objects/large.bin")
+            .header("if-match", large_etag.as_str())
+            .body(streamed(total))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(again.status, 200, "{:?}", again.body);
+    let stale = call(
+        rpc,
+        request("PUT", "/v1/buckets/files/objects/large.bin")
+            .header("if-none-match", large_etag.as_str())
+            .body(streamed(total))
+            .unwrap_or_else(|e| fail(e)),
+    )
+    .await;
+    assert_eq!(stale.status, 412);
     let large_head = call(
         rpc,
         request("HEAD", "/v1/buckets/files/objects/large.bin")
