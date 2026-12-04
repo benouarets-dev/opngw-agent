@@ -80,6 +80,12 @@ pub struct Binding {
     pub database_id: String,
     #[prost(string, tag = "12")]
     pub token: String,
+    /// Service (opngw ADR-0087): the target component's name, sent as `host`.
+    #[prost(string, tag = "13")]
+    pub component: String,
+    /// Service: `<application id>/<environment>` of the caller, sent as `x-opngw-caller`.
+    #[prost(string, tag = "14")]
+    pub caller: String,
 }
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
@@ -303,6 +309,8 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                         secret_access_key: b.secret_access_key.clone(),
                         database_id: b.database_id.clone(),
                         token: b.token.clone(),
+                        component: b.component.clone(),
+                        caller: b.caller.clone(),
                     })
                     .collect(),
             })

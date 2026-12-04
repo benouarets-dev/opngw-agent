@@ -1,6 +1,7 @@
 //! The SDK endpoint of the bindings proxy, `http://opngw-bindings` (opngw ADR-0083, bindings RPC
-//! version 1): discovery, SQLite queries (D1-like), bucket objects (R2-like) and the PostgreSQL
-//! accessor (Hyperdrive-like), over HTTP/1.1 or HTTP/2 with prior knowledge.
+//! version 1): discovery, SQLite queries (D1-like), bucket objects (R2-like), the PostgreSQL
+//! accessor (Hyperdrive-like) and service bindings (opngw ADR-0087), over HTTP/1.1 or HTTP/2 with
+//! prior knowledge.
 //!
 //! The proxy holds the environment's credentials; the SDK sends none. Every call that reaches a
 //! data service goes over mutual TLS to the gateways' bindings listener, like the native
@@ -9,6 +10,9 @@
 #[cfg(test)]
 mod e2e;
 mod s3;
+mod service;
+
+pub use service::serve as serve_service;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -184,6 +188,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "sqlite" => "sqlite",
         "buckets" => "bucket",
         "postgres" => "postgres",
+        "service" => "service",
         _ => return Err(unknown()),
     };
     let (name, rest) = rest
@@ -203,6 +208,15 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         ));
     }
     match wanted {
+        // `ANY /v1/service/{name}/{rest}`: the request with path `/{rest}` and its query.
+        "service" => {
+            let mut target = format!("/{}", rest.unwrap_or(""));
+            if let Some(query) = request.uri().query() {
+                target.push('?');
+                target.push_str(query);
+            }
+            service::forward(request, caller, binding, &target).await
+        }
         "postgres" => {
             if rest.is_some() {
                 return Err(unknown());

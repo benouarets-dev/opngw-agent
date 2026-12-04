@@ -1,0 +1,527 @@
+//! Service bindings (opngw ADR-0087): a request to another application's component, passed over
+//! the binding's mutual-TLS connection to the gateways' bindings listener, which splices it to a
+//! ready instance of the target (and holds it while the target wakes, up to 30 s).
+//!
+//! Two ways in: the native one (`http://<name>/…` in the environment's network, every request of
+//! the connection) and the bindings RPC (`ANY /v1/service/{name}/{rest}`, also from isolates). The
+//! request goes on as it came (method, path, query, headers, the body streamed both ways) with
+//! `host: <component>` and `x-opngw-caller: <application id>/<environment>` set and hop-by-hop
+//! headers dropped. Each request gets its own connection through the gateways.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue};
+use hyper::{HeaderMap, Method, Request, Response, Uri, Version};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use super::{Body, BoxError, Caller, Failure, Prefixed};
+use crate::bindings::Binding;
+
+/// Header that names the calling environment to the target.
+const CALLER: &str = "x-opngw-caller";
+/// Headers of one connection, never passed on (RFC 9110 section 7.6.1).
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn unavailable(message: impl Into<String>) -> Failure {
+    Failure::new(503, "unavailable", message)
+}
+
+/// Serves a native connection to the service binding `name`: each request is forwarded.
+///
+/// # Errors
+///
+/// The connection failed.
+pub async fn serve<S>(
+    stream: S,
+    head: Vec<u8>,
+    caller: Arc<Caller>,
+    name: String,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = Prefixed {
+        head,
+        read: 0,
+        inner: stream,
+    };
+    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+        let (caller, name) = (Arc::clone(&caller), name.clone());
+        async move {
+            let head = request.method() == Method::HEAD;
+            let target = request
+                .uri()
+                .path_and_query()
+                .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
+            let result = match caller.env.bindings.iter().find(|b| b.name == name) {
+                Some(binding) => forward(request, &caller, binding, &target).await,
+                None => Err(Failure::new(
+                    404,
+                    "binding_not_found",
+                    format!("no binding {name}"),
+                )),
+            };
+            Ok::<_, Infallible>(result.unwrap_or_else(|failure| failure.response(head)))
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(io), service)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Removes the hop-by-hop headers and those the `connection` header names.
+fn strip(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|n| HeaderName::from_bytes(n.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+}
+
+/// Sends `request` with the path and query `target` to the binding's component.
+pub(super) async fn forward(
+    request: Request<Incoming>,
+    caller: &Caller,
+    binding: &Binding,
+    target: &str,
+) -> Result<Response<Body>, Failure> {
+    if binding.component.is_empty() || binding.caller.is_empty() {
+        return Err(unavailable(
+            "the service binding has no target; redeploy the environment",
+        ));
+    }
+    let uri: Uri = target
+        .parse()
+        .map_err(|_| Failure::invalid("invalid path"))?;
+    let host = HeaderValue::from_str(&binding.component)
+        .map_err(|_| unavailable("the service binding's component is not a host name"))?;
+    let from = HeaderValue::from_str(&binding.caller)
+        .map_err(|_| unavailable("the service binding's caller is invalid"))?;
+    let (mut parts, body) = request.into_parts();
+    parts.uri = uri;
+    // HTTP/2 from the SDK goes on as HTTP/1.1.
+    parts.version = Version::HTTP_11;
+    strip(&mut parts.headers);
+    parts.headers.insert(HOST, host);
+    parts.headers.insert(CALLER, from);
+    let request = Request::from_parts(parts, body.map_err(BoxError::from).boxed());
+    let tls = crate::bindings::connect(&caller.gateway, &caller.env, &binding.name)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                environment = caller.env.id,
+                binding = binding.name,
+                error,
+                "gateway not reached"
+            );
+            unavailable("the service is not reachable")
+        })?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    // The gateways close the connection when no instance of the target became ready in time.
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| unavailable("the service did not become available"))?;
+    let (mut parts, body) = response.into_parts();
+    strip(&mut parts.headers);
+    Ok(Response::from_parts(
+        parts,
+        body.map_err(BoxError::from).boxed(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::StatusCode;
+    use hyper_util::rt::TokioExecutor;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::bindings::{Config, Environment};
+    use crate::testing::fail;
+
+    /// The target component: answers 201 with what it saw in headers and the body echoed back.
+    async fn target() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| fail(e));
+        let address = listener.local_addr().unwrap_or_else(|e| fail(e));
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                    let seen = |name: &str| {
+                        request
+                            .headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("-")
+                            .to_owned()
+                    };
+                    let response = Response::builder()
+                        .status(201)
+                        .header("x-seen-method", request.method().as_str())
+                        .header(
+                            "x-seen-target",
+                            request.uri().path_and_query().map_or("", |p| p.as_str()),
+                        )
+                        .header("x-seen-host", seen("host"))
+                        .header("x-seen-caller", seen("x-opngw-caller"))
+                        .header("x-seen-custom", seen("x-custom"))
+                        .header("x-seen-drop", seen("x-drop"))
+                        .header("x-seen-keep-alive", seen("keep-alive"))
+                        .header("keep-alive", "timeout=5")
+                        .body(request.into_body())
+                        .unwrap_or_else(|e| fail(e));
+                    Ok::<_, Infallible>(response)
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        address
+    }
+
+    /// The caller of environment `app1/production` with a service binding `payments` to
+    /// component `api` (through a stand-in gateway), one to a target the gateway has none for
+    /// (`down`), one without a target, and a SQLite binding.
+    async fn caller() -> Arc<Caller> {
+        let target = target().await;
+        let pki = crate::testing::pki();
+        let gateway = crate::testing::gateway(&pki, vec![("payments.binding.opngw", target)]).await;
+        let service = |name: &str, component: &str| Binding {
+            name: name.into(),
+            kind: "service".into(),
+            component: component.into(),
+            caller: if component.is_empty() {
+                String::new()
+            } else {
+                "app1/production".into()
+            },
+            ..Binding::default()
+        };
+        let config = Config {
+            gateway: gateway.to_string(),
+            ca_pem: pki.ca_pem.clone(),
+            environments: vec![Environment {
+                application: "app1".into(),
+                environment: "production".into(),
+                address: "127.0.0.1/8".into(),
+                cert_pem: pki.environment.0.clone(),
+                key_pem: pki.environment.1.clone(),
+                socket: String::new(),
+                bindings: vec![
+                    service("payments", "api"),
+                    service("down", "api"),
+                    service("broken", ""),
+                    Binding {
+                        name: "cache".into(),
+                        kind: "sqlite".into(),
+                        database_id: "d".into(),
+                        token: "t".into(),
+                        ..Binding::default()
+                    },
+                ],
+            }],
+        };
+        let state = crate::bindings::build(&config).unwrap_or_else(|e| fail(e));
+        let env = state
+            .by_address
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| fail("no environment"));
+        Arc::new(Caller {
+            gateway: state.gateway.clone(),
+            env,
+        })
+    }
+
+    /// A listener serving every connection with `serve`.
+    async fn listen<F, Fut>(serve: F) -> SocketAddr
+    where
+        F: Fn(TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| fail(e));
+        let address = listener.local_addr().unwrap_or_else(|e| fail(e));
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(serve(stream));
+            }
+        });
+        address
+    }
+
+    struct Answer {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    impl Answer {
+        fn header(&self, name: &str) -> &str {
+            self.headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        }
+    }
+
+    async fn call(address: SocketAddr, request: Request<Body>, http2: bool) -> Answer {
+        let stream = TcpStream::connect(address)
+            .await
+            .unwrap_or_else(|e| fail(e));
+        let response = if http2 {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                    .await
+                    .unwrap_or_else(|e| fail(e));
+            tokio::spawn(connection);
+            sender.send_request(request).await
+        } else {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .unwrap_or_else(|e| fail(e));
+            tokio::spawn(connection);
+            sender.send_request(request).await
+        }
+        .unwrap_or_else(|e| fail(e));
+        let (parts, body) = response.into_parts();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap_or_else(|e| fail(e)).to_bytes(),
+        }
+    }
+
+    fn body(bytes: impl Into<Bytes>) -> Body {
+        Full::new(bytes.into())
+            .map_err(|never| match never {})
+            .boxed()
+    }
+
+    #[test]
+    fn hop_by_hop_headers_are_dropped() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("connection", "keep-alive, X-Drop"),
+            ("keep-alive", "timeout=5"),
+            ("x-drop", "1"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "trailers"),
+            ("x-keep", "1"),
+            ("content-length", "3"),
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        strip(&mut headers);
+        let left: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        assert_eq!(left, ["x-keep", "content-length"]);
+    }
+
+    #[tokio::test]
+    async fn rpc_calls_reach_the_component_with_the_caller() {
+        let caller = caller().await;
+        let rpc =
+            listen(move |stream| super::super::serve(stream, Vec::new(), Arc::clone(&caller)))
+                .await;
+        for http2 in [false, true] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri("/v1/service/payments/charges/7?currency=eur&x=%20")
+                .header("host", "opngw-bindings")
+                .header("x-custom", "kept")
+                .header("x-opngw-caller", "forged/production")
+                .body(body("{\"amount\":5}"))
+                .unwrap_or_else(|e| fail(e));
+            let answer = call(rpc, request, http2).await;
+            assert_eq!(answer.status, 201, "{:?}", answer.body);
+            assert_eq!(answer.header("x-seen-method"), "PUT");
+            assert_eq!(
+                answer.header("x-seen-target"),
+                "/charges/7?currency=eur&x=%20"
+            );
+            assert_eq!(answer.header("x-seen-host"), "api");
+            assert_eq!(answer.header("x-seen-caller"), "app1/production");
+            assert_eq!(answer.header("x-seen-custom"), "kept");
+            // The target's hop-by-hop headers stay on its connection.
+            assert_eq!(answer.header("keep-alive"), "");
+            assert_eq!(answer.body, "{\"amount\":5}");
+        }
+        // Without a rest: the component's root.
+        let request = Request::builder()
+            .uri("/v1/service/payments")
+            .header("host", "opngw-bindings")
+            .body(body(""))
+            .unwrap_or_else(|e| fail(e));
+        assert_eq!(call(rpc, request, false).await.header("x-seen-target"), "/");
+        // A body of 5 MiB streamed both ways.
+        let large = vec![7u8; 5 << 20];
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/service/payments/upload")
+            .header("host", "opngw-bindings")
+            .body(body(large.clone()))
+            .unwrap_or_else(|e| fail(e));
+        let answer = call(rpc, request, true).await;
+        assert_eq!(answer.body.len(), large.len());
+        // Discovery lists the binding by its kind only.
+        let request = Request::builder()
+            .uri("/v1/bindings")
+            .header("host", "opngw-bindings")
+            .body(body(""))
+            .unwrap_or_else(|e| fail(e));
+        let listing: serde_json::Value =
+            serde_json::from_slice(&call(rpc, request, false).await.body)
+                .unwrap_or_else(|e| fail(e));
+        assert_eq!(
+            listing["bindings"]["payments"],
+            serde_json::json!({ "kind": "service" })
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_failures_have_codes() {
+        let caller = caller().await;
+        let rpc =
+            listen(move |stream| super::super::serve(stream, Vec::new(), Arc::clone(&caller)))
+                .await;
+        let get = |path: &'static str| {
+            Request::builder()
+                .uri(path)
+                .header("host", "opngw-bindings")
+                .body(body(""))
+                .unwrap_or_else(|e| fail(e))
+        };
+        for (path, status, code) in [
+            ("/v1/service/missing/x", 404, "binding_not_found"),
+            ("/v1/service/cache/x", 409, "wrong_kind"),
+            // The gateway has no ready instance and closes the connection.
+            ("/v1/service/down/x", 503, "unavailable"),
+            ("/v1/service/broken/x", 503, "unavailable"),
+        ] {
+            let answer = call(rpc, get(path), false).await;
+            assert_eq!(answer.status, status, "{path}");
+            assert_eq!(answer.header("x-opngw-error"), code, "{path}");
+            let value: serde_json::Value =
+                serde_json::from_slice(&answer.body).unwrap_or_else(|e| fail(e));
+            assert_eq!(value["error"]["code"], code, "{path}");
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/sqlite/payments/query")
+            .header("host", "opngw-bindings")
+            .body(body("{}"))
+            .unwrap_or_else(|e| fail(e));
+        assert_eq!(call(rpc, request, false).await.status, 409);
+    }
+
+    #[tokio::test]
+    async fn native_requests_are_forwarded_one_by_one() {
+        let caller = caller().await;
+        let native = {
+            let caller = Arc::clone(&caller);
+            listen(move |stream| serve(stream, Vec::new(), Arc::clone(&caller), "payments".into()))
+                .await
+        };
+        // Two requests on one connection.
+        let stream = TcpStream::connect(native).await.unwrap_or_else(|e| fail(e));
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap_or_else(|e| fail(e));
+        tokio::spawn(connection);
+        for (method, path) in [("POST", "/a?b=1"), ("DELETE", "/c")] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "payments")
+                .header("connection", "keep-alive, x-drop")
+                .header("keep-alive", "timeout=9")
+                .header("x-drop", "1")
+                .header("x-opngw-caller", "forged/production")
+                .body(body("hi"))
+                .unwrap_or_else(|e| fail(e));
+            sender.ready().await.unwrap_or_else(|e| fail(e));
+            let response = sender
+                .send_request(request)
+                .await
+                .unwrap_or_else(|e| fail(e));
+            let (parts, incoming) = response.into_parts();
+            let answer = Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: incoming
+                    .collect()
+                    .await
+                    .unwrap_or_else(|e| fail(e))
+                    .to_bytes(),
+            };
+            assert_eq!(answer.status, 201);
+            assert_eq!(answer.header("x-seen-method"), method);
+            assert_eq!(answer.header("x-seen-target"), path);
+            assert_eq!(answer.header("x-seen-host"), "api");
+            assert_eq!(answer.header("x-seen-caller"), "app1/production");
+            assert_eq!(answer.header("x-seen-drop"), "-");
+            assert_eq!(answer.header("x-seen-keep-alive"), "-");
+            assert_eq!(answer.body, "hi");
+        }
+        let down =
+            listen(move |stream| serve(stream, Vec::new(), Arc::clone(&caller), "down".into()))
+                .await;
+        let request = Request::builder()
+            .uri("/")
+            .header("host", "down")
+            .body(body(""))
+            .unwrap_or_else(|e| fail(e));
+        let answer = call(down, request, false).await;
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.header("x-opngw-error"), "unavailable");
+    }
+}

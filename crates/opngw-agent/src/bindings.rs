@@ -5,9 +5,10 @@
 //! bindings' names as aliases, and writes the environments with their identities to a file this
 //! process reloads. A connection is attributed to an environment by the address it arrives on
 //! (the proxy's address in exactly one environment network) and must come from that network's
-//! subnet. HTTP connections (S3, the SQLite query API) are routed by `Host`, PostgreSQL connections
-//! by the database of the startup message; each is then passed on over mutual TLS to the gateways'
-//! bindings listener, presenting the environment's identity and naming the binding by SNI.
+//! subnet. HTTP connections (S3, the SQLite query API, service bindings) are routed by `Host`,
+//! PostgreSQL connections by the database of the startup message; each is then passed on over
+//! mutual TLS to the gateways' bindings listener, presenting the environment's identity and naming
+//! the binding by SNI.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -93,6 +94,12 @@ pub struct Binding {
     pub database_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// Service (opngw ADR-0087): the target component (sent as `host`) and the caller,
+    /// `<application id>/<environment>` (sent as `x-opngw-caller`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub component: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller: String,
 }
 
 /// An environment ready to serve.
@@ -527,8 +534,20 @@ async fn serve(
             let binding = env
                 .bindings
                 .iter()
-                .find(|b| b.name == host && (b.kind == "bucket" || b.kind == "sqlite"))
+                .find(|b| {
+                    b.name == host && matches!(b.kind.as_str(), "bucket" | "sqlite" | "service")
+                })
                 .ok_or_else(|| format!("{} has no HTTP binding {host}", env.id))?;
+            // A service binding's requests are forwarded one by one (opngw ADR-0087).
+            if binding.kind == "service" {
+                let name = binding.name.clone();
+                let caller = crate::bindings_rpc::Caller {
+                    gateway: state.gateway.clone(),
+                    env,
+                };
+                return crate::bindings_rpc::serve_service(stream, head, Arc::new(caller), name)
+                    .await;
+            }
             (binding.name.clone(), head)
         }
         Kind::Postgres => {
@@ -774,6 +793,95 @@ mod tests {
         assert_eq!(mode.ok(), Some(0o666));
         task.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `http://payments/…` in the environment's network: the proxy forwards each request to the
+    /// binding's component through the gateway, as `host: api` from `app1/production` (opngw
+    /// ADR-0087).
+    #[tokio::test]
+    async fn service_bindings_are_reached_by_their_name() {
+        use tokio::io::AsyncReadExt;
+
+        // The target: records the request head, answers with a fixed body.
+        let target = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let target_address = target
+            .local_addr()
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let (seen_tx, seen) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = target.accept().await else {
+                return;
+            };
+            let head = read_head(&mut stream).await.unwrap_or_default();
+            let _ = seen_tx.send(String::from_utf8_lossy(&head).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\npaid")
+                .await;
+        });
+        let pki = crate::testing::pki();
+        let gateway =
+            crate::testing::gateway(&pki, vec![("payments.binding.opngw", target_address)]).await;
+        let config = Config {
+            gateway: gateway.to_string(),
+            ca_pem: pki.ca_pem.clone(),
+            environments: vec![Environment {
+                application: "app1".into(),
+                environment: "production".into(),
+                address: "127.0.0.1/8".into(),
+                cert_pem: pki.environment.0.clone(),
+                key_pem: pki.environment.1.clone(),
+                bindings: vec![Binding {
+                    name: "payments".into(),
+                    kind: "service".into(),
+                    component: "api".into(),
+                    caller: "app1/production".into(),
+                    ..Binding::default()
+                }],
+                socket: String::new(),
+            }],
+        };
+        let state = build(&config).unwrap_or_else(|e| crate::testing::fail(e));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let proxy = listener
+            .local_addr()
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let task = tokio::spawn(accept(
+            listener,
+            Arc::new(RwLock::new(Arc::new(state))),
+            Kind::Http,
+        ));
+        let mut stream = TcpStream::connect(proxy)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        stream
+            .write_all(
+                b"GET /invoices?open=1 HTTP/1.1\r\nhost: payments\r\nx-opngw-caller: forged\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        assert!(answer.ends_with("paid"), "{answer}");
+        let head = seen.await.unwrap_or_default().to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /invoices?open=1 http/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\nhost: api\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nx-opngw-caller: app1/production\r\n"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("forged") && !head.contains("connection: close"),
+            "{head}"
+        );
+        task.abort();
     }
 
     #[test]
