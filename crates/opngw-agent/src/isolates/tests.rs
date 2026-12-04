@@ -343,3 +343,24 @@ async fn hosts_run_generations_on_docker() {
     assert_eq!(docker.labeled(HOST).await.unwrap(), Vec::new());
     std::fs::remove_dir_all(&state).unwrap();
 }
+
+#[test]
+fn the_pass_after_starting_a_generation_comes_fast() {
+    let mut health = HashMap::new();
+    assert!(!starting(false, &health));
+    // Started in this pass: not listed yet, but the next pass must not wait a whole tick.
+    assert!(starting(true, &health));
+    let now = Instant::now();
+    let mut waiting = Health {
+        checked: now,
+        ready_since: None,
+        last_ok: None,
+        served: false,
+        running: true,
+    };
+    health.insert("g".to_owned(), waiting);
+    assert!(starting(false, &health));
+    waiting.served = true;
+    health.insert("g".to_owned(), waiting);
+    assert!(!starting(false, &health));
+}

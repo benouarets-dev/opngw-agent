@@ -167,6 +167,9 @@ pub struct Hosts {
     health: HashMap<String, Health>,
     /// Secret values by workload id and revision.
     secrets: HashMap<String, (String, BTreeMap<String, String>)>,
+    /// Whether the last pass started a generation: it is listed, and probed, only in the next
+    /// pass, which must come at the fast pace (a woken environment's cold start, ADR-0085).
+    created: bool,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -198,13 +201,14 @@ impl Hosts {
             token,
             health: HashMap::new(),
             secrets: HashMap::new(),
+            created: false,
         }
     }
 
     /// Whether a generation waits for its first answer (the runner then passes faster).
     #[must_use]
     pub fn is_starting(&self) -> bool {
-        self.health.values().any(|h| h.running && !h.served)
+        starting(self.created, &self.health)
     }
 
     /// One pass: probe, plan, create and remove generations; the report entries of the isolate
@@ -216,6 +220,7 @@ impl Hosts {
             Err(error) => return (Vec::new(), vec![error]),
         };
         let generations: Vec<Generation> = listed.iter().filter_map(generation).collect();
+        self.created = false;
         self.probe(&generations).await;
         let mut failed: BTreeMap<String, String> = BTreeMap::new();
         let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
@@ -247,14 +252,15 @@ impl Hosts {
                 .iter()
                 .find(|g| g.group == *name && g.spec == plan.spec);
             match existing {
-                None => {
-                    if let Err(error) = self.create(name, &plan).await {
+                None => match self.create(name, &plan).await {
+                    Ok(()) => self.created = true,
+                    Err(error) => {
                         errors.push(format!("isolate host {name}: {error}"));
                         for workload in plan.serves.keys() {
                             failed.entry(workload.clone()).or_insert(error.clone());
                         }
                     }
-                }
+                },
                 Some(g) if g.state != "running" => {
                     // A generation that served before and stopped (a crash) is replaced; one
                     // that never answered stays as the failure's evidence until the spec changes.
@@ -868,6 +874,12 @@ fn host_config(
             "LogConfig": { "Type": "json-file", "Config": { "max-size": "10m", "max-file": "3" } },
         },
     })
+}
+
+/// Whether the runner passes at the fast pace for isolate hosts: right after it started a
+/// generation, and while a running generation has not answered yet.
+fn starting(created: bool, health: &HashMap<String, Health>) -> bool {
+    created || health.values().any(|h| h.running && !h.served)
 }
 
 #[cfg(test)]
