@@ -395,6 +395,13 @@ fn object_url(binding: &str, rest: &str, query: Option<&str>) -> String {
     url
 }
 
+/// The URL the caller's request had (`x-opngw-object-url`, an absolute `http(s)` URL), which the
+/// object sees as Workers' `stub.fetch(request)` passes it.
+fn caller_url(headers: &HeaderMap) -> Option<String> {
+    header(headers, URL)
+        .filter(|u| url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https")))
+}
+
 fn is_upgrade(headers: &HeaderMap) -> bool {
     headers
         .get(UPGRADE)
@@ -411,7 +418,8 @@ async fn fetch(
 ) -> Result<Response<Body>, Failure> {
     let chain = header(request.headers(), CHAIN).unwrap_or_default();
     let name = header(request.headers(), NAME);
-    let url = object_url(&target.binding, rest, request.uri().query());
+    let url = caller_url(request.headers())
+        .unwrap_or_else(|| object_url(&target.binding, rest, request.uri().query()));
     let upgrade = is_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
     let (mut parts, body) = request.into_parts();
     clean(&mut parts.headers);
@@ -438,7 +446,8 @@ async fn fetch(
             WEBSOCKET_ID,
             id.parse().map_err(|_| Failure::invalid("socket id"))?,
         );
-        Some(id)
+        let outgoing = reserve(target, &id)?;
+        Some((id, outgoing))
     } else {
         None
     };
@@ -449,16 +458,31 @@ async fn fetch(
         body.map_err(BoxError::from).boxed()
     };
     let request = Request::from_parts(parts, body);
-    let turn = turn(target, &chain).await?;
-    let response = deliver(target, "fetch", request, name.as_deref(), &chain).await?;
-    drop(turn);
+    let turn = turn(target, &chain).await;
+    let delivered = match turn {
+        Ok(turn) => {
+            let response = deliver(target, "fetch", request, name.as_deref(), &chain).await;
+            drop(turn);
+            response
+        }
+        Err(failure) => Err(failure),
+    };
+    let response = match delivered {
+        Ok(response) => response,
+        Err(failure) => {
+            if let Some((id, _)) = &socket {
+                release(target, id);
+            }
+            return Err(failure);
+        }
+    };
     let accepted = header(response.headers(), WEBSOCKET_ACCEPT);
     match (upgrade, socket, accepted, key) {
-        (Some(upgrade), Some(id), Some(accepted), Some(key))
+        (Some(upgrade), Some((id, outgoing)), Some(accepted), Some(key))
             if response.status() == StatusCode::OK =>
         {
             let accepted: Value = serde_json::from_str(&accepted).unwrap_or_else(|_| json!({}));
-            hold(target.clone(), id, &accepted, upgrade)?;
+            hold(target.clone(), id, &accepted, upgrade, outgoing);
             Response::builder()
                 .status(StatusCode::SWITCHING_PROTOCOLS)
                 .header(CONNECTION, "upgrade")
@@ -470,7 +494,12 @@ async fn fetch(
                 .body(empty())
                 .map_err(|e| Failure::unavailable(e.to_string()))
         }
-        _ => Ok(answer(response)),
+        (_, socket, ..) => {
+            if let Some((id, _)) = socket {
+                release(target, &id);
+            }
+            Ok(answer(response))
+        }
     }
 }
 
@@ -564,6 +593,39 @@ fn tags_of(value: &Value) -> Vec<String> {
         })
 }
 
+/// Registers a socket before its object decides about it: sends of the accepting event wait in
+/// its queue until the upgrade is done (opngw ADR-0121 §7).
+fn reserve(target: &Target, id: &str) -> Result<mpsc::UnboundedReceiver<Message>, Failure> {
+    let key = target.key();
+    let slot = slot(&key);
+    let (send, outgoing) = mpsc::unbounded_channel::<Message>();
+    let mut sockets = lock(&slot.sockets);
+    if sockets.len() >= MAX_SOCKETS {
+        return Err(Failure::new(
+            429,
+            "too_many_websockets",
+            "the object holds 32,768 WebSockets",
+        ));
+    }
+    sockets.insert(
+        id.to_owned(),
+        Socket {
+            tags: Vec::new(),
+            attachment: Value::Null,
+            auto_at: None,
+            send,
+        },
+    );
+    Ok(outgoing)
+}
+
+/// Drops a socket the object did not accept.
+fn release(target: &Target, id: &str) {
+    let key = target.key();
+    lock(&slot(&key).sockets).remove(id);
+    forget(&key);
+}
+
 /// Takes over an accepted socket: messages become events of the object, sends come from the
 /// class host's calls.
 fn hold(
@@ -571,28 +633,13 @@ fn hold(
     id: String,
     accepted: &Value,
     upgrade: hyper::upgrade::OnUpgrade,
-) -> Result<(), Failure> {
+    mut outgoing: mpsc::UnboundedReceiver<Message>,
+) {
     let key = target.key();
     let slot = slot(&key);
-    let (send, mut outgoing) = mpsc::unbounded_channel::<Message>();
-    {
-        let mut sockets = lock(&slot.sockets);
-        if sockets.len() >= MAX_SOCKETS {
-            return Err(Failure::new(
-                429,
-                "too_many_websockets",
-                "the object holds 32,768 WebSockets",
-            ));
-        }
-        sockets.insert(
-            id.clone(),
-            Socket {
-                tags: tags_of(accepted),
-                attachment: accepted.get("attachment").cloned().unwrap_or(Value::Null),
-                auto_at: None,
-                send,
-            },
-        );
+    if let Some(socket) = lock(&slot.sockets).get_mut(&id) {
+        socket.tags = tags_of(accepted);
+        socket.attachment = accepted.get("attachment").cloned().unwrap_or(Value::Null);
     }
     tokio::spawn(async move {
         let Ok(upgraded) = upgrade.await else {
@@ -626,12 +673,14 @@ fn hold(
                     if auto_answer(&slot, &id, text.as_str()) {
                         continue;
                     }
-                    socket_event(&target, &id, "message", json!({ "text": text.as_str() })).await;
+                    socket_event(&target, &id, "message", json!({ "message": text.as_str() }))
+                        .await;
                 }
                 Ok(Message::Binary(bytes)) => {
                     use base64::Engine as _;
                     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    socket_event(&target, &id, "message", json!({ "bytes": encoded })).await;
+                    let message = json!({ "$opngw": "bytes", "v": encoded });
+                    socket_event(&target, &id, "message", json!({ "message": message })).await;
                 }
                 Ok(Message::Close(frame)) => {
                     closed = Some(frame.map_or((1005, String::new()), |f| {
@@ -641,13 +690,8 @@ fn hold(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    socket_event(
-                        &target,
-                        &id,
-                        "error",
-                        json!({ "message": error.to_string() }),
-                    )
-                    .await;
+                    socket_event(&target, &id, "error", json!({ "error": error.to_string() }))
+                        .await;
                     break;
                 }
             }
@@ -666,7 +710,6 @@ fn hold(
         drop(slot);
         forget(&key);
     });
-    Ok(())
 }
 
 /// Answers a message the object's auto-response names, without waking it.
@@ -1097,7 +1140,8 @@ async fn isolate(
             "WebSockets to a class in an isolate are opened from the isolate's own routes",
         ));
     }
-    let url = object_url(&binding.name, tail, request.uri().query());
+    let url = caller_url(request.headers())
+        .unwrap_or_else(|| object_url(&binding.name, tail, request.uri().query()));
     let headers = request.headers_mut();
     headers.remove(CHAIN);
     headers.remove(URL);

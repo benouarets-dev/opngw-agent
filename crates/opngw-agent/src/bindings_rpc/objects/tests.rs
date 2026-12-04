@@ -78,7 +78,8 @@ async fn class_host(seen: Arc<Seen>, proxy: Arc<std::sync::OnceLock<SocketAddr>>
                         let event: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let id = path.split('/').nth(5).unwrap_or_default().to_owned();
                         let socket = event["websocket"]["id"].as_str().unwrap_or_default();
-                        let text = format!("echo:{}", event["text"].as_str().unwrap_or_default());
+                        let text =
+                            format!("echo:{}", event["message"].as_str().unwrap_or_default());
                         if let Some(proxy) = proxy.get() {
                             let request = Request::post(format!(
                                 "/v1/objects/counters/{id}/websockets/{socket}/send"
@@ -95,6 +96,19 @@ async fn class_host(seen: Arc<Seen>, proxy: Arc<std::sync::OnceLock<SocketAddr>>
                     let mut response = if path.contains("/rpc/") {
                         Response::new(full(r#"{"result":2}"#))
                     } else if path.ends_with("/fetch") && headers.contains_key(WEBSOCKET_ID) {
+                        // A send of the accepting event waits for the upgrade.
+                        let socket = header(&headers, WEBSOCKET_ID).unwrap_or_default();
+                        let id = path.split('/').nth(5).unwrap_or_default().to_owned();
+                        if let Some(proxy) = proxy.get() {
+                            let request = Request::post(format!(
+                                "/v1/objects/counters/{id}/websockets/{socket}/send"
+                            ))
+                            .header("host", "opngw-bindings")
+                            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(full("welcome"))
+                            .unwrap_or_else(|e| fail(e));
+                            let _ = send(*proxy, request).await;
+                        }
                         let mut r = Response::new(empty());
                         r.headers_mut().insert(
                             WEBSOCKET_ACCEPT,
@@ -303,7 +317,7 @@ async fn fetch_and_alarms() {
     let request = Request::put(format!("/v1/objects/counters/{lobby}/fetch/count?x=1"))
         .header("host", "opngw-bindings")
         .header("authorization", "Bearer users-own")
-        .header(URL, "http://forged/")
+        .header(URL, "https://shop.example/count?x=1")
         .body(full("body"))
         .unwrap_or_else(|e| fail(e));
     let (status, headers, body) = send(address, request).await;
@@ -317,7 +331,8 @@ async fn fetch_and_alarms() {
         assert_eq!(path, &format!("/.opngw/v1/objects/Counter/{lobby}/fetch"));
         assert_eq!(headers["authorization"], "Bearer t0k");
         assert_eq!(headers[AUTHORIZATION_MOVED], "Bearer users-own");
-        assert_eq!(headers[URL], "http://counters/count?x=1");
+        // The caller's URL, as the object would see it in Workers.
+        assert_eq!(headers[URL], "https://shop.example/count?x=1");
         assert_eq!(&body[..], b"body");
     }
     for _ in 0..40 {
@@ -360,6 +375,10 @@ async fn hibernating_websockets() {
         .await
         .unwrap_or_else(|e| fail(e));
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let welcome = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap_or_else(|e| fail(e));
+    assert_eq!(welcome.and_then(Result::ok), Some(Message::text("welcome")));
     socket
         .send(Message::text("hi"))
         .await
@@ -387,7 +406,7 @@ async fn hibernating_websockets() {
                 |(_, _, b)| serde_json::from_slice::<Value>(b).unwrap_or_default(),
             )
     };
-    assert_eq!(message["text"], "hi");
+    assert_eq!(message["message"], "hi");
     assert_eq!(message["websocket"]["tags"], json!(["room"]));
     socket.close(None).await.unwrap_or_else(|e| fail(e));
     for _ in 0..40 {

@@ -85,6 +85,9 @@ var SqliteError = class extends OpngwError {
 var ConfigurationError = class extends OpngwError {
   name = "ConfigurationError";
 };
+var UnsupportedError = class extends OpngwError {
+  name = "UnsupportedError";
+};
 
 // src/base64.ts
 var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -277,7 +280,10 @@ async function errorFromResponse(response, context, kind = {}) {
     case "busy":
       return new InstanceBusyError(code, text, status);
     case "unavailable":
+    case "overloaded":
       return new UnavailableError(code, text, status);
+    case "unsupported_value":
+      return new UnsupportedError(code, text, status);
     case "timeout":
       return new TimeoutError(code, text, status);
   }
@@ -560,6 +566,49 @@ var BindingsRpc = class {
   service(name, pathAndQuery, init) {
     return serviceCall(this.fetch, this.baseUrl, name, pathAndQuery, init);
   }
+  // --- Durable Objects (ADR-0121 §6) -------------------------------------------------------
+  /** The proxy's URL of one object: `/v1/objects/{binding}/{id}`. */
+  durableObjectUrl(name, id) {
+    return `${this.baseUrl}/v1/objects/${encodeURIComponent(name)}/${id}`;
+  }
+  /** `POST /v1/objects/{name}/{id}/rpc/{method}`: the answer's `result` or `exception`. */
+  async objectRpc(name, id, method, args, headers) {
+    const ctx = `durable_object ${name}`;
+    const url = `${this.durableObjectUrl(name, id)}/rpc/${encodeURIComponent(method)}`;
+    const init = {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ args })
+    };
+    const res = await this.expectOk(await this.call(url, init, ctx), ctx);
+    return await res.json();
+  }
+  /**
+   * `ANY /v1/objects/{name}/{id}/fetch/{rest}`: the proxy's own failures (with `x-opngw-error`)
+   * are thrown, every other answer is the object's and returned unchanged.
+   */
+  async objectFetch(name, id, pathAndQuery, init) {
+    const ctx = `durable_object ${name}`;
+    const path = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
+    let response;
+    try {
+      response = await this.fetch(`${this.durableObjectUrl(name, id)}/fetch${path}`, init);
+    } catch (cause) {
+      if (init.signal?.aborted) throw cause;
+      throw networkError(ctx, cause);
+    }
+    const code = response.headers.get(ERROR_HEADER);
+    if (code && OBJECT_FAILURES.has(code)) throw await errorFromResponse(response, ctx);
+    return response;
+  }
+  /** A class host's call for its own object's WebSockets (`/v1/objects/{name}/{id}/{rest}`). */
+  async objectCallback(name, id, rest, init) {
+    const ctx = `durable_object ${name}`;
+    return this.expectOk(
+      await this.call(`${this.durableObjectUrl(name, id)}${rest}`, init, ctx),
+      ctx
+    );
+  }
   // --- PostgreSQL ---------------------------------------------------------------------------
   /** `GET /v1/postgres/{name}?role=app|owner`. */
   async postgres(name, role) {
@@ -577,6 +626,15 @@ var BindingsRpc = class {
     };
   }
 };
+var OBJECT_FAILURES = /* @__PURE__ */ new Set([
+  "binding_not_found",
+  "wrong_kind",
+  "unknown_call",
+  "invalid",
+  "unavailable",
+  "timeout",
+  "overloaded"
+]);
 var SERVICE_FAILURES = /* @__PURE__ */ new Set([
   "binding_not_found",
   "wrong_kind",
@@ -865,6 +923,19 @@ var BucketBinding = class {
     if (page.cursor !== void 0) listing.cursor = page.cursor;
     return listing;
   }
+  /**
+   * Every object, page by page (`limit` per page), starting at `cursor`: `for await (const o of
+   * bucket.listAll({ prefix }))`. Like Go's `Bucket.All` and Python's `list_all`.
+   */
+  async *listAll(options = {}) {
+    let cursor = options.cursor;
+    for (; ; ) {
+      const page = await this.list({ ...options, ...cursor !== void 0 ? { cursor } : {} });
+      yield* page.objects;
+      if (!page.truncated || page.cursor === void 0) return;
+      cursor = page.cursor;
+    }
+  }
 };
 function rpcBucketBackend(rpc, name) {
   return {
@@ -874,6 +945,433 @@ function rpcBucketBackend(rpc, name) {
     list: (options) => rpc.bucketList(name, options)
   };
 }
+
+// src/rpc-value.ts
+var TAG = "$opngw";
+function unsupported(message) {
+  return new UnsupportedError("unsupported_value", `${message} (opngw ADR-0121 \xA74)`);
+}
+function isPlainObject(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function encodeValue2(value, depth = 0) {
+  if (depth > 256) throw unsupported("the value nests deeper than 256 levels");
+  switch (typeof value) {
+    case "undefined":
+      return { [TAG]: "undefined" };
+    case "boolean":
+    case "string":
+      return value;
+    case "number":
+      if (!Number.isFinite(value)) throw unsupported("NaN and infinities have no JSON form");
+      return value;
+    case "bigint":
+      return { [TAG]: "bigint", v: value.toString() };
+    case "function":
+    case "symbol":
+      throw unsupported(`a ${typeof value} cannot be sent`);
+  }
+  if (value === null) return null;
+  const object = value;
+  if (object instanceof Uint8Array) return { [TAG]: "bytes", v: encodeBase64(object) };
+  if (object instanceof ArrayBuffer)
+    return { [TAG]: "bytes", v: encodeBase64(new Uint8Array(object)) };
+  if (ArrayBuffer.isView(object)) {
+    return {
+      [TAG]: "bytes",
+      v: encodeBase64(new Uint8Array(object.buffer, object.byteOffset, object.byteLength))
+    };
+  }
+  if (object instanceof Date) return { [TAG]: "date", v: object.getTime() };
+  if (object instanceof Map) {
+    const entries = [];
+    for (const [k, v] of object)
+      entries.push([encodeValue2(k, depth + 1), encodeValue2(v, depth + 1)]);
+    return { [TAG]: "map", v: entries };
+  }
+  if (object instanceof Set) {
+    const items = [];
+    for (const v of object) items.push(encodeValue2(v, depth + 1));
+    return { [TAG]: "set", v: items };
+  }
+  if (object instanceof Error) return { [TAG]: "error", name: object.name, message: object.message };
+  if (Array.isArray(object)) {
+    const items = [];
+    for (let i = 0; i < object.length; i++) items.push(encodeValue2(object[i], depth + 1));
+    return items;
+  }
+  if (!isPlainObject(object)) {
+    const name = object.constructor?.name ?? "object";
+    throw unsupported(`an instance of ${name} cannot be sent`);
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(object)) out[k] = encodeValue2(v, depth + 1);
+  return Object.hasOwn(object, TAG) ? { [TAG]: "object", v: out } : out;
+}
+function decodeValue2(wire) {
+  if (wire === null || typeof wire !== "object") return wire;
+  if (Array.isArray(wire)) return wire.map((v2) => decodeValue2(v2));
+  const object = wire;
+  if (!Object.hasOwn(object, TAG)) {
+    const out = {};
+    for (const [k, v2] of Object.entries(object)) out[k] = decodeValue2(v2);
+    return out;
+  }
+  const tag2 = object[TAG];
+  const v = object.v;
+  switch (tag2) {
+    case "bigint":
+      if (typeof v !== "string" || !/^-?\d+$/.test(v)) throw unsupported(`bigint ${String(v)}`);
+      return BigInt(v);
+    case "bytes":
+      if (typeof v !== "string") throw unsupported("bytes without base64 text");
+      return decodeBase64(v);
+    case "date":
+      if (typeof v !== "number") throw unsupported("date without a number");
+      return new Date(v);
+    case "undefined":
+      return void 0;
+    case "map": {
+      if (!Array.isArray(v)) throw unsupported("map without entries");
+      const map = /* @__PURE__ */ new Map();
+      for (const pair of v) {
+        if (!Array.isArray(pair) || pair.length !== 2)
+          throw unsupported("a map entry is not a pair");
+        map.set(decodeValue2(pair[0]), decodeValue2(pair[1]));
+      }
+      return map;
+    }
+    case "set": {
+      if (!Array.isArray(v)) throw unsupported("set without items");
+      return new Set(v.map((x) => decodeValue2(x)));
+    }
+    case "error": {
+      const error = new Error(typeof object.message === "string" ? object.message : "");
+      error.name = typeof object.name === "string" ? object.name : "Error";
+      return error;
+    }
+    case "object": {
+      if (v === null || typeof v !== "object" || Array.isArray(v)) {
+        throw unsupported("object tag without an object");
+      }
+      const out = {};
+      for (const [k, x] of Object.entries(v)) out[k] = decodeValue2(x);
+      return out;
+    }
+  }
+  throw unsupported(`unknown tag ${JSON.stringify(tag2)}`);
+}
+
+// src/sha256.ts
+var K = new Uint32Array([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var rotr = (x, n) => x >>> n | x << 32 - n;
+function sha256(data) {
+  const length = data.length;
+  const padded = new Uint8Array(length + 9 + 63 >> 6 << 6);
+  padded.set(data);
+  padded[length] = 128;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padded.length - 8, Math.floor(length / 536870912));
+  view.setUint32(padded.length - 4, length << 3 >>> 0);
+  const h = new Uint32Array([
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225
+  ]);
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const a2 = w[i - 15];
+      const b2 = w[i - 2];
+      const s0 = rotr(a2, 7) ^ rotr(a2, 18) ^ a2 >>> 3;
+      const s1 = rotr(b2, 17) ^ rotr(b2, 19) ^ b2 >>> 10;
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
+    }
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const t1 = hh + s1 + ch + K[i] + w[i] >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const t2 = s0 + maj >>> 0;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2 >>> 0;
+    }
+    h[0] = h[0] + a;
+    h[1] = h[1] + b;
+    h[2] = h[2] + c;
+    h[3] = h[3] + d;
+    h[4] = h[4] + e;
+    h[5] = h[5] + f;
+    h[6] = h[6] + g;
+    h[7] = h[7] + hh;
+  }
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) outView.setUint32(i * 4, h[i]);
+  return out;
+}
+function hmacSha256(key, data) {
+  const block = new Uint8Array(64);
+  block.set(key.length > 64 ? sha256(key) : key);
+  const inner = new Uint8Array(64 + data.length);
+  const outer = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    inner[i] = block[i] ^ 54;
+    outer[i] = block[i] ^ 92;
+  }
+  inner.set(data, 64);
+  outer.set(sha256(inner), 64);
+  return sha256(outer);
+}
+function toHex(bytes) {
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+// src/durable-objects.ts
+var utf8 = new TextEncoder();
+function encodeObjectName(name) {
+  return encodeURIComponent(name).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+var OBJECT_CHAIN = Symbol.for("opngw.objectChain");
+var STUB_TARGET = Symbol.for("opngw.stubTarget");
+function currentChain() {
+  const provider = globalThis[OBJECT_CHAIN];
+  return typeof provider === "function" ? provider() ?? void 0 : void 0;
+}
+var ObjectId = class {
+  constructor(hex, name) {
+    this.hex = hex;
+    this.name = name;
+  }
+  toString() {
+    return this.hex;
+  }
+  equals(other) {
+    return other.toString() === this.hex;
+  }
+};
+function remoteError(exception) {
+  const error = new Error(typeof exception.message === "string" ? exception.message : "");
+  error.name = typeof exception.name === "string" && exception.name ? exception.name : "Error";
+  return error;
+}
+var DurableObjectClient = class {
+  constructor(name, config, rpc) {
+    this.name = name;
+    this.rpc = rpc;
+    if (!config.unique_key) {
+      throw new ConfigurationError(
+        "not_configured",
+        `binding ${name}: OPNGW_BINDINGS has no unique_key for this namespace (the runner's agent is older than 0.1.6)`
+      );
+    }
+    this.className = config.class_name;
+    this.component = config.component;
+    this.runtime = config.runtime;
+    this.uniqueKey = config.unique_key;
+    this.key = sha256(utf8.encode(config.unique_key));
+  }
+  kind = "durable_object";
+  className;
+  component;
+  runtime;
+  uniqueKey;
+  key;
+  mac(data) {
+    return hmacSha256(this.key, data).subarray(0, 16);
+  }
+  idOf(first, name) {
+    const raw = new Uint8Array(32);
+    raw.set(first);
+    raw.set(this.mac(first), 16);
+    return new ObjectId(toHex(raw), name);
+  }
+  idFromName(name) {
+    return this.idOf(this.mac(utf8.encode(name)), name);
+  }
+  newUniqueId() {
+    return this.idOf(crypto.getRandomValues(new Uint8Array(16)));
+  }
+  idFromString(id) {
+    const hex = id.toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hex)) {
+      throw new InvalidRequestError(
+        "invalid",
+        `binding ${this.name}: an object id is 64 hex digits`
+      );
+    }
+    const first = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) first[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (this.idOf(first).toString() !== hex) {
+      throw new InvalidRequestError(
+        "invalid",
+        `binding ${this.name}: the id does not belong to this namespace`
+      );
+    }
+    return new ObjectId(hex);
+  }
+  get(id) {
+    const target = {
+      id,
+      name: id.name,
+      fetch: (input, init) => this.fetchObject(id, input, init)
+    };
+    return new Proxy(target, {
+      get: (t, prop) => {
+        if (prop === "id" || prop === "name" || prop === "fetch") return t[prop];
+        if (prop === STUB_TARGET) return { namespace: this, id };
+        if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") return void 0;
+        return (...args) => this.call(id, prop, args);
+      }
+    });
+  }
+  getByName(name) {
+    return this.get(this.idFromName(name));
+  }
+  jurisdiction() {
+    return this;
+  }
+  /** The proxy's URL of an object, `/v1/objects/{binding}/{id}`: the root of its routes. */
+  endpoint(id) {
+    return this.rpc().durableObjectUrl(this.name, id.toString());
+  }
+  /** The headers of a call to an object: its name and the current event's chain. */
+  headers(id) {
+    const headers = {};
+    if (id.name !== void 0) headers["x-opngw-object-name"] = encodeObjectName(id.name);
+    const chain = currentChain();
+    if (chain) headers["x-opngw-object-chain"] = chain;
+    return headers;
+  }
+  /** An RPC call: the method's decoded result, or its exception thrown with the remote name. */
+  async call(id, method, args) {
+    const encoded = args.map((a) => encodeValue2(a));
+    const answer = await this.rpc().objectRpc(
+      this.name,
+      id.toString(),
+      method,
+      encoded,
+      this.headers(id)
+    );
+    if (answer.exception) throw remoteError(answer.exception);
+    return Object.hasOwn(answer, "result") ? decodeValue2(answer.result) : void 0;
+  }
+  /** The object's `fetch`: the request's path and query route it, its whole URL reaches the object. */
+  async fetchObject(id, input, init) {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const headers = new Headers(request.headers);
+    headers.set("x-opngw-object-url", request.url);
+    for (const [k, v] of Object.entries(this.headers(id))) headers.set(k, v);
+    const forward = {
+      method: request.method,
+      headers,
+      redirect: "manual",
+      signal: request.signal
+    };
+    if (request.body) {
+      forward.body = request.body;
+      forward.duplex = "half";
+    }
+    return this.rpc().objectFetch(this.name, id.toString(), url.pathname + url.search, forward);
+  }
+  /** A class host's call for its object's WebSockets (ADR-0121 §7). */
+  callback(id, rest, init) {
+    return this.rpc().objectCallback(this.name, id, rest, init);
+  }
+};
 
 // src/kv.ts
 var KV_MAX_KEY = 512;
@@ -1001,6 +1499,63 @@ var KvNamespace = class {
     const page = await this.backend.list({ ...options, limit });
     const keys = page.keys;
     return page.complete || !page.cursor ? { keys, list_complete: true, cacheStatus: null } : { keys, list_complete: false, cursor: page.cursor, cacheStatus: null };
+  }
+};
+
+// src/postgres.ts
+var PostgresBinding = class {
+  constructor(name, resolver, initial) {
+    this.name = name;
+    this.resolver = resolver;
+    if (initial) {
+      this.resolved = initial;
+      this.cache.set("app", Promise.resolve(initial));
+    }
+  }
+  kind = "postgres";
+  cache = /* @__PURE__ */ new Map();
+  resolved;
+  /** Connection data for the application role (default) or the owner role (migrations). */
+  info(role = "app") {
+    let pending = this.cache.get(role);
+    if (!pending) {
+      pending = this.resolver(role);
+      this.cache.set(role, pending);
+      pending.then(
+        (info) => {
+          if (role === "app") this.resolved = info;
+        },
+        () => this.cache.delete(role)
+      );
+    }
+    return pending;
+  }
+  current() {
+    if (!this.resolved) {
+      throw new ConfigurationError(
+        "not_ready",
+        `postgres binding ${this.name}: call "await env.${this.name}.info()" (or loadEnv()) before reading connection values synchronously`
+      );
+    }
+    return this.resolved;
+  }
+  get connectionString() {
+    return this.current().connectionString;
+  }
+  get host() {
+    return this.current().host;
+  }
+  get port() {
+    return this.current().port;
+  }
+  get database() {
+    return this.current().database;
+  }
+  get user() {
+    return this.current().user;
+  }
+  get password() {
+    return this.current().password;
   }
 };
 
@@ -1513,26 +2068,54 @@ function workflow(env) {
     event: (id, e) => rpc.workflowEvent(env.name, id, e)
   });
 }
+function durable_object(env) {
+  return new DurableObjectClient(
+    env.name,
+    { class_name: env.class_name, unique_key: env.unique_key, runtime: "container" },
+    () => rpcOf(env)
+  );
+}
 function postgres(env) {
-  const fail = () => {
-    throw new ConfigurationError(
-      "unsupported_in_isolates",
-      `binding ${env.name}: PostgreSQL bindings are not available in isolates yet (opngw ADR-0086); use a container component`
-    );
+  const rpc = rpcOf(env);
+  const binding = new PostgresBinding(env.name, (role) => rpc.postgres(env.name, role));
+  const hyperdrive = () => {
+    if (!env.hyperdrive) {
+      throw new ConfigurationError(
+        "not_configured",
+        `binding ${env.name}: this isolate has no PostgreSQL connection (the runner gave no hyperdrive binding); info() still works`
+      );
+    }
+    return env.hyperdrive;
   };
-  return new Proxy(
-    { kind: "postgres", name: env.name },
-    {
-      get(target, prop) {
-        if (prop === "kind" || prop === "name") return target[prop];
-        if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") return void 0;
-        return fail();
+  return Object.defineProperties(binding, {
+    connectionString: { get: () => hyperdrive().connectionString, enumerable: true },
+    host: { get: () => hyperdrive().host, enumerable: true },
+    port: { get: () => hyperdrive().port, enumerable: true },
+    user: { get: () => hyperdrive().user, enumerable: true },
+    password: { get: () => hyperdrive().password, enumerable: true },
+    database: { get: () => hyperdrive().database, enumerable: true },
+    connect: { value: () => hyperdrive().connect() },
+    owner: {
+      value: async () => {
+        const h = hyperdrive();
+        const owner = await rpc.postgres(env.name, "owner");
+        const host = h.host;
+        const port = h.port;
+        return {
+          connectionString: `postgresql://${encodeURIComponent(owner.user)}:${encodeURIComponent(owner.password)}@${host}:${port}/${encodeURIComponent(owner.database)}?sslmode=disable`,
+          host,
+          port,
+          user: owner.user,
+          password: owner.password,
+          database: owner.database
+        };
       }
     }
-  );
+  });
 }
 export {
   bucket,
+  durable_object,
   kv,
   postgres,
   queue,
