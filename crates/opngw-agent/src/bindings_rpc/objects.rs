@@ -1133,13 +1133,8 @@ async fn isolate(
     if call == "rpc" && request.method() != Method::POST {
         return Err(super::method_not_allowed("POST"));
     }
-    if is_upgrade(request.headers()) {
-        return Err(Failure::new(
-            501,
-            "unsupported",
-            "WebSockets to a class in an isolate are opened from the isolate's own routes",
-        ));
-    }
+    let upgrade = (call == "fetch" && is_upgrade(request.headers()))
+        .then(|| hyper::upgrade::on(&mut request));
     let url = caller_url(request.headers())
         .unwrap_or_else(|| object_url(&binding.name, tail, request.uri().query()));
     let headers = request.headers_mut();
@@ -1163,8 +1158,70 @@ async fn isolate(
     } else {
         format!("/.opngw/v1/objects/{}/{id}/rpc/{tail}", binding.class_name)
     };
+    if let Some(upgrade) = upgrade {
+        return isolate_websocket(request, upgrade, caller, binding, &path).await;
+    }
     let response = super::service::forward(request, caller, binding, &path).await?;
     Ok(response)
+}
+
+/// A WebSocket to a class in workerd: the upgrade goes through the gateways like any call, and
+/// both upgraded connections are joined (workerd holds the socket and hibernates the object).
+async fn isolate_websocket(
+    request: Request<Incoming>,
+    upgrade: hyper::upgrade::OnUpgrade,
+    caller: &Caller,
+    binding: &Binding,
+    path: &str,
+) -> Result<Response<Body>, Failure> {
+    let unavailable = |_| Failure::unavailable("the class's isolate is not reachable");
+    let (mut parts, _) = request.into_parts();
+    parts.uri = path.parse().map_err(|_| Failure::invalid("invalid path"))?;
+    parts.version = hyper::Version::HTTP_11;
+    let value = |text: &str| {
+        hyper::header::HeaderValue::from_str(text)
+            .map_err(|_| Failure::invalid("a header value is not valid"))
+    };
+    parts.headers.insert(HOST, value(&binding.component)?);
+    parts
+        .headers
+        .insert("x-opngw-caller", value(&binding.caller)?);
+    parts.headers.insert(CONNECTION, value("upgrade")?);
+    let outgoing = Request::from_parts(parts, empty());
+    let tls = crate::bindings::connect(&caller.gateway, &caller.env, &binding.name)
+        .await
+        .map_err(|_| Failure::unavailable("the gateways are not reachable"))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(unavailable)?;
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    let mut response = sender.send_request(outgoing).await.map_err(unavailable)?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Ok(answer(response));
+    }
+    let upstream = hyper::upgrade::on(&mut response);
+    tokio::spawn(async move {
+        if let (Ok(client), Ok(server)) = (upgrade.await, upstream.await) {
+            let (mut client, mut server) = (TokioIo::new(client), TokioIo::new(server));
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        }
+    });
+    let mut out = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for name in [
+        "upgrade",
+        "connection",
+        "sec-websocket-accept",
+        "sec-websocket-protocol",
+        "sec-websocket-extensions",
+    ] {
+        if let Some(v) = response.headers().get(name) {
+            out = out.header(name, v);
+        }
+    }
+    out.body(empty())
+        .map_err(|e| Failure::unavailable(e.to_string()))
 }
 
 #[cfg(test)]

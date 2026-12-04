@@ -420,3 +420,114 @@ async fn hibernating_websockets() {
     }
     fail("no close event");
 }
+
+/// A WebSocket to a class in workerd goes through the gateways (as the binding's SNI) to the
+/// isolate's entry module, upgraded on both sides and joined.
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::result_large_err)] // one scenario; tungstenite's callback type
+async fn websockets_to_isolate_classes_pass_the_gateways() {
+    let _serial = SERIAL.lock().await;
+    // The isolate: checks the call's path and token, accepts, echoes.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let isolate = listener.local_addr().unwrap_or_else(|e| fail(e));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let check =
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response| {
+                        let ok = request.uri().path().starts_with("/.opngw/v1/objects/Room/")
+                            && request.uri().path().ends_with("/fetch")
+                            && request
+                                .headers()
+                                .get("authorization")
+                                .is_some_and(|v| v == "Bearer t0k");
+                        if ok {
+                            Ok(response)
+                        } else {
+                            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                                .status(403)
+                                .body(None)
+                                .unwrap_or_else(|e| fail(e)))
+                        }
+                    };
+                let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, check).await
+                else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let _ = socket.send(Message::text(format!("js:{text}"))).await;
+                }
+            });
+        }
+    });
+    let pki = crate::testing::pki();
+    let gateway = crate::testing::gateway(&pki, vec![("rooms.binding.opngw", isolate)]).await;
+    let config = Config {
+        gateway: gateway.to_string(),
+        ca_pem: pki.ca_pem.clone(),
+        environments: vec![Environment {
+            application: "app1".into(),
+            environment: "isolates".into(),
+            address: "127.0.0.1/8".into(),
+            cert_pem: pki.environment.0.clone(),
+            key_pem: pki.environment.1.clone(),
+            socket: String::new(),
+            object_hosts: Vec::new(),
+            bindings: vec![Binding {
+                name: "rooms".into(),
+                kind: "durable_object".into(),
+                component: "chat".into(),
+                caller: "app1/isolates".into(),
+                class_name: "Room".into(),
+                runtime: "isolate".into(),
+                unique_key: "app1-isolates-Room".into(),
+                token: "t0k".into(),
+                ..Binding::default()
+            }],
+        }],
+    };
+    let state = crate::bindings::build(&config).unwrap_or_else(|e| fail(e));
+    let env = state
+        .by_address
+        .values()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| fail("no environment"));
+    let caller = Arc::new(Caller {
+        gateway: state.gateway.clone(),
+        env,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let address = listener.local_addr().unwrap_or_else(|e| fail(e));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(super::super::serve(stream, Vec::new(), Arc::clone(&caller)));
+        }
+    });
+    let id = id_from_name("app1-isolates-Room", "lobby");
+    let url = format!("ws://{address}/v1/objects/rooms/{id}/fetch/chat");
+    let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        url.as_str(),
+    )
+    .unwrap_or_else(|e| fail(e));
+    let stream = TcpStream::connect(address)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let (mut socket, response) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    socket
+        .send(Message::text("hi"))
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let echoed = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap_or_else(|e| fail(e));
+    assert_eq!(echoed.and_then(Result::ok), Some(Message::text("js:hi")));
+}
