@@ -27,6 +27,7 @@ mod storage;
 mod tar;
 #[cfg(test)]
 mod testing;
+mod volumes;
 mod workerd;
 
 #[derive(Debug, Parser)]

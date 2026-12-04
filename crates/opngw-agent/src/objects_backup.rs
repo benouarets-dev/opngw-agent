@@ -674,6 +674,24 @@ fn unguard(path: &Path) {
     }
 }
 
+/// Takes back every guarded directory below an environment's directory (and the directory
+/// itself), so the runner can remove the environment (opngw ADR-0120 addendum).
+pub(crate) fn take_back(dir: &Path) {
+    unguard(dir);
+    let mut pending = vec![(dir.to_path_buf(), 0)];
+    while let Some((path, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            let child = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                unguard(&child);
+                if depth < 2 {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
+    }
+}
+
 /// Makes a namespace directory of an object host before it starts (opngw ADR-0092 addendum), so
 /// workerd only creates files in it: created when missing, then [`guard`]ed.
 ///

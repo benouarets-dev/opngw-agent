@@ -72,21 +72,28 @@ pub struct Options {
 /// Isolate settings by workload id.
 type Isolates = BTreeMap<String, crate::workerd::Isolate>;
 
+/// What a verified assignment carries: the workloads, the isolates' settings and what is retired
+/// (opngw ADR-0120 addendum).
+type Opened = (Assignment, Isolates, crate::volumes::Retired);
+
 /// Verified assignments: the bytes and the parsed form.
 struct Verifier {
     key: Vec<u8>,
 }
 
 impl Verifier {
-    /// The verified assignment and the isolate settings of its workloads (opngw ADR-0086).
-    fn open(&self, bytes: &[u8], signature: &[u8]) -> Result<(Assignment, Isolates), String> {
+    /// The verified assignment, the isolate settings of its workloads (opngw ADR-0086) and the
+    /// retired volumes (opngw ADR-0120 addendum).
+    fn open(&self, bytes: &[u8], signature: &[u8]) -> Result<Opened, String> {
         UnparsedPublicKey::new(&ED25519, &self.key)
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
-        let (rest, isolates) = crate::workerd::split_assignment(bytes)?;
+        let (bytes, retired) = crate::volumes::split_retired(bytes)?;
+        let (rest, isolates) = crate::workerd::split_assignment(&bytes)?;
         Ok((
             crate::workerd::parse_assignment(&rest, &isolates)?,
             isolates,
+            retired,
         ))
     }
 }
@@ -126,7 +133,7 @@ fn persist(dir: &Path, bytes: &[u8], signature: &[u8]) -> Result<(), String> {
     crate::write_secret(&dir.join(ASSIGNMENT_FILE), bytes)
 }
 
-fn load(dir: &Path, verifier: &Verifier) -> Option<(Assignment, Isolates)> {
+fn load(dir: &Path, verifier: &Verifier) -> Option<Opened> {
     let bytes = std::fs::read(dir.join(ASSIGNMENT_FILE)).ok()?;
     let signature = std::fs::read(dir.join(SIGNATURE_FILE)).ok()?;
     match verifier.open(&bytes, &signature) {
@@ -185,11 +192,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         .connect_lazy();
 
     let stored = load(&options.state_dir, &verifier);
-    let (stored, stored_isolates) = match stored {
-        Some((assignment, isolates)) => (Some(assignment), isolates),
-        None => (None, Isolates::new()),
+    let (stored, stored_isolates, stored_retired) = match stored {
+        Some((assignment, isolates, retired)) => (Some(assignment), isolates, retired),
+        None => (None, Isolates::new(), crate::volumes::Retired::default()),
     };
     let (isolates_tx, isolates_rx) = watch::channel(Arc::new(stored_isolates));
+    let (retired_tx, retired) = watch::channel(Arc::new(stored_retired));
     if let Some(assignment) = &stored {
         tracing::info!(
             version = assignment.version,
@@ -203,7 +211,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&verifier),
         options.state_dir.clone(),
         assigned,
-        isolates_tx,
+        (isolates_tx, retired_tx),
     ));
     spawn_side_tasks(&channel, &token, &options, &auth)?;
     tokio::spawn(crate::pgbackup::run(
@@ -259,6 +267,7 @@ pub async fn run(options: Options) -> Result<(), String> {
 
     // Backups of Durable Objects (opngw ADR-0092), and their restores before a host starts.
     let objects_lock: crate::objects_backup::Lock = Arc::default();
+    let objects_dir = options.isolates.objects.as_ref().map(|o| o.local.clone());
     let restores: Arc<crate::objects_backup::RestoreReports> = Arc::default();
     if let Some(objects) = &options.isolates.objects {
         tokio::spawn(crate::objects_backup::run(
@@ -285,7 +294,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         client.clone(),
         Arc::clone(&token),
     )
-    .with_backups(channel.clone(), objects_lock, restores);
+    .with_backups(channel.clone(), Arc::clone(&objects_lock), restores);
     let mut runner = Runner {
         hosts,
         channel,
@@ -304,6 +313,9 @@ pub async fn run(options: Options) -> Result<(), String> {
         created: false,
         bound,
         networks_created,
+        retired,
+        objects: objects_dir.map(|dir| (dir, objects_lock)),
+        unremovable: BTreeSet::new(),
     };
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
@@ -346,7 +358,10 @@ async fn watch_assignments(
     verifier: Arc<Verifier>,
     state_dir: PathBuf,
     assigned: watch::Sender<Option<Arc<Assignment>>>,
-    isolates: watch::Sender<Arc<Isolates>>,
+    (isolates, retired): (
+        watch::Sender<Arc<Isolates>>,
+        watch::Sender<Arc<crate::volumes::Retired>>,
+    ),
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -372,7 +387,7 @@ async fn watch_assignments(
                     match stream.message().await {
                         Ok(Some(message)) => {
                             match verifier.open(&message.assignment, &message.signature) {
-                                Ok((assignment, settings))
+                                Ok((assignment, settings, gone))
                                     if assignment.version == message.version =>
                                 {
                                     if let Err(error) =
@@ -386,6 +401,7 @@ async fn watch_assignments(
                                         "new assignment"
                                     );
                                     isolates.send_replace(Arc::new(settings));
+                                    retired.send_replace(Arc::new(gone));
                                     assigned.send_replace(Some(Arc::new(assignment)));
                                 }
                                 Ok(_) => tracing::error!("assignment version mismatch"),
@@ -654,6 +670,12 @@ struct Runner {
     bound: watch::Receiver<BTreeSet<String>>,
     /// Tells the bindings sync that networks were created.
     networks_created: Arc<tokio::sync::Notify>,
+    /// Volumes and objects directories the control plane retired (opngw ADR-0120 addendum).
+    retired: watch::Receiver<Arc<crate::volumes::Retired>>,
+    /// The objects volume in the runner's file system, and the lock its backups hold.
+    objects: Option<(PathBuf, crate::objects_backup::Lock)>,
+    /// Retired entries that could not be removed (warned about once).
+    unremovable: BTreeSet<String>,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -779,6 +801,8 @@ impl Runner {
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
         containers.extend(hosted);
         errors.extend(host_errors);
+        // Last: the containers and object hosts of removed workloads are gone by now.
+        self.remove_retired(&all.workloads).await;
         let error: String = errors.join("; ").chars().take(1024).collect();
         RunnerReport {
             version: assignment.version,
@@ -963,6 +987,64 @@ impl Runner {
         self.docker.start(&id).await?;
         tracing::info!(workload = workload.id, replica, "container started");
         Ok(())
+    }
+
+    /// Removes the retired volumes and objects directories no workload of the assignment uses
+    /// (opngw ADR-0120 addendum); what fails is tried again in the next pass, and warned about
+    /// once.
+    async fn remove_retired(&mut self, desired: &[Workload]) {
+        let retired = self.retired.borrow().clone();
+        if !retired.volumes.is_empty() {
+            match self.docker.volumes().await {
+                Ok(managed) => {
+                    for volume in
+                        crate::volumes::removable_volumes(&retired.volumes, desired, &managed)
+                    {
+                        match self.docker.remove_volume(&volume).await {
+                            Ok(()) => {
+                                self.unremovable.remove(&volume);
+                                tracing::info!(volume, "retired volume removed");
+                            }
+                            Err(error) => {
+                                if self.unremovable.insert(volume.clone()) {
+                                    tracing::warn!(volume, error, "cannot remove a retired volume");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(error, "cannot list volumes"),
+            }
+        }
+        let Some((root, lock)) = &self.objects else {
+            return;
+        };
+        let directories = crate::volumes::removable_objects(&retired.objects, desired);
+        if directories.is_empty() {
+            return;
+        }
+        let _backups = lock.lock().await;
+        for directory in directories {
+            match crate::volumes::remove_objects(root, directory) {
+                Ok(true) => {
+                    self.unremovable.remove(directory);
+                    tracing::info!(
+                        directory,
+                        "Durable Objects of a removed environment removed"
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if self.unremovable.insert(directory.to_owned()) {
+                        tracing::warn!(
+                            directory,
+                            error,
+                            "cannot remove a retired objects directory"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     async fn remove_unused_networks(&self, desired: &[Workload]) {

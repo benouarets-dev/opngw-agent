@@ -441,7 +441,44 @@ impl Docker {
             .map(drop)
     }
 
-    /// Creates a managed volume (no-op if it exists). Volumes are never removed by the runner.
+    /// Names of the managed volumes (current and legacy label).
+    pub async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut names = std::collections::BTreeSet::new();
+        for filters in managed_filters() {
+            let bytes = self
+                .expect(Method::GET, &format!("/volumes?filters={filters}"), None)
+                .await?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            for volume in value["Volumes"].as_array().into_iter().flatten() {
+                if let Some(name) = volume["Name"].as_str() {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Removes a volume; one that is gone already counts as removed. Docker refuses a volume a
+    /// container still uses (opngw ADR-0120 addendum: only retired volumes are removed).
+    pub async fn remove_volume(&self, name: &str) -> Result<(), String> {
+        let (status, bytes) = self
+            .call(
+                Method::DELETE,
+                &format!("/volumes/{}", encode(name)),
+                None,
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(engine_error(status, &bytes))
+        }
+    }
+
+    /// Creates a managed volume (no-op if it exists). The runner removes only volumes the control
+    /// plane retired (opngw ADR-0120 addendum).
     pub async fn ensure_volume(&self, name: &str) -> Result<(), String> {
         let body = json!({ "Name": name, "Labels": { MANAGED: "true" } });
         self.expect(Method::POST, "/volumes/create", Some(&body))
