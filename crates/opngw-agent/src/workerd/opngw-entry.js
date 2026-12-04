@@ -3,7 +3,8 @@
 // invocations: `POST /.opngw/v1/scheduled` (a cron fire), `POST /.opngw/v1/workflow` (a
 // workflow call), `POST /.opngw/v1/queue` (a batch of a queue, opngw ADR-0090) and
 // `POST /.opngw/v1/email` (a received message, opngw ADR-0111 §6), which carry the
-// environment's OPNGW_INVOCATION_TOKEN as a bearer token.
+// environment's OPNGW_INVOCATION_TOKEN as a bearer token, and calls of containers to the
+// isolate's Durable Objects (`/.opngw/v1/objects/…`, opngw ADR-0121).
 import * as main from __MAIN__;
 export * from __MAIN__;
 
@@ -273,9 +274,134 @@ async function invoke(kind, request, env, ctx) {
   }
 }
 
+// Durable Object calls of containers (opngw ADR-0121 §3, §4): the bindings proxy sends
+// `ANY /.opngw/v1/objects/{class}/{id}/fetch` and `POST …/rpc/{method}` through the gateways
+// with the invocation token; the object is reached through this isolate's own namespace binding
+// (`x-opngw-object-binding`). RPC values are JSON with tagged values (ADR-0121 §4).
+const OBJECTS = "/.opngw/v1/objects/";
+
+function encodeValue(value) {
+  if (value === undefined) return { $opngw: "undefined" };
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("unsupported_value: a number that is not finite");
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      return { $opngw: "bigint", v: BigInt(value).toString() };
+    }
+    return value;
+  }
+  if (typeof value === "bigint") return { $opngw: "bigint", v: value.toString() };
+  if (value instanceof Date) return { $opngw: "date", v: value.getTime() };
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    const bytes = value instanceof ArrayBuffer
+      ? new Uint8Array(value)
+      : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    let raw = "";
+    for (const b of bytes) raw += String.fromCharCode(b);
+    return { $opngw: "bytes", v: btoa(raw) };
+  }
+  if (value instanceof Map) {
+    return { $opngw: "map", v: [...value].map(([k, v]) => [encodeValue(k), encodeValue(v)]) };
+  }
+  if (value instanceof Set) return { $opngw: "set", v: [...value].map(encodeValue) };
+  if (value instanceof Error) {
+    return { $opngw: "error", name: String(value.name), message: String(value.message) };
+  }
+  if (Array.isArray(value)) return value.map(encodeValue);
+  if (typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = encodeValue(v);
+    return Object.hasOwn(value, "$opngw") ? { $opngw: "object", v: out } : out;
+  }
+  throw new TypeError(`unsupported_value: ${typeof value} cannot leave the isolate`);
+}
+
+function decodeValue(value) {
+  if (Array.isArray(value)) return value.map(decodeValue);
+  if (value === null || typeof value !== "object") return value;
+  if (typeof value.$opngw === "string") {
+    switch (value.$opngw) {
+      case "undefined": return undefined;
+      case "bigint": return BigInt(value.v);
+      case "date": return new Date(Number(value.v));
+      case "bytes": return decode(value.v);
+      case "map": return new Map(value.v.map(([k, v]) => [decodeValue(k), decodeValue(v)]));
+      case "set": return new Set(value.v.map(decodeValue));
+      case "error": {
+        const error = new Error(String(value.message ?? ""));
+        error.name = String(value.name ?? "Error");
+        return error;
+      }
+      case "object": {
+        const out = {};
+        for (const [k, v] of Object.entries(value.v ?? {})) out[k] = decodeValue(v);
+        return out;
+      }
+      default: throw new TypeError(`unsupported_value: ${value.$opngw}`);
+    }
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = decodeValue(v);
+  return out;
+}
+
+async function objectCall(request, url, env) {
+  const [klass, id, call, method, ...rest] = url.pathname.slice(OBJECTS.length).split("/");
+  const binding = env[request.headers.get("x-opngw-object-binding") ?? ""];
+  if (!binding || typeof binding.idFromString !== "function" || !klass || !id || rest.length > 0) {
+    return problem(404, "class_not_found", "no namespace of this isolate for the call");
+  }
+  let objectId;
+  try {
+    const name = request.headers.get("x-opngw-object-name");
+    objectId = name === null ? binding.idFromString(id) : binding.idFromName(decodeURIComponent(name));
+    if (objectId.toString() !== id) throw new TypeError("the name does not make this id");
+  } catch (error) {
+    return problem(400, "invalid", text(error));
+  }
+  const stub = binding.get(objectId);
+  if (call === "fetch" && method === undefined) {
+    const headers = new Headers();
+    for (const [key, value] of request.headers) {
+      if (key !== "authorization" && !key.startsWith("x-opngw-")) headers.append(key, value);
+    }
+    const moved = request.headers.get("x-opngw-object-authorization");
+    if (moved !== null) headers.set("authorization", moved);
+    const target = request.headers.get("x-opngw-object-url") ?? "http://object/";
+    const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
+    return stub.fetch(new Request(target, { method: request.method, headers, body }));
+  }
+  if (call !== "rpc" || !method || request.method !== "POST") {
+    return problem(404, "unknown_call", "no such object call");
+  }
+  let args;
+  try {
+    const body = await request.json();
+    args = Array.isArray(body?.args) ? body.args.map(decodeValue) : [];
+  } catch (error) {
+    return problem(400, "invalid", text(error));
+  }
+  try {
+    const result = await stub[method](...args);
+    return Response.json({ result: encodeValue(result) });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "Error";
+    return Response.json({ exception: { name, message: text(error) } });
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const token = env.OPNGW_INVOCATION_TOKEN;
+    if (typeof token === "string" && token !== "") {
+      const url = new URL(request.url);
+      if (
+        url.pathname.startsWith(OBJECTS) &&
+        same(request.headers.get("authorization") ?? "", `Bearer ${token}`)
+      ) {
+        return objectCall(request, url, env);
+      }
+    }
     if (request.method === "POST" && typeof token === "string" && token !== "") {
       const path = new URL(request.url).pathname;
       if (path === "/.opngw/v1/scheduled") return invoke("scheduled", request, env, ctx);

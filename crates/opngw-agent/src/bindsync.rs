@@ -86,6 +86,13 @@ pub struct Binding {
     /// Service: `<application id>/<environment>` of the caller, sent as `x-opngw-caller`.
     #[prost(string, tag = "14")]
     pub caller: String,
+    /// Durable Object namespace (opngw ADR-0121): its class, runtime and unique key.
+    #[prost(string, tag = "15")]
+    pub class_name: String,
+    #[prost(string, tag = "16")]
+    pub runtime: String,
+    #[prost(string, tag = "17")]
+    pub unique_key: String,
 }
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
@@ -193,6 +200,7 @@ async fn attach(
     networks_created: Arc<tokio::sync::Notify>,
 ) {
     let mut written: Option<Config> = None;
+    let mut hosts = crate::classhosts::ADDRESSES.subscribe();
     loop {
         let set = sets.borrow_and_update().clone();
         if let Some(set) = set {
@@ -211,6 +219,8 @@ async fn attach(
         tokio::select! {
             changed = sets.changed() => if changed.is_err() { return },
             () = networks_created.notified() => {}
+            // Class hosts came, went or moved (opngw ADR-0121).
+            _ = hosts.changed() => {}
             () = tokio::time::sleep(TICK) => {}
         }
     }
@@ -311,8 +321,16 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                         token: b.token.clone(),
                         component: b.component.clone(),
                         caller: b.caller.clone(),
+                        class_name: b.class_name.clone(),
+                        runtime: b.runtime.clone(),
+                        unique_key: b.unique_key.clone(),
                     })
                     .collect(),
+                object_hosts: crate::classhosts::ADDRESSES
+                    .borrow()
+                    .get(&format!("{}/{}", env.application, env.environment))
+                    .cloned()
+                    .unwrap_or_default(),
             })
         })
         .collect();

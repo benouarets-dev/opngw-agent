@@ -19,8 +19,14 @@ const PIDS_LIMIT: i64 = 4096;
 /// dropped (opngw ADR-0083).
 const POSTGRES_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 /// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083); also the
-/// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`.
-const PASSED: [&str; 2] = ["OPNGW_BINDINGS_URL", "OPNGW_BINDINGS"];
+/// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`, and the invocation token the
+/// SDKs check cron fires, queue batches, workflow calls, mail and object events against (opngw
+/// ADR-0087, ADR-0121).
+const PASSED: [&str; 3] = [
+    "OPNGW_BINDINGS_URL",
+    "OPNGW_BINDINGS",
+    "OPNGW_INVOCATION_TOKEN",
+];
 
 fn passed(key: &str) -> bool {
     !key.starts_with("OPNGW_")

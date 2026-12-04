@@ -152,18 +152,21 @@ fn pool(gateway: &str, env: &Arc<Served>, binding: &Binding, user: &str) -> Opti
 /// # Errors
 ///
 /// The connection failed (the client was told where it could be).
-pub async fn serve(
-    stream: TcpStream,
+pub async fn serve<S>(
+    stream: S,
     gateway: &str,
     env: &Arc<Served>,
     binding: &Binding,
     start: &Startup,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let user = start.user.clone().unwrap_or_default();
-    let (reader, writer) = stream.into_split();
+    let (reader, writer) = tokio::io::split(stream);
     let mut client = Client {
-        reader: BufReader::new(reader),
-        writer: BufWriter::new(writer),
+        reader: BufReader::new(Box::new(reader) as ClientRead),
+        writer: BufWriter::new(Box::new(writer) as ClientWrite),
     };
     if start
         .database
@@ -209,9 +212,14 @@ pub async fn cancel(key: (u32, u32)) {
     let _ = upstream.shutdown().await;
 }
 
+/// A client's halves: a TCP connection in the environment's network, or an isolate's socket
+/// (opngw ADR-0121 §11).
+type ClientRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+type ClientWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
 struct Client {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    reader: BufReader<ClientRead>,
+    writer: BufWriter<ClientWrite>,
 }
 
 impl Client {

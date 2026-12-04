@@ -11,6 +11,7 @@ mod bindings_pg;
 mod bindings_rpc;
 mod bindsync;
 mod build;
+mod classhosts;
 mod database;
 mod docker;
 mod invocations;

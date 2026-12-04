@@ -65,6 +65,19 @@ pub struct Environment {
     /// file's directory; the caller is known by the socket. Empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub socket: String,
+    /// The class hosts of the environment's container components (opngw ADR-0121): where the
+    /// proxy delivers the events of their objects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_hosts: Vec<ObjectHost>,
+}
+
+/// A class host in the environment's network (opngw ADR-0121 §2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectHost {
+    /// The component whose classes it hosts.
+    pub component: String,
+    /// `ip:port` in the environment's network.
+    pub address: String,
 }
 
 /// One binding of an environment.
@@ -100,6 +113,15 @@ pub struct Binding {
     pub component: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caller: String,
+    /// Durable Object namespace (opngw ADR-0121): its class, where its objects live
+    /// (`isolate` or `container`) and its unique key; `component` defines the class and `token`
+    /// is the environment's invocation token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub class_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unique_key: String,
 }
 
 /// An environment ready to serve.
@@ -110,6 +132,7 @@ pub(crate) struct Served {
     prefix: u8,
     pub(crate) tls: Arc<rustls::ClientConfig>,
     pub(crate) bindings: Vec<Binding>,
+    pub(crate) object_hosts: Vec<ObjectHost>,
 }
 
 #[derive(Debug, Default)]
@@ -171,6 +194,15 @@ async fn reload(path: PathBuf, state: Arc<RwLock<Arc<State>>>) {
             {
                 Ok(next) => {
                     tracing::info!(environments = next.by_address.len(), "bindings loaded");
+                    let mut served: Vec<Arc<Served>> = next
+                        .by_address
+                        .values()
+                        .chain(next.by_socket.values())
+                        .cloned()
+                        .collect();
+                    served.sort_by(|a, b| a.id.cmp(&b.id));
+                    served.dedup_by(|a, b| Arc::ptr_eq(a, b));
+                    crate::bindings_rpc::objects::hosts_changed(&served);
                     *state
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
@@ -224,6 +256,7 @@ pub(crate) fn build(config: &Config) -> Result<State, String> {
             prefix,
             tls: Arc::new(tls),
             bindings: env.bindings.clone(),
+            object_hosts: env.object_hosts.clone(),
         });
         if !env.socket.is_empty() {
             by_socket.insert(env.socket.clone(), Arc::clone(&served));
@@ -336,7 +369,9 @@ async fn accept_socket(
     }
 }
 
-/// An isolate's connection: only the SDK endpoint, for the socket's environment.
+/// An isolate's connection: the SDK endpoint, or PostgreSQL through a hyperdrive binding (opngw
+/// ADR-0121 §11: a startup message starts with its length, whose first byte is 0, where HTTP
+/// starts with a method), for the socket's environment.
 async fn serve_socket(
     mut stream: tokio::net::UnixStream,
     path: &str,
@@ -347,6 +382,16 @@ async fn serve_socket(
         .get(path)
         .cloned()
         .ok_or("no environment on this socket")?;
+    let mut first = [0u8; 1];
+    tokio::time::timeout(HEAD_TIMEOUT, stream.read_exact(&mut first))
+        .await
+        .map_err(|_| "nothing sent in time")?
+        .map_err(|e| e.to_string())?;
+    if first[0] == 0 {
+        let stream = crate::bindings_rpc::Prefixed::new(first.to_vec(), stream);
+        return postgres_socket(stream, state, &env).await;
+    }
+    let mut stream = crate::bindings_rpc::Prefixed::new(first.to_vec(), stream);
     let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream))
         .await
         .map_err(|_| "no request head in time")??;
@@ -358,6 +403,39 @@ async fn serve_socket(
         env,
     };
     crate::bindings_rpc::serve(stream, head, Arc::new(caller)).await
+}
+
+/// PostgreSQL from an isolate: a standalone database's binding through the pool, as on the
+/// `:5432` listener (opngw ADR-0083, ADR-0121 §11).
+async fn postgres_socket<S>(mut stream: S, state: &State, env: &Arc<Served>) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let start = tokio::time::timeout(HEAD_TIMEOUT, startup(&mut stream))
+        .await
+        .map_err(|_| "no startup message in time")??;
+    if let Some(key) = start.cancel {
+        crate::bindings_pg::cancel(key).await;
+        return Ok(());
+    }
+    let database = start.database.as_deref().or(start.user.as_deref());
+    let all: Vec<&Binding> = env
+        .bindings
+        .iter()
+        .filter(|b| b.kind == "postgres")
+        .collect();
+    let binding = all
+        .iter()
+        .find(|b| database == Some(b.database.as_str()))
+        .or_else(|| (all.len() == 1).then(|| &all[0]))
+        .ok_or_else(|| format!("{} has no PostgreSQL binding for {database:?}", env.id))?;
+    if !binding.password.is_empty() {
+        return crate::bindings_pg::serve(stream, &state.gateway, env, binding, &start).await;
+    }
+    let mut tls = connect(&state.gateway, env, &binding.name).await?;
+    tls.write_all(&start.raw).await.map_err(|e| e.to_string())?;
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tls).await;
+    Ok(())
 }
 
 /// `10.234.3.2/24` → (address, prefix).
@@ -657,7 +735,9 @@ pub(crate) struct Startup {
 
 /// Reads the client's start: declines `SSLRequest` and `GSSENCRequest` (the environment's network
 /// is private and plain) and returns the startup or cancel message.
-pub(crate) async fn startup(stream: &mut TcpStream) -> Result<Startup, String> {
+pub(crate) async fn startup(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> Result<Startup, String> {
     loop {
         let mut length = [0u8; 4];
         stream
@@ -741,6 +821,7 @@ mod tests {
                 address: String::new(),
                 cert_pem: pki.environment.0.clone(),
                 key_pem: pki.environment.1.clone(),
+                object_hosts: Vec::new(),
                 bindings: vec![Binding {
                     name: "cache".into(),
                     kind: "sqlite".into(),
@@ -790,6 +871,32 @@ mod tests {
         // Native protocols and other hosts are not served on a socket.
         let other = ask("GET / HTTP/1.1\r\nhost: cache\r\nconnection: close\r\n\r\n").await;
         assert_eq!(other, "");
+        // PostgreSQL is (opngw ADR-0121 §11): an SSLRequest is declined like on `:5432`, and a
+        // startup for a database the environment has no binding of ends the connection.
+        let mut pg = tokio::net::UnixStream::connect(&path)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        pg.write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let mut answer = [0u8; 1];
+        pg.read_exact(&mut answer)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        assert_eq!(&answer, b"N");
+        let mut startup = vec![0u8, 3, 0, 0];
+        startup.extend_from_slice(b"user\0app\0database\0shop\0\0");
+        let mut message = u32::try_from(startup.len() + 4)
+            .unwrap_or_default()
+            .to_be_bytes()
+            .to_vec();
+        message.extend_from_slice(&startup);
+        pg.write_all(&message)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let mut rest = Vec::new();
+        let _ = pg.read_to_end(&mut rest).await;
+        assert!(rest.is_empty(), "{rest:?}");
         let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o666));
         task.abort();
@@ -833,6 +940,7 @@ mod tests {
                 address: "127.0.0.1/8".into(),
                 cert_pem: pki.environment.0.clone(),
                 key_pem: pki.environment.1.clone(),
+                object_hosts: Vec::new(),
                 bindings: vec![Binding {
                     name: "payments".into(),
                     kind: "service".into(),

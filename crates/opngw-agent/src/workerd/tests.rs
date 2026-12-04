@@ -823,6 +823,59 @@ fn durable_objects_are_described_apart_from_the_proxys_bindings() {
     );
 }
 
+/// opngw ADR-0121: a namespace of a class host is a wrapped binding of the proxy with its class and
+/// unique key, not one of workerd's; a PostgreSQL binding with its password gets a hyperdrive
+/// binding through the environment's socket as TCP.
+#[test]
+fn class_host_namespaces_and_postgres_go_through_the_proxy() {
+    let env = BTreeMap::from([(
+        "OPNGW_BINDINGS".to_owned(),
+        r#"{"rooms":{"kind":"durable_object","class_name":"ChatRoom","component":"chat","runtime":"isolate","unique_key":"a-p-ChatRoom"},"counters":{"kind":"durable_object","class_name":"Counter","component":"api","runtime":"container","unique_key":"a-p-Counter"},"db":{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"},"old":{"kind":"postgres","host":"old","port":5432}}"#
+            .to_owned(),
+    )]);
+    let described = described_objects(&env);
+    assert_eq!(described.len(), 1);
+    assert_eq!(described[0].name, "rooms");
+    let secrets = BTreeMap::from([("OPNGW_BINDING_DB_PASSWORD".to_owned(), "s\"cret".to_owned())]);
+    let (text, bindings) = Worker::environment(&env, secrets);
+    // The password is no text binding.
+    assert_eq!(text.keys().collect::<Vec<_>>(), ["OPNGW_BINDINGS"]);
+    assert_eq!(
+        bindings,
+        BTreeMap::from([
+            (
+                "counters".to_owned(),
+                "durable_object\tCounter\ta-p-Counter".to_owned()
+            ),
+            (
+                "db".to_owned(),
+                "postgres\tshop\tshop_app\ts\"cret".to_owned()
+            ),
+            ("old".to_owned(), "postgres".to_owned()),
+        ])
+    );
+    let mut w = worker("web", 8100, "app-prod", &[]);
+    w.bindings = bindings;
+    let config = render(&Host {
+        workers: vec![w],
+        objects: false,
+        heap_mib: None,
+    });
+    assert!(
+        config.contains(r#"(name = "counters", wrapped = (moduleName = "opngw:bindings", entrypoint = "durable_object", innerBindings = [(name = "rpc", service = "opngw-bindings-app-prod"), (name = "name", text = "counters"), (name = "class_name", text = "Counter"), (name = "unique_key", text = "a-p-Counter")]))"#),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"(name = "hyperdrive", hyperdrive = (designator = "opngw-postgres-app-prod", database = "shop", user = "shop_app", password = "s\"cret", scheme = "postgresql"))"#),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"(name = "opngw-postgres-app-prod", external = (address = "unix:/run/opngw-bindings/app-prod.sock", tcp = ()))"#),
+        "{config}"
+    );
+    assert!(!config.contains("durableObjectNamespace"), "{config}");
+}
+
 /// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`) with the generated config of an
 /// object host (opngw ADR-0091): a Durable Object counter in SQLite storage reached from its own
 /// worker and another one, an alarm, and the storage and a pending alarm across a restart.

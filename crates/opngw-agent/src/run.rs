@@ -284,7 +284,9 @@ pub async fn run(options: Options) -> Result<(), String> {
             },
         ));
     }
-    let mut client = RunnerClient::new(channel.clone());
+    let client = RunnerClient::new(channel.clone());
+    let class_objects = options.isolates.objects.clone();
+    let class_auth = auth.clone();
     let hosts = crate::isolates::Hosts::new(
         options.isolates,
         Docker::new(&options.docker_socket),
@@ -316,23 +318,39 @@ pub async fn run(options: Options) -> Result<(), String> {
         retired,
         objects: objects_dir.map(|dir| (dir, objects_lock)),
         unremovable: BTreeSet::new(),
+        classes: crate::classhosts::ClassHosts::new(
+            Docker::new(&options.docker_socket),
+            options.tenant_subnets,
+            class_objects,
+            options.publish_address.to_string(),
+            class_auth,
+            client.clone(),
+            Arc::clone(&token),
+        ),
     };
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
-    let mut sent: Option<(RunnerReport, Instant)> = None;
+    let mut sent: Option<(crate::classhosts::Report, Instant)> = None;
+    let report_channel = runner.channel.clone();
     loop {
         let current = updates.borrow_and_update().clone();
         if let Some(assignment) = current {
             let isolates = isolates_rx.borrow().clone();
-            let report = runner.reconcile(&assignment, &isolates).await;
+            let (report, object_hosts) = runner.reconcile(&assignment, &isolates).await;
             instances_tx.send_replace(Arc::new(report.containers.clone()));
+            let report = crate::classhosts::Report {
+                version: report.version,
+                error: report.error,
+                containers: report.containers,
+                object_hosts,
+            };
             let due = sent
                 .as_ref()
                 .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
             if due {
                 let request = authorized(report.clone(), &token.read().await)?;
-                match client.report(request).await {
-                    Ok(_) => sent = Some((report, Instant::now())),
+                match crate::classhosts::send(report_channel.clone(), request).await {
+                    Ok(()) => sent = Some((report, Instant::now())),
                     Err(status) => {
                         sent = None;
                         tracing::warn!(
@@ -676,6 +694,8 @@ struct Runner {
     objects: Option<(PathBuf, crate::objects_backup::Lock)>,
     /// Retired entries that could not be removed (warned about once).
     unremovable: BTreeSet<String>,
+    /// The class hosts of container components (opngw ADR-0121).
+    classes: crate::classhosts::ClassHosts,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -708,6 +728,52 @@ fn unused_networks(
         .collect()
 }
 
+/// workerd's object hosts as object hosts of their environments (opngw ADR-0121 §16): the
+/// isolates of an environment with workerd namespaces and how they are doing.
+fn workerd_object_hosts(
+    desired: &[crate::isolates::Desired],
+    hosted: &[Container],
+) -> Vec<crate::classhosts::ObjectHostReport> {
+    let mut hosts: BTreeMap<(String, String), crate::classhosts::ObjectHostReport> =
+        BTreeMap::new();
+    for d in desired {
+        let described = crate::workerd::described_objects(&d.workload.env);
+        if described.is_empty() {
+            continue;
+        }
+        let w = &d.workload;
+        let host = hosts
+            .entry((w.application.clone(), w.environment.clone()))
+            .or_insert_with(|| crate::classhosts::ObjectHostReport {
+                application: w.application.clone(),
+                environment: w.environment.clone(),
+                runtime: "isolate".into(),
+                state: "running".into(),
+                language: "javascript".into(),
+                classes: described.iter().map(|o| o.class_name.clone()).collect(),
+                ..crate::classhosts::ObjectHostReport::default()
+            });
+        let state = hosted
+            .iter()
+            .find(|c| c.workload == w.id)
+            .map_or("asleep", |c| c.state.as_str());
+        match state {
+            "failed" => {
+                host.state = "failed".into();
+                if let Some(c) = hosted.iter().find(|c| c.workload == w.id) {
+                    host.message.clone_from(&c.message);
+                }
+            }
+            "starting" if host.state != "failed" => host.state = "starting".into(),
+            "asleep" if host.state == "running" && d.isolate.asleep => {
+                host.state = "asleep".into();
+            }
+            _ => {}
+        }
+    }
+    hosts.into_values().collect()
+}
+
 /// The managed container's workload, replica and fingerprint from its labels.
 fn identity(container: &Listed) -> Option<(String, u32, String)> {
     Some((
@@ -724,7 +790,11 @@ impl Runner {
     }
 
     /// One pass: check, plan, act, and build the report.
-    async fn reconcile(&mut self, all: &Assignment, isolates: &Isolates) -> RunnerReport {
+    async fn reconcile(
+        &mut self,
+        all: &Assignment,
+        isolates: &Isolates,
+    ) -> (RunnerReport, Vec<crate::classhosts::ObjectHostReport>) {
         let mut errors: Vec<String> = Vec::new();
         // Isolates run in workerd hosts, everything else as containers.
         let (isolate_workloads, containers): (Vec<Workload>, Vec<Workload>) = all
@@ -759,11 +829,12 @@ impl Runner {
         let listed = match self.docker.containers().await {
             Ok(listed) => listed,
             Err(error) => {
-                return RunnerReport {
+                let report = RunnerReport {
                     version: assignment.version,
                     error: error.chars().take(1024).collect(),
                     containers: Vec::new(),
                 };
+                return (report, Vec::new());
             }
         };
         self.check_health(&assignment.workloads, &listed).await;
@@ -799,16 +870,22 @@ impl Runner {
         self.remove_unused_networks(&assignment.workloads).await;
         let mut containers = self.report(&assignment.workloads, failed).await;
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
+        let mut object_hosts = workerd_object_hosts(&desired, &hosted);
         containers.extend(hosted);
         errors.extend(host_errors);
+        // Class hosts after the components' containers: their networks exist then.
+        let (class_hosts, class_errors) = self.classes.reconcile(&assignment.workloads).await;
+        object_hosts.extend(class_hosts);
+        errors.extend(class_errors);
         // Last: the containers and object hosts of removed workloads are gone by now.
         self.remove_retired(&all.workloads).await;
         let error: String = errors.join("; ").chars().take(1024).collect();
-        RunnerReport {
+        let report = RunnerReport {
             version: assignment.version,
             error,
             containers,
-        }
+        };
+        (report, object_hosts)
     }
 
     /// Containers with their readiness. A container counts as ready only after it has been

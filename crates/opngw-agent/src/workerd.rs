@@ -394,7 +394,9 @@ pub struct DescribedObject {
     pub component: String,
 }
 
-/// The Durable Object namespaces of a workload's environment, from its `OPNGW_BINDINGS`.
+/// The Durable Object namespaces of a workload's environment whose classes run in workerd, from
+/// its `OPNGW_BINDINGS`; a namespace of a container component (`runtime: container`, opngw
+/// ADR-0121) lives in its class host and is a binding of the proxy instead.
 #[must_use]
 pub fn described_objects(env: &BTreeMap<String, String>) -> Vec<DescribedObject> {
     env.get("OPNGW_BINDINGS")
@@ -402,6 +404,7 @@ pub fn described_objects(env: &BTreeMap<String, String>) -> Vec<DescribedObject>
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, value)| value.get("kind").and_then(Value::as_str) == Some(OBJECT_KIND))
+        .filter(|(_, value)| value.get("runtime").and_then(Value::as_str) != Some("container"))
         .filter_map(|(name, value)| {
             let field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
             let object = DescribedObject {
@@ -448,8 +451,32 @@ impl Worker {
             .into_iter()
             .filter_map(|(name, value)| {
                 let kind = value.get("kind")?.as_str()?.to_owned();
-                // Durable Object namespaces are workerd's own bindings, not the proxy's.
-                (variable(&name) && kind != OBJECT_KIND).then_some((name, kind))
+                if !variable(&name) {
+                    return None;
+                }
+                let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                if kind == OBJECT_KIND {
+                    // workerd's own namespaces, except those of class hosts: the proxy's
+                    // (opngw ADR-0121), with what the bindings module makes ids of.
+                    let (class, key) = (field("class_name"), field("unique_key"));
+                    return (field("runtime") == "container"
+                        && class_name(class)
+                        && !key.is_empty())
+                    .then(|| (name, format!("{OBJECT_KIND}\t{class}\t{key}")));
+                }
+                if kind == "postgres" {
+                    // A hyperdrive binding for drivers over workerd's sockets (opngw ADR-0121
+                    // §11), with the application role's password.
+                    let password = secrets.get(&password_variable(&name));
+                    let (database, user) = (field("database"), field("user"));
+                    if let Some(password) = password
+                        && !database.is_empty()
+                        && !user.is_empty()
+                    {
+                        return Some((name, format!("postgres\t{database}\t{user}\t{password}")));
+                    }
+                }
+                Some((name, kind))
             })
             .collect();
         let text = env
@@ -463,6 +490,20 @@ impl Worker {
             .collect();
         (text, bindings)
     }
+}
+
+/// `OPNGW_BINDING_<NAME>_PASSWORD` of a PostgreSQL binding (opngw ADR-0083).
+fn password_variable(name: &str) -> String {
+    format!(
+        "OPNGW_BINDING_{}_PASSWORD",
+        name.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+/// The service a hyperdrive binding of the environment `network` connects through: its bindings
+/// socket as plain TCP (the proxy recognises PostgreSQL there, opngw ADR-0121 §11).
+fn postgres_service(network: &str) -> String {
+    format!("opngw-postgres-{network}")
 }
 
 /// Whether `name` can be a JavaScript property and binding name.
@@ -558,14 +599,39 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         .iter()
         .map(|(k, v)| format!("(name = {}, text = {})", quote(k), quote(v)))
         .collect();
-    for (name, kind) in &worker.bindings {
+    for (name, described) in &worker.bindings {
+        // `kind`, or `durable_object\t<class>\t<unique key>` and
+        // `postgres\t<database>\t<user>\t<password>` (opngw ADR-0121).
+        let mut fields = described.split('\t');
+        let kind = fields.next().unwrap_or_default();
+        let extra: Vec<&str> = fields.collect();
+        let mut inner = vec![
+            format!(
+                "(name = \"rpc\", service = {})",
+                quote(&bindings_service(&worker.network))
+            ),
+            format!("(name = \"name\", text = {})", quote(name)),
+        ];
+        match (kind, extra.as_slice()) {
+            (OBJECT_KIND, [class, key]) => {
+                inner.push(format!("(name = \"class_name\", text = {})", quote(class)));
+                inner.push(format!("(name = \"unique_key\", text = {})", quote(key)));
+            }
+            ("postgres", [database, user, password]) => inner.push(format!(
+                "(name = \"hyperdrive\", hyperdrive = (designator = {}, database = {}, user = {}, password = {}, scheme = \"postgresql\"))",
+                quote(&postgres_service(&worker.network)),
+                quote(database),
+                quote(user),
+                quote(password)
+            )),
+            _ => {}
+        }
         bindings.push(format!(
-            "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [(name = \"rpc\", service = {}), (name = \"name\", text = {})]))",
+            "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [{}]))",
             quote(name),
             quote(BINDINGS_MODULE),
             quote(kind),
-            quote(&bindings_service(&worker.network)),
-            quote(name)
+            inner.join(", ")
         ));
     }
     for object in &worker.objects {
@@ -647,6 +713,16 @@ pub fn render(host: &Host) -> String {
             quote(&bindings_service(network)),
             quote(&format!("unix:{SOCKETS_DIR}/{socket}"))
         ));
+        let postgres = host.workers.iter().any(|w| {
+            &w.network == network && w.bindings.values().any(|k| k.starts_with("postgres\t"))
+        });
+        if postgres {
+            services.push(format!(
+                "(name = {}, external = (address = {}, tcp = ()))",
+                quote(&postgres_service(network)),
+                quote(&format!("unix:{SOCKETS_DIR}/{socket}"))
+            ));
+        }
     }
     if host.objects {
         services.push(format!(

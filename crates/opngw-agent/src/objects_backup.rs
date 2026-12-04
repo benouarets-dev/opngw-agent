@@ -846,12 +846,15 @@ fn discard_replaced(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The environments with Durable Objects this runner's assignment has: their `objects` volume
-/// subdirectory (`<tenant>/<application>/<environment>`) and a pending restore, if any.
+/// The environments with Durable Objects this runner's assignment has (in workerd or in class
+/// hosts, opngw ADR-0121): their `objects` volume subdirectory
+/// (`<tenant>/<application>/<environment>`) and a pending restore, if any.
 fn object_environments(assignment: &Assignment) -> HashMap<String, Option<Restore>> {
     let mut found = HashMap::new();
     for w in &assignment.workloads {
-        if crate::workerd::described_objects(&w.env).is_empty() {
+        if crate::workerd::described_objects(&w.env).is_empty()
+            && crate::classhosts::namespaces(w).is_empty()
+        {
             continue;
         }
         let subdir = format!("{}/{}/{}", w.tenant, w.application, w.environment);

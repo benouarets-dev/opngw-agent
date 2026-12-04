@@ -26,6 +26,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio", "system-config"] }
 dns-lookup = "4"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"

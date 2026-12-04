@@ -151,6 +151,7 @@ async fn setup_at(address: &str) -> Setup {
             address: "127.0.0.1/8".into(),
             cert_pem: pki.environment.0.clone(),
             key_pem: pki.environment.1.clone(),
+            object_hosts: Vec::new(),
             socket: String::new(),
             bindings: vec![
                 Binding {

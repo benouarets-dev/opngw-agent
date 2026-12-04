@@ -10,6 +10,7 @@
 #[cfg(test)]
 mod e2e;
 mod kv;
+pub(crate) mod objects;
 mod queue;
 mod s3;
 mod service;
@@ -48,6 +49,8 @@ const SQLITE_RESPONSE: usize = 48 << 20;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(40);
 /// Integers beyond this are sent as strings (JavaScript numbers are exact up to 2^53 - 1).
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+/// The binding kind of Durable Object namespaces (opngw ADR-0121).
+pub(crate) const OBJECT_KIND: &str = "durable_object";
 /// Header that carries the error code of a `HEAD` answer (which has no body).
 pub(crate) const ERROR_HEADER: &str = "x-opngw-error";
 
@@ -77,8 +80,9 @@ where
         let caller = Arc::clone(&caller);
         async move { Ok::<_, Infallible>(handle(request, &caller).await) }
     });
+    // Upgrades: WebSockets of Durable Objects (opngw ADR-0121 §7).
     hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-        .serve_connection(TokioIo::new(io), service)
+        .serve_connection_with_upgrades(TokioIo::new(io), service)
         .await
         .map_err(|e| e.to_string())
 }
@@ -109,6 +113,10 @@ impl Failure {
 
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self::new(502, "unavailable", message)
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     pub(crate) fn with_header(mut self, name: &'static str, value: String) -> Self {
@@ -195,6 +203,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "kv" => "kv",
         "queue" => "queue",
         "workflow" => "workflow",
+        "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
     let (name, rest) = rest
@@ -244,6 +253,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "kv" => kv::serve(request, caller, binding, rest.unwrap_or("")).await,
         "queue" => queue::serve(request, caller, binding, rest.unwrap_or("")).await,
         "workflow" => workflow::serve(request, caller, binding, rest.unwrap_or("")).await,
+        OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
 }
@@ -592,10 +602,21 @@ where
 }
 
 /// The client connection with the bytes the proxy already read to route it put back in front.
-struct Prefixed<S> {
+pub(crate) struct Prefixed<S> {
     head: Vec<u8>,
     read: usize,
     inner: S,
+}
+
+impl<S> Prefixed<S> {
+    /// `inner` with `head` (bytes already read from it) in front.
+    pub(crate) const fn new(head: Vec<u8>, inner: S) -> Self {
+        Self {
+            head,
+            read: 0,
+            inner,
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
