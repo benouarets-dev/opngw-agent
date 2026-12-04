@@ -13,6 +13,7 @@ mod bindings_rpc;
 mod bindsync;
 mod browser;
 mod build;
+mod build_output;
 mod classhosts;
 mod container_jobs;
 mod containers;

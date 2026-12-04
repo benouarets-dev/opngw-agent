@@ -161,15 +161,26 @@ fn digest(metadata: &[u8]) -> Option<String> {
 }
 
 impl Builder {
-    /// Runs one build in a fresh working directory below `work`.
-    pub async fn build(&self, job: &Job, work: &Path) -> Outcome {
+    /// Runs one build in a fresh working directory below `work`; its output also goes to
+    /// `output` line by line while it runs (opngw ADR-0102).
+    pub async fn build(
+        &self,
+        job: &Job,
+        work: &Path,
+        output: Option<crate::build_output::Sink>,
+    ) -> Outcome {
         let dir = work.join(format!("build-{}", std::process::id()));
-        let result = self.run(job, &dir).await;
+        let result = self.run(job, &dir, output).await;
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
 
-    async fn run(&self, job: &Job, dir: &Path) -> Outcome {
+    async fn run(
+        &self,
+        job: &Job,
+        dir: &Path,
+        output: Option<crate::build_output::Sink>,
+    ) -> Outcome {
         let fail = |error: String| Outcome {
             digest: None,
             log: String::new(),
@@ -220,7 +231,7 @@ impl Builder {
             Ok(child) => child,
             Err(e) => return fail(format!("cannot start buildctl: {e}")),
         };
-        // BuildKit writes its progress to stderr; keep only the tail.
+        // BuildKit writes its progress to stderr; keep only the tail, pass every line on.
         let stderr = child.stderr.take();
         let mut stdout = child.stdout.take();
         let collect = async move {
@@ -228,6 +239,9 @@ impl Builder {
             if let Some(stderr) = stderr {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(output) = &output {
+                        output.line(format!("{line}\n"));
+                    }
                     log.push_str(&line);
                     log.push('\n');
                     if log.len() > 2 * LOG_TAIL {
@@ -239,6 +253,11 @@ impl Builder {
             if let Some(stdout) = stdout.as_mut() {
                 let mut rest = String::new();
                 let _ = stdout.read_to_string(&mut rest).await;
+                if let Some(output) = &output
+                    && !rest.is_empty()
+                {
+                    output.line(rest.clone());
+                }
                 log.push_str(&rest);
             }
             log

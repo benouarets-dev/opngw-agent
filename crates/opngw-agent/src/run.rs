@@ -666,7 +666,12 @@ async fn take_builds(
                 backoff = Duration::from_secs(1);
                 let mut stream = response.into_inner();
                 while let Ok(Some(job)) = stream.message().await {
-                    let report = build_one(&builder, &work, job).await;
+                    let live = crate::build_output::start(
+                        channel.clone(),
+                        Arc::clone(&token),
+                        job.id.clone(),
+                    );
+                    let report = build_one(&builder, &work, job, live).await;
                     let Ok(request) = authorized(report, &token.read().await) else {
                         return;
                     };
@@ -682,19 +687,28 @@ async fn take_builds(
     }
 }
 
-async fn build_one(builder: &crate::build::Builder, work: &Path, job: BuildJob) -> BuildReport {
+async fn build_one(
+    builder: &crate::build::Builder,
+    work: &Path,
+    job: BuildJob,
+    live: Option<(crate::build_output::Sink, crate::build_output::Live)>,
+) -> BuildReport {
     tracing::info!(build = job.id, image = job.image, "building");
     let spec = crate::build::Job {
         repository: job.repository,
         reference: job.reference,
         context: job.context,
         dockerfile: job.dockerfile,
-        dockerfile_text: String::new(),
+        dockerfile_text: job.dockerfile_text,
         args: job.args.into_iter().collect(),
         image: job.image,
         git_token: Some(job.git_token).filter(|t| !t.is_empty()),
     };
-    let outcome = builder.build(&spec, work).await;
+    let (sink, live) = live.unzip();
+    let outcome = builder.build(&spec, work, sink).await;
+    if let Some(live) = live {
+        live.finish().await;
+    }
     if let Some(error) = &outcome.error {
         tracing::warn!(build = job.id, error, "build failed");
     }
