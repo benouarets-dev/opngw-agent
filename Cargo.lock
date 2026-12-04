@@ -1409,7 +1409,7 @@ dependencies = [
  "opngw-core",
  "opngw-database",
  "opngw-proto",
- "opngw-storage",
+ "opngw-storage 0.1.1",
  "prost",
  "rcgen",
  "ring",
@@ -1459,7 +1459,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "opngw-storage",
+ "opngw-storage 0.1.0",
  "ring",
  "rusqlite",
  "serde",
@@ -1488,6 +1488,29 @@ dependencies = [
 name = "opngw-storage"
 version = "0.1.0"
 source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.1.0#d669f65106c6ec2a24c70c0dbd36d92fd178f857"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "md-5",
+ "ring",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "opngw-storage"
+version = "0.1.1"
+source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.1.1#67bb1c1261c860e87a5397b3516ff82b0f9fc8c8"
 dependencies = [
  "axum",
  "base64 0.22.1",
