@@ -35,6 +35,8 @@ const USER: u32 = 65534;
 /// A class host that did not register its classes is asked again this often.
 const PROBE: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A failed restore is tried again after this (as in workerd's object hosts).
+const RESTORE_RETRY: Duration = Duration::from_mins(1);
 
 /// The class hosts' addresses in their environments' networks, by `<application>/<environment>`;
 /// the bindings sync writes them for the proxy.
@@ -181,6 +183,15 @@ pub struct ClassHosts {
     token: Arc<RwLock<String>>,
     /// By container id.
     known: HashMap<String, Known>,
+    /// The backups' channel (bucket), the `objects` volume's lock and where restore outcomes go
+    /// (opngw ADR-0092).
+    backups: Option<(
+        Channel,
+        crate::objects_backup::Lock,
+        Arc<crate::objects_backup::RestoreReports>,
+    )>,
+    /// Restores that failed, by id, and when (tried again after a minute).
+    restore_failed: HashMap<String, (Instant, String)>,
 }
 
 impl ClassHosts {
@@ -203,7 +214,56 @@ impl ClassHosts {
             control,
             token,
             known: HashMap::new(),
+            backups: None,
+            restore_failed: HashMap::new(),
         }
+    }
+
+    /// Restores Durable Objects before a class host starts, as workerd's object hosts do (opngw
+    /// ADR-0092), and reports the outcomes to `reports`.
+    #[must_use]
+    pub fn with_backups(
+        mut self,
+        channel: Channel,
+        lock: crate::objects_backup::Lock,
+        reports: Arc<crate::objects_backup::RestoreReports>,
+    ) -> Self {
+        self.backups = Some((channel, lock, reports));
+        self
+    }
+
+    /// Stops the class hosts of other versions and of workloads no longer assigned: before
+    /// workerd's object hosts start (a restore of the environment may follow) and before a new
+    /// one starts (one instance per object, opngw ADR-0121 §3).
+    pub async fn stop_outdated(&mut self, workloads: &[Workload]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Ok(listed) = self.docker.labeled(LABEL).await else {
+            return errors;
+        };
+        let mut kept = std::collections::BTreeSet::new();
+        for container in listed {
+            let workload = container.labels.get(WORKLOAD).cloned().unwrap_or_default();
+            let fingerprint = container
+                .labels
+                .get(FINGERPRINT)
+                .cloned()
+                .unwrap_or_default();
+            let wanted = workloads.iter().any(|w| {
+                w.id == workload
+                    && w.port.is_some()
+                    && w.fingerprint() == fingerprint
+                    && !namespaces(w).is_empty()
+            });
+            if wanted && kept.insert(workload.clone()) {
+                continue;
+            }
+            tracing::info!(workload, "stopping a class host");
+            if let Err(error) = self.docker.remove(&container.id).await {
+                errors.push(format!("{workload}: {error}"));
+            }
+            self.known.remove(&container.id);
+        }
+        errors
     }
 
     /// Brings the class hosts in line with the container workloads of the assignment (isolates
@@ -220,33 +280,15 @@ impl ClassHosts {
             .map(|w| (w, namespaces(w)))
             .filter(|(_, n)| !n.is_empty())
             .collect();
+        errors.extend(self.stop_outdated(workloads).await);
         let listed = match self.docker.labeled(LABEL).await {
             Ok(listed) => listed,
             Err(error) => return (Vec::new(), vec![error]),
         };
-        // Stop first: a host of another version or of a workload no longer here goes before a
-        // new one starts (one instance per object, opngw ADR-0121 §3).
-        let mut current: HashMap<String, crate::docker::HostContainer> = HashMap::new();
-        for container in listed {
-            let workload = container.labels.get(WORKLOAD).cloned().unwrap_or_default();
-            let fingerprint = container
-                .labels
-                .get(FINGERPRINT)
-                .cloned()
-                .unwrap_or_default();
-            let wanted = desired
-                .iter()
-                .any(|(w, _)| w.id == workload && w.fingerprint() == fingerprint);
-            if wanted && !current.contains_key(&workload) {
-                current.insert(workload, container);
-            } else {
-                tracing::info!(workload, "stopping a class host");
-                if let Err(error) = self.docker.remove(&container.id).await {
-                    errors.push(format!("{workload}: {error}"));
-                }
-                self.known.remove(&container.id);
-            }
-        }
+        let current: HashMap<String, crate::docker::HostContainer> = listed
+            .into_iter()
+            .filter_map(|c| Some((c.labels.get(WORKLOAD)?.clone(), c)))
+            .collect();
         let mut reports = Vec::new();
         let mut addresses: BTreeMap<String, Vec<ObjectHost>> = BTreeMap::new();
         for (workload, namespaces) in &desired {
@@ -415,6 +457,9 @@ impl ClassHosts {
             .ok_or("this runner keeps no Durable Objects (--objects-volume)")?;
         let dir = objects.local.join(subdir(workload));
         environment_dir(&dir)?;
+        if let Some(restore) = crate::objects_backup::requested(&workload.env) {
+            self.restore(&dir, &subdir(workload), &restore).await?;
+        }
         for namespace in namespaces {
             crate::objects_backup::namespace_dir(&dir.join(&namespace.unique_key))?;
         }
@@ -463,6 +508,65 @@ impl ClassHosts {
         );
         tracing::info!(workload = workload.id, "class host started");
         Ok(())
+    }
+}
+
+impl ClassHosts {
+    /// Puts a backup in place of the environment's objects once per restore (the class host is
+    /// stopped; workerd's object host of the same environment may have done it already).
+    async fn restore(
+        &mut self,
+        dir: &std::path::Path,
+        subdir: &str,
+        restore: &crate::objects_backup::Restore,
+    ) -> Result<(), String> {
+        if !crate::objects_backup::pending(dir, restore) {
+            return Ok(());
+        }
+        if let Some((at, error)) = self.restore_failed.get(&restore.id)
+            && at.elapsed() < RESTORE_RETRY
+        {
+            return Err(error.clone());
+        }
+        let (channel, lock, reports) = self
+            .backups
+            .clone()
+            .ok_or("this runner restores no Durable Objects")?;
+        let result = async {
+            let bucket = crate::pgbackup::target(&channel, &self.token)
+                .await
+                .ok_or("restore of Durable Objects: the control plane gave no backup bucket")?;
+            let _guard = lock.lock().await;
+            crate::objects_backup::restore(
+                bucket.as_ref(),
+                (dir, &crate::objects_backup::prefix(subdir)),
+                restore,
+            )
+            .await
+            .map_err(|e| format!("restore of Durable Objects: {e}"))
+        }
+        .await;
+        match &result {
+            Ok(files) => {
+                tracing::info!(
+                    environment = subdir,
+                    backup = restore.backup,
+                    files,
+                    "Durable Objects restored"
+                );
+                self.restore_failed.remove(&restore.id);
+            }
+            Err(error) => {
+                self.restore_failed
+                    .insert(restore.id.clone(), (Instant::now(), error.clone()));
+            }
+        }
+        reports.push(crate::objects_backup::ObjectRestoreReport::new(
+            subdir,
+            &restore.id,
+            result.clone(),
+        ));
+        result.map(drop)
     }
 }
 

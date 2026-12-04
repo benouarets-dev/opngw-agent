@@ -287,6 +287,11 @@ pub async fn run(options: Options) -> Result<(), String> {
     let client = RunnerClient::new(channel.clone());
     let class_objects = options.isolates.objects.clone();
     let class_auth = auth.clone();
+    let (runner_channel, class_lock, class_restores) = (
+        channel.clone(),
+        Arc::clone(&objects_lock),
+        Arc::clone(&restores),
+    );
     let hosts = crate::isolates::Hosts::new(
         options.isolates,
         Docker::new(&options.docker_socket),
@@ -326,6 +331,11 @@ pub async fn run(options: Options) -> Result<(), String> {
             class_auth,
             client.clone(),
             Arc::clone(&token),
+        )
+        .with_backups(
+            runner_channel.clone(),
+            Arc::clone(&class_lock),
+            Arc::clone(&class_restores),
         ),
     };
     // The last report sent and when: while containers start, the runner reconciles every
@@ -869,6 +879,9 @@ impl Runner {
         }
         self.remove_unused_networks(&assignment.workloads).await;
         let mut containers = self.report(&assignment.workloads, failed).await;
+        // Outdated class hosts stop before workerd's object hosts start: a restore of their
+        // environment may come with the new version (opngw ADR-0121).
+        errors.extend(self.classes.stop_outdated(&assignment.workloads).await);
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
         let mut object_hosts = workerd_object_hosts(&desired, &hosted);
         containers.extend(hosted);
