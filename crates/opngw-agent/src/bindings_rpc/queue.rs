@@ -181,6 +181,7 @@ async fn send(
         })],
     )
     .await?;
+    crate::queue_signal::sent(&caller.env.id, &binding.name);
     Ok(json_response(200, &json!({ "ids": ids })))
 }
 

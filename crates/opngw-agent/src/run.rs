@@ -216,6 +216,12 @@ pub async fn run(options: Options) -> Result<(), String> {
     let (bound_tx, bound) = watch::channel(BTreeSet::new());
     let networks_created = Arc::new(tokio::sync::Notify::new());
     if let Some(proxy) = options.bindings.clone() {
+        // Queue sends of the proxy reach the control plane's dispatcher at once (ADR-0090).
+        tokio::spawn(crate::queue_signal::run(
+            proxy.dir.clone(),
+            channel.clone(),
+            Arc::clone(&token),
+        ));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),
