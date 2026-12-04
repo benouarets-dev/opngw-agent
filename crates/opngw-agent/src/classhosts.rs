@@ -4,10 +4,18 @@
 //! two at once: a new version stops the old one before it starts. The bindings proxy delivers the
 //! objects' events to it (`bindings_rpc::objects`), so the runner tells the proxy where it is, and
 //! the control plane how it is doing (`RunnerReport.object_hosts`).
+//!
+//! While its environment sleeps (opngw ADR-0085) the component's workload stays assigned,
+//! `asleep`: no replica runs, and the class host runs only while it is needed. It stops after
+//! the idle time without activity (the environment fell asleep, it started, the proxy delivered
+//! an event) and starts again before an alarm of its objects is due or when the proxy asks for
+//! it (an event for one of its objects, over a datagram socket in the proxy's directory), as
+//! workerd's object hosts do (opngw ADR-0121 §2).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -33,10 +41,24 @@ pub const OBJECTS_DIR: &str = "/var/lib/opngw-objects";
 /// User and group of a class host, as of workerd (opngw ADR-0092's guarded directories).
 const USER: u32 = 65534;
 /// A class host that did not register its classes is asked again this often.
-const PROBE: Duration = Duration::from_secs(2);
+const PROBE: Duration = Duration::from_millis(500);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A failed restore is tried again after this (as in workerd's object hosts).
 const RESTORE_RETRY: Duration = Duration::from_mins(1);
+/// A stopped class host of a sleeping environment starts this long before an alarm is due: the
+/// cold start of its runtime and a pass of the runner (opngw ADR-0121 §8).
+const ALARM_LEAD: Duration = Duration::from_secs(15);
+/// A class host of a sleeping environment runs at least this long after it started or was asked
+/// for, whatever the idle time.
+const MIN_AWAKE: Duration = Duration::from_secs(10);
+/// The runner passes at its fast pace while a class host started this recently and has not
+/// registered its classes.
+const STARTUP: Duration = Duration::from_mins(1);
+/// The socket in the bindings proxy's directory on which it asks for class hosts.
+pub(crate) const WAKE_SOCKET: &str = "object-wake.sock";
+/// The proxy tells the runner of events for a running class host of a sleeping environment at
+/// most this often (each one is activity that keeps it).
+const ACTIVITY_EVERY: Duration = Duration::from_secs(5);
 
 /// The class hosts' addresses in their environments' networks, by `<application>/<environment>`;
 /// the bindings sync writes them for the proxy.
@@ -49,6 +71,141 @@ pub static ADDRESSES: LazyLock<watch::Sender<BTreeMap<String, Vec<ObjectHost>>>>
 pub static INSTANCES: LazyLock<
     watch::Sender<BTreeMap<String, Vec<crate::bindings::PostgresInstance>>>,
 > = LazyLock::new(|| watch::channel(BTreeMap::new()).0);
+
+/// The proxy's directory (its configuration file's), set once when it starts.
+static PROXY_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The proxy's last activity datagram per class host, `<application>/<environment>/<component>`.
+static TOLD: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+/// The runner's side: the proxy's requests not taken by a pass yet, and when they came.
+static WAKES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+/// Notified when the proxy asks for a class host: the runner passes at once.
+pub static WOKEN: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Remembers the proxy's directory (the configuration file's).
+pub(crate) fn set_dir(dir: &Path) {
+    let _ = PROXY_DIR.set(dir.to_path_buf());
+}
+
+/// The proxy's side: an event for an object of `component`'s class host in `environment`
+/// (`<application>/<environment>`), whose environment sleeps. A stopped host (`running` false) is
+/// asked for every time; a running one's activity at most every [`ACTIVITY_EVERY`]. Never
+/// blocks and never fails: a lost datagram costs the event (it waits, then fails) or an early
+/// stop, never data.
+pub(crate) fn wake(environment: &str, component: &str, running: bool) {
+    let Some(dir) = PROXY_DIR.get() else {
+        return;
+    };
+    let key = format!("{environment}/{component}");
+    if running {
+        let mut told = TOLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if told
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < ACTIVITY_EVERY)
+        {
+            return;
+        }
+        told.insert(key, Instant::now());
+    }
+    let datagram = json!({ "environment": environment, "component": component }).to_string();
+    if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+        let _ = socket.set_nonblocking(true);
+        let _ = socket.send_to(datagram.as_bytes(), dir.join(WAKE_SOCKET));
+    }
+}
+
+/// `<application>/<environment>/<component>` of a datagram of [`wake`].
+fn wake_key(datagram: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(datagram).ok()?;
+    let (application, environment) = value["environment"].as_str()?.split_once('/')?;
+    let component = value["component"].as_str()?;
+    [application, environment, component]
+        .iter()
+        .all(|part| !part.is_empty() && !part.contains('/'))
+        .then(|| format!("{application}/{environment}/{component}"))
+}
+
+/// The runner's side: takes the proxy's requests on `<dir>/object-wake.sock` for the next pass
+/// and wakes the runner; runs until the process ends.
+pub async fn receive_wakes(dir: PathBuf) {
+    let path = dir.join(WAKE_SOCKET);
+    let _ = std::fs::remove_file(&path);
+    let socket = match tokio::net::UnixDatagram::bind(&path) {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::warn!(socket = %path.display(), %error, "class hosts of sleeping environments start only for alarms");
+            return;
+        }
+    };
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let Ok(n) = socket.recv(&mut buffer).await else {
+            continue;
+        };
+        if let Some(key) = wake_key(&buffer[..n]) {
+            WAKES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, Instant::now());
+            WOKEN.notify_one();
+        }
+    }
+}
+
+/// The requests that came since the last pass.
+fn take_wakes() -> HashMap<String, Instant> {
+    std::mem::take(
+        &mut *WAKES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Strips `asleep` from the container workloads of an assignment's JSON (the pinned
+/// `opngw-core` does not know it on containers): the ids of those that sleep, whose class hosts
+/// run only while needed (opngw ADR-0121 §2). Isolates keep theirs for
+/// [`crate::workerd::split_assignment`].
+///
+/// # Errors
+///
+/// The JSON is not an assignment, or an `asleep` is not a boolean.
+pub fn split_asleep(bytes: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>), String> {
+    let mut value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut asleep = BTreeSet::new();
+    let mut changed = false;
+    if let Some(workloads) = value.get_mut("workloads").and_then(Value::as_array_mut) {
+        for workload in workloads {
+            let Some(object) = workload.as_object_mut() else {
+                continue;
+            };
+            if object.contains_key("isolate") {
+                continue;
+            }
+            let Some(flag) = object.remove("asleep") else {
+                continue;
+            };
+            changed = true;
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match flag {
+                Value::Bool(true) => {
+                    asleep.insert(id);
+                }
+                Value::Bool(false) => {}
+                _ => return Err(format!("workload {id}: asleep is not a boolean")),
+            }
+        }
+    }
+    if !changed {
+        return Ok((bytes.to_vec(), asleep));
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    Ok((bytes, asleep))
+}
 
 /// `opngw.runner.v1.ObjectHostReport`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -177,6 +334,8 @@ struct Known {
     registry: Option<Registry>,
     probed: Option<Instant>,
     message: String,
+    /// When this runner started it (its cold start is logged once it registered its classes).
+    created: Option<Instant>,
 }
 
 /// The runner's class hosts.
@@ -199,6 +358,12 @@ pub struct ClassHosts {
     )>,
     /// Restores that failed, by id, and when (tried again after a minute).
     restore_failed: HashMap<String, (Instant, String)>,
+    /// How long a class host of a sleeping environment runs after its last activity.
+    idle: Duration,
+    /// The last activity of the class hosts of sleeping environments, by workload id.
+    active: HashMap<String, Instant>,
+    /// What the SDKs of stopped class hosts registered, by workload id (reported while asleep).
+    slept: HashMap<String, Registry>,
 }
 
 impl ClassHosts {
@@ -223,7 +388,26 @@ impl ClassHosts {
             known: HashMap::new(),
             backups: None,
             restore_failed: HashMap::new(),
+            idle: Duration::from_mins(30),
+            active: HashMap::new(),
+            slept: HashMap::new(),
         }
+    }
+
+    /// How long a class host of a sleeping environment runs after its last activity.
+    #[must_use]
+    pub fn with_idle(mut self, idle: Duration) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    /// Whether a class host started recently and has not registered its classes yet: the runner
+    /// passes at its fast pace meanwhile, so it is reachable as soon as it answers.
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.known
+            .values()
+            .any(|k| k.registry.is_none() && k.created.is_some_and(|at| at.elapsed() < STARTUP))
     }
 
     /// Restores Durable Objects before a class host starts, as workerd's object hosts do (opngw
@@ -274,11 +458,12 @@ impl ClassHosts {
     }
 
     /// Brings the class hosts in line with the container workloads of the assignment (isolates
-    /// are not among them); returns
-    /// their reports and the errors of this pass.
+    /// are not among them; `asleep` are those of sleeping environments); returns their reports
+    /// and the errors of this pass.
     pub async fn reconcile(
         &mut self,
         workloads: &[Workload],
+        asleep: &BTreeSet<String>,
     ) -> (Vec<ObjectHostReport>, Vec<String>) {
         let mut errors = Vec::new();
         let desired: Vec<(&Workload, Vec<Namespace>)> = workloads
@@ -298,8 +483,21 @@ impl ClassHosts {
             .collect();
         let mut reports = Vec::new();
         let mut addresses: BTreeMap<String, Vec<ObjectHost>> = BTreeMap::new();
+        let wakes = take_wakes();
+        self.active
+            .retain(|id, _| asleep.contains(id) && desired.iter().any(|(w, _)| &w.id == id));
+        self.slept
+            .retain(|id, _| desired.iter().any(|(w, _)| &w.id == id));
         for (workload, namespaces) in &desired {
             let classes: Vec<String> = namespaces.iter().map(|n| n.class_name.clone()).collect();
+            let env_key = format!("{}/{}", workload.application, workload.environment);
+            let sleeping = asleep.contains(&workload.id);
+            // Not ready yet (starting, or asleep): the proxy holds events for it meanwhile.
+            let pending = ObjectHost {
+                component: workload.component.clone(),
+                address: String::new(),
+                asleep: sleeping,
+            };
             let mut report = ObjectHostReport {
                 application: workload.application.clone(),
                 environment: workload.environment.clone(),
@@ -309,10 +507,46 @@ impl ClassHosts {
                 classes: classes.clone(),
                 ..ObjectHostReport::default()
             };
+            if sleeping {
+                let woken = wakes
+                    .get(&format!("{env_key}/{}", workload.component))
+                    .copied();
+                let existing = current.get(&workload.id);
+                if !self.wanted_asleep(workload, namespaces, existing.is_some(), woken) {
+                    if let Some(container) = existing {
+                        tracing::info!(
+                            workload = workload.id,
+                            "class host idle while its environment sleeps; stopping it"
+                        );
+                        if let Err(error) = self.docker.remove(&container.id).await {
+                            errors.push(format!("{}: {error}", workload.id));
+                        }
+                        if let Some(registry) = self
+                            .known
+                            .remove(&container.id)
+                            .and_then(|known| known.registry)
+                        {
+                            self.slept.insert(workload.id.clone(), registry);
+                        }
+                    }
+                    report.state = "asleep".into();
+                    if let Some(registry) = self.slept.get(&workload.id) {
+                        report.language.clone_from(&registry.language);
+                        report.sdk_version.clone_from(&registry.version);
+                        report.classes.clone_from(&registry.classes);
+                    }
+                    addresses.entry(env_key).or_default().push(pending);
+                    reports.push(report);
+                    continue;
+                }
+            } else {
+                self.active.remove(&workload.id);
+            }
             let container = match current.get(&workload.id) {
                 Some(container) => container.clone(),
                 None => match self.create(workload, namespaces).await {
                     Ok(()) => {
+                        addresses.entry(env_key).or_default().push(pending);
                         reports.push(report);
                         continue;
                     }
@@ -331,19 +565,21 @@ impl ClassHosts {
                     report.state = "failed".into();
                     report.message = "the class host stopped; it is started again".into();
                     let _ = self.docker.start(&container.id).await;
+                } else {
+                    addresses.entry(env_key).or_default().push(pending);
                 }
                 reports.push(report);
                 continue;
             }
             self.probe(workload, &container).await;
-            if let Some(host) = self
+            if let Some(mut host) = self
                 .running(workload, &container, &classes, &mut report)
                 .await
             {
-                addresses
-                    .entry(format!("{}/{}", workload.application, workload.environment))
-                    .or_default()
-                    .push(host);
+                host.asleep = sleeping;
+                addresses.entry(env_key).or_default().push(host);
+            } else if report.state == "starting" {
+                addresses.entry(env_key).or_default().push(pending);
             }
             reports.push(report);
         }
@@ -393,7 +629,66 @@ impl ClassHosts {
         Some(ObjectHost {
             component: workload.component.clone(),
             address: self.address(workload, container).await?,
+            asleep: false,
         })
+    }
+
+    /// Whether the class host of a sleeping environment runs now: the proxy asked for it in
+    /// this pass, an alarm of its objects is due soon, or it runs and its last activity (the
+    /// environment fell asleep, it started, the proxy's last event) is younger than the idle time.
+    fn wanted_asleep(
+        &mut self,
+        workload: &Workload,
+        namespaces: &[Namespace],
+        running: bool,
+        woken: Option<Instant>,
+    ) -> bool {
+        let alarm = self.next_alarm(workload, namespaces);
+        let last = self
+            .active
+            .entry(workload.id.clone())
+            .or_insert_with(Instant::now);
+        if let Some(at) = woken
+            && at > *last
+        {
+            *last = at;
+        }
+        let wanted = woken.is_some()
+            || alarm.is_some_and(|at| {
+                let until = at
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO);
+                until
+                    <= if running {
+                        self.idle.max(ALARM_LEAD)
+                    } else {
+                        ALARM_LEAD
+                    }
+            })
+            || (running && last.elapsed() < self.idle.max(MIN_AWAKE));
+        if wanted && !running {
+            // Starting counts as activity: it runs at least MIN_AWAKE (or the idle time).
+            *last = Instant::now();
+            tracing::info!(
+                workload = workload.id,
+                reason = if woken.is_some() { "event" } else { "alarm" },
+                "starting the class host of a sleeping environment"
+            );
+        }
+        wanted
+    }
+
+    /// The earliest alarm of a class host's namespaces (`<unique key>/metadata.sqlite`, as
+    /// workerd keeps them, opngw ADR-0121 §5).
+    fn next_alarm(&self, workload: &Workload, namespaces: &[Namespace]) -> Option<SystemTime> {
+        let objects = self.objects.as_ref()?;
+        let dir = objects.local.join(subdir(workload));
+        namespaces
+            .iter()
+            .filter_map(|n| {
+                crate::isolates::earliest_alarm(&dir.join(&n.unique_key).join("metadata.sqlite"))
+            })
+            .min()
     }
 
     /// Where the environments' own PostgreSQL instances are, for the proxy (their databases from
@@ -499,10 +794,14 @@ impl ClassHosts {
         let address = format!("{}:{port}", self.publish);
         match registry(&address, &known.token).await {
             Ok(registry) => {
+                let cold_start_ms = known
+                    .created
+                    .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                 tracing::info!(
                     workload = workload.id,
                     language = registry.language,
                     classes = registry.classes.join(","),
+                    cold_start_ms,
                     "class host ready"
                 );
                 known.registry = Some(registry);
@@ -572,6 +871,7 @@ impl ClassHosts {
                     .get("OPNGW_INVOCATION_TOKEN")
                     .cloned()
                     .unwrap_or_default(),
+                created: Some(Instant::now()),
                 ..Known::default()
             },
         );
@@ -804,6 +1104,43 @@ mod tests {
                 ("OPNGW_INVOCATION_TOKEN".to_owned(), "forged".to_owned()),
             ]),
             ..Workload::default()
+        }
+    }
+
+    /// Sleeping containers lose `asleep` before the pinned core parses them (it denies unknown
+    /// fields); isolates keep theirs for `workerd::split_assignment` (opngw ADR-0121 §2).
+    #[test]
+    fn sleeping_containers_are_taken_out_of_the_assignment() {
+        let bytes = br#"{"version":3,"workloads":[{"id":"a","asleep":true},{"id":"b","asleep":false},{"id":"c"},{"id":"d","isolate":{},"asleep":true}]}"#;
+        let (rest, asleep) = split_asleep(bytes).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(asleep.into_iter().collect::<Vec<_>>(), ["a"]);
+        let value: Value = serde_json::from_slice(&rest).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            value["workloads"],
+            json!([{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d","isolate":{},"asleep":true}])
+        );
+        let untouched = br#"{"version":1,"workloads":[{"id":"c"}]}"#;
+        assert_eq!(
+            split_asleep(untouched).map(|(b, _)| b),
+            Ok(untouched.to_vec())
+        );
+        assert!(split_asleep(br#"{"workloads":[{"id":"x","asleep":1}]}"#).is_err());
+    }
+
+    /// The proxy's wake datagrams name one class host; anything else is dropped.
+    #[test]
+    fn wake_datagrams_name_a_class_host() {
+        assert_eq!(
+            wake_key(br#"{"environment":"app/production","component":"api"}"#).as_deref(),
+            Some("app/production/api")
+        );
+        for bad in [
+            &br#"{"environment":"app","component":"api"}"#[..],
+            br#"{"environment":"app/production","component":""}"#,
+            br#"{"environment":"a/b/c","component":"api"}"#,
+            b"not json",
+        ] {
+            assert_eq!(wake_key(bad), None);
         }
     }
 

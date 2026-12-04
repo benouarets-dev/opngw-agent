@@ -145,8 +145,22 @@ async fn class_host(seen: Arc<Seen>, proxy: Arc<std::sync::OnceLock<SocketAddr>>
 /// The proxy's RPC endpoint for environment `app1/production`, whose namespace `counters` lives in
 /// the class host at `host`.
 async fn proxy(host: SocketAddr, environment: &str) -> SocketAddr {
+    proxy_with(
+        ObjectHost {
+            component: "api".into(),
+            address: host.to_string(),
+            asleep: false,
+        },
+        environment,
+    )
+    .await
+}
+
+/// The configuration of environment `app1/<environment>` whose namespace `counters` lives in
+/// `host`.
+fn config(host: ObjectHost, environment: &str) -> Config {
     let pki = crate::testing::pki();
-    let config = Config {
+    Config {
         gateway: "127.0.0.1:9".into(),
         ca_pem: pki.ca_pem.clone(),
         environments: vec![Environment {
@@ -156,10 +170,7 @@ async fn proxy(host: SocketAddr, environment: &str) -> SocketAddr {
             cert_pem: pki.environment.0.clone(),
             key_pem: pki.environment.1.clone(),
             socket: String::new(),
-            object_hosts: vec![ObjectHost {
-                component: "api".into(),
-                address: host.to_string(),
-            }],
+            object_hosts: vec![host],
             postgres_instances: Vec::new(),
             bindings: vec![Binding {
                 name: "counters".into(),
@@ -173,19 +184,26 @@ async fn proxy(host: SocketAddr, environment: &str) -> SocketAddr {
                 ..Binding::default()
             }],
         }],
-    };
-    let state = crate::bindings::build(&config).unwrap_or_else(|e| fail(e));
+    }
+}
+
+/// The served environment of a configuration, as the proxy's reload passes it on.
+fn served(config: &Config) -> (String, Arc<Served>) {
+    let state = crate::bindings::build(config).unwrap_or_else(|e| fail(e));
     let env = state
         .by_address
         .values()
         .next()
         .cloned()
         .unwrap_or_else(|| fail("no environment"));
+    (state.gateway.clone(), env)
+}
+
+/// The proxy's RPC endpoint for environment `app1/<environment>` with `host`.
+async fn proxy_with(host: ObjectHost, environment: &str) -> SocketAddr {
+    let (gateway, env) = served(&config(host, environment));
     hosts_changed(std::slice::from_ref(&env));
-    let caller = Arc::new(Caller {
-        gateway: state.gateway.clone(),
-        env,
-    });
+    let caller = Arc::new(Caller { gateway, env });
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| fail(e));
@@ -532,4 +550,61 @@ async fn websockets_to_isolate_classes_pass_the_gateways() {
         .await
         .unwrap_or_else(|e| fail(e));
     assert_eq!(echoed.and_then(Result::ok), Some(Message::text("js:hi")));
+}
+
+/// A class host of a sleeping environment (opngw ADR-0121 §2): an event for a stopped one asks the
+/// runner for it over the wake socket and waits until it runs; events for a running one are its
+/// activity.
+#[tokio::test]
+async fn sleeping_class_hosts_are_asked_for_and_awaited() {
+    let _serial = SERIAL.lock().await;
+    let dir = std::env::temp_dir().join(format!("opngw-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(e));
+    crate::classhosts::set_dir(&dir);
+    let socket = tokio::net::UnixDatagram::bind(dir.join(crate::classhosts::WAKE_SOCKET))
+        .unwrap_or_else(|e| fail(e));
+    let seen = Arc::new(Seen::default());
+    let proxy_address = Arc::new(std::sync::OnceLock::new());
+    let host = class_host(Arc::clone(&seen), Arc::clone(&proxy_address)).await;
+    let asleep = |address: String| ObjectHost {
+        component: "api".into(),
+        address,
+        asleep: true,
+    };
+    let address = proxy_with(asleep(String::new()), "sleeping").await;
+    let _ = proxy_address.set(address);
+    let lobby = id_from_name(KEY, "lobby");
+    let call = tokio::spawn(send(address, rpc_request(&lobby, "increment", None)));
+    let mut buffer = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+        .await
+        .unwrap_or_else(|e| fail(e))
+        .unwrap_or_else(|e| fail(e));
+    let asked: Value = serde_json::from_slice(&buffer[..n]).unwrap_or_else(|e| fail(e));
+    assert_eq!(
+        asked,
+        json!({ "environment": "app1/sleeping", "component": "api" })
+    );
+    assert!(!call.is_finished(), "the event waits for the class host");
+    // The runner started it: the event is delivered.
+    let (_, env) = served(&config(asleep(host.to_string()), "sleeping"));
+    hosts_changed(std::slice::from_ref(&env));
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap_or_else(|e| fail(e))
+        .unwrap_or_else(|e| fail(e));
+    assert_eq!(
+        (status, &body[..]),
+        (StatusCode::OK, &br#"{"result":2}"#[..])
+    );
+    // An event for the running host of the sleeping environment is its activity.
+    let (status, _, _) = send(address, rpc_request(&lobby, "increment", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+        .await
+        .unwrap_or_else(|e| fail(e))
+        .unwrap_or_else(|e| fail(e));
+    assert!(std::str::from_utf8(&buffer[..n]).is_ok_and(|t| t.contains("app1/sleeping")));
+    let _ = std::fs::remove_dir_all(&dir);
 }

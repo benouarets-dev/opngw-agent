@@ -62,6 +62,11 @@ const ALARM_UNREACHABLE_TRIES: u32 = 120;
 /// A new class host's alarm list is asked for this often until it answers.
 const ALARMS_RETRY: Duration = Duration::from_secs(2);
 const ALARMS_TRIES: u32 = 60;
+/// How long an event waits for a class host that starts, or sleeps and is asked for (the cold
+/// start of its runtime, opngw ADR-0121 §2).
+const HOST_WAIT: Duration = Duration::from_secs(30);
+/// A sleeping class host is asked for again this often while an event waits.
+const WAKE_AGAIN: Duration = Duration::from_secs(2);
 
 /// Objects with queued events, held sockets or alarms, by `<environment>|<unique key>|<id>`.
 static OBJECTS: LazyLock<Mutex<HashMap<String, Arc<Slot>>>> = LazyLock::new(Default::default);
@@ -223,7 +228,7 @@ pub(super) async fn serve(
     match (call, binding.runtime.as_str()) {
         ("fetch" | "rpc", "isolate") => isolate(request, caller, binding, id, call, tail).await,
         ("fetch" | "rpc", _) => {
-            let target = container(caller, binding, id)?;
+            let target = container(caller, binding, id).await?;
             if call == "fetch" {
                 fetch(request, &target, tail).await
             } else if request.method() == Method::POST && !tail.is_empty() && !tail.contains('/') {
@@ -241,19 +246,10 @@ pub(super) async fn serve(
 }
 
 /// The class host of a container namespace.
-fn container(caller: &Caller, binding: &Binding, id: &str) -> Result<Target, Failure> {
-    let address = caller
-        .env
-        .object_hosts
-        .iter()
-        .find(|h| h.component == binding.component)
-        .map(|h| h.address.clone())
-        .ok_or_else(|| {
-            Failure::unavailable(format!(
-                "the class host of {} is not running",
-                binding.component
-            ))
-        })?;
+async fn container(caller: &Caller, binding: &Binding, id: &str) -> Result<Target, Failure> {
+    let address = awake_address(&caller.env, &binding.component)
+        .await
+        .map_err(Failure::unavailable)?;
     Ok(Target {
         env: caller.env.id.clone(),
         binding: binding.name.clone(),
@@ -262,6 +258,66 @@ fn container(caller: &Caller, binding: &Binding, id: &str) -> Result<Target, Fai
         id: id.to_owned(),
         address,
         token: binding.token.clone(),
+    })
+}
+
+/// The address of `component`'s class host in `env`, as last configured: at once when it runs;
+/// when it starts or sleeps, once it runs (the runner is asked for a sleeping one), within
+/// [`HOST_WAIT`]. Events for a running class host of a sleeping environment are its activity.
+async fn awake_address(env: &Arc<Served>, component: &str) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + HOST_WAIT;
+    let mut asked: Option<std::time::Instant> = None;
+    loop {
+        let host = {
+            let hosts = lock(&HOSTS);
+            let served = hosts.1.get(&env.id).unwrap_or(env);
+            served
+                .object_hosts
+                .iter()
+                .find(|h| h.component == component)
+                .cloned()
+        };
+        let Some(host) = host else {
+            return Err(format!("the class host of {component} is not running"));
+        };
+        if !host.address.is_empty() {
+            if host.asleep {
+                crate::classhosts::wake(&env.id, component, true);
+            }
+            return Ok(host.address);
+        }
+        if host.asleep && asked.is_none_or(|at| at.elapsed() >= WAKE_AGAIN) {
+            crate::classhosts::wake(&env.id, component, false);
+            asked = Some(std::time::Instant::now());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the class host of {component} did not start within {} s",
+                HOST_WAIT.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The target with its class host awake (started for the event if it slept), as
+/// [`awake_address`] finds it; `None` if the environment or its class host is gone.
+async fn awake_target(target: &Target) -> Option<Target> {
+    let (env, binding) = {
+        let hosts = lock(&HOSTS);
+        let env = Arc::clone(hosts.1.get(&target.env)?);
+        let binding = env
+            .bindings
+            .iter()
+            .find(|b| b.unique_key == target.unique_key)?
+            .clone();
+        (env, binding)
+    };
+    let address = awake_address(&env, &binding.component).await.ok()?;
+    Some(Target {
+        address,
+        token: binding.token,
+        ..target.clone()
     })
 }
 
@@ -737,6 +793,9 @@ async fn socket_event(target: &Target, id: &str, kind: &str, mut body: Value) {
         });
     body["websocket"] = json!({ "id": id, "tags": tags, "attachment": attachment });
     drop(slot);
+    // The class host may have moved, or slept, since the socket was accepted.
+    let current = awake_target(target).await;
+    let target = current.as_ref().unwrap_or(target);
     let Ok(turn) = turn(target, "").await else {
         return;
     };
@@ -1000,7 +1059,7 @@ fn current_target(target: &Target) -> Option<Target> {
     let address = env
         .object_hosts
         .iter()
-        .find(|h| h.component == binding.component)?
+        .find(|h| h.component == binding.component && !h.address.is_empty())?
         .address
         .clone();
     Some(Target {
@@ -1021,7 +1080,8 @@ pub(crate) fn hosts_changed(environments: &[Arc<Served>]) {
             .collect();
         let mut seen = BTreeSet::new();
         for env in environments {
-            for host in &env.object_hosts {
+            // Not those that start or sleep: their alarms load once they run.
+            for host in env.object_hosts.iter().filter(|h| !h.address.is_empty()) {
                 let key = format!("{}|{}|{}", env.id, host.component, host.address);
                 if !hosts.0.contains(&key) {
                     fresh.push((Arc::clone(env), host.clone()));

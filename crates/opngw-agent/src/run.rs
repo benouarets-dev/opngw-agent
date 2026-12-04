@@ -67,14 +67,21 @@ pub struct Options {
     pub bindings: Option<crate::bindsync::Proxy>,
     /// workerd hosts for isolate components (opngw ADR-0086).
     pub isolates: crate::isolates::Settings,
+    /// How long a class host of a sleeping environment runs after its last activity (opngw
+    /// ADR-0121 §2).
+    pub class_host_idle: Duration,
 }
 
 /// Isolate settings by workload id.
 type Isolates = BTreeMap<String, crate::workerd::Isolate>;
 
-/// What a verified assignment carries: the workloads, the isolates' settings and what is retired
-/// (opngw ADR-0120 addendum).
-type Opened = (Assignment, Isolates, crate::volumes::Retired);
+/// Container workloads of sleeping environments that host Durable Object classes (opngw
+/// ADR-0121 §2): no replica runs, only their class host while it is needed.
+type Asleep = BTreeSet<String>;
+
+/// What a verified assignment carries: the workloads, the isolates' settings, what is retired
+/// (opngw ADR-0120 addendum) and the sleeping containers.
+type Opened = (Assignment, Isolates, crate::volumes::Retired, Asleep);
 
 /// Verified assignments: the bytes and the parsed form.
 struct Verifier {
@@ -89,11 +96,13 @@ impl Verifier {
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
         let (bytes, retired) = crate::volumes::split_retired(bytes)?;
+        let (bytes, asleep) = crate::classhosts::split_asleep(&bytes)?;
         let (rest, isolates) = crate::workerd::split_assignment(&bytes)?;
         Ok((
             crate::workerd::parse_assignment(&rest, &isolates)?,
             isolates,
             retired,
+            asleep,
         ))
     }
 }
@@ -192,11 +201,19 @@ pub async fn run(options: Options) -> Result<(), String> {
         .connect_lazy();
 
     let stored = load(&options.state_dir, &verifier);
-    let (stored, stored_isolates, stored_retired) = match stored {
-        Some((assignment, isolates, retired)) => (Some(assignment), isolates, retired),
-        None => (None, Isolates::new(), crate::volumes::Retired::default()),
+    let (stored, stored_isolates, stored_retired, stored_asleep) = match stored {
+        Some((assignment, isolates, retired, asleep)) => {
+            (Some(assignment), isolates, retired, asleep)
+        }
+        None => (
+            None,
+            Isolates::new(),
+            crate::volumes::Retired::default(),
+            Asleep::new(),
+        ),
     };
     let (isolates_tx, isolates_rx) = watch::channel(Arc::new(stored_isolates));
+    let (asleep_tx, asleep_rx) = watch::channel(Arc::new(stored_asleep));
     let (retired_tx, retired) = watch::channel(Arc::new(stored_retired));
     if let Some(assignment) = &stored {
         tracing::info!(
@@ -211,7 +228,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&verifier),
         options.state_dir.clone(),
         assigned,
-        (isolates_tx, retired_tx),
+        (isolates_tx, retired_tx, asleep_tx),
     ));
     spawn_side_tasks(&channel, &token, &options, &auth)?;
     tokio::spawn(crate::pgbackup::run(
@@ -230,6 +247,8 @@ pub async fn run(options: Options) -> Result<(), String> {
             channel.clone(),
             Arc::clone(&token),
         ));
+        // Events for class hosts of sleeping environments start them (ADR-0121 §2).
+        tokio::spawn(crate::classhosts::receive_wakes(proxy.dir.clone()));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),
@@ -286,6 +305,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     }
     let client = RunnerClient::new(channel.clone());
     let class_objects = options.isolates.objects.clone();
+    let class_host_idle = options.class_host_idle;
     let class_auth = auth.clone();
     let (runner_channel, class_lock, class_restores) = (
         channel.clone(),
@@ -336,7 +356,8 @@ pub async fn run(options: Options) -> Result<(), String> {
             runner_channel.clone(),
             Arc::clone(&class_lock),
             Arc::clone(&class_restores),
-        ),
+        )
+        .with_idle(class_host_idle),
     };
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
@@ -346,7 +367,8 @@ pub async fn run(options: Options) -> Result<(), String> {
         let current = updates.borrow_and_update().clone();
         if let Some(assignment) = current {
             let isolates = isolates_rx.borrow().clone();
-            let (report, object_hosts) = runner.reconcile(&assignment, &isolates).await;
+            let asleep = asleep_rx.borrow().clone();
+            let (report, object_hosts) = runner.reconcile(&assignment, &isolates, &asleep).await;
             instances_tx.send_replace(Arc::new(report.containers.clone()));
             let report = crate::classhosts::Report {
                 version: report.version,
@@ -375,6 +397,8 @@ pub async fn run(options: Options) -> Result<(), String> {
         tokio::select! {
             changed = updates.changed() => if changed.is_err() { return Ok(()) },
             () = tokio::time::sleep(pause) => {}
+            // The bindings proxy asks for a class host of a sleeping environment (ADR-0121 §2).
+            () = crate::classhosts::WOKEN.notified() => {}
         }
     }
 }
@@ -386,9 +410,10 @@ async fn watch_assignments(
     verifier: Arc<Verifier>,
     state_dir: PathBuf,
     assigned: watch::Sender<Option<Arc<Assignment>>>,
-    (isolates, retired): (
+    (isolates, retired, asleep): (
         watch::Sender<Arc<Isolates>>,
         watch::Sender<Arc<crate::volumes::Retired>>,
+        watch::Sender<Arc<Asleep>>,
     ),
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -415,7 +440,7 @@ async fn watch_assignments(
                     match stream.message().await {
                         Ok(Some(message)) => {
                             match verifier.open(&message.assignment, &message.signature) {
-                                Ok((assignment, settings, gone))
+                                Ok((assignment, settings, gone, sleeping))
                                     if assignment.version == message.version =>
                                 {
                                     if let Err(error) =
@@ -430,6 +455,7 @@ async fn watch_assignments(
                                     );
                                     isolates.send_replace(Arc::new(settings));
                                     retired.send_replace(Arc::new(gone));
+                                    asleep.send_replace(Arc::new(sleeping));
                                     assigned.send_replace(Some(Arc::new(assignment)));
                                 }
                                 Ok(_) => tracing::error!("assignment version mismatch"),
@@ -796,7 +822,9 @@ fn identity(container: &Listed) -> Option<(String, u32, String)> {
 impl Runner {
     /// Whether a container is in its first [`STARTUP`] and not ready yet.
     fn is_starting(&self) -> bool {
-        self.hosts.is_starting() || containers_starting(self.created, &self.starting)
+        self.hosts.is_starting()
+            || self.classes.is_starting()
+            || containers_starting(self.created, &self.starting)
     }
 
     /// One pass: check, plan, act, and build the report.
@@ -804,14 +832,21 @@ impl Runner {
         &mut self,
         all: &Assignment,
         isolates: &Isolates,
+        asleep: &Asleep,
     ) -> (RunnerReport, Vec<crate::classhosts::ObjectHostReport>) {
         let mut errors: Vec<String> = Vec::new();
         // Isolates run in workerd hosts, everything else as containers.
-        let (isolate_workloads, containers): (Vec<Workload>, Vec<Workload>) = all
+        let (isolate_workloads, all_containers): (Vec<Workload>, Vec<Workload>) = all
             .workloads
             .iter()
             .cloned()
             .partition(|w| isolates.contains_key(&w.id));
+        // Sleeping containers run no replicas, only their class hosts while needed (ADR-0121 §2).
+        let containers: Vec<Workload> = all_containers
+            .iter()
+            .filter(|w| !asleep.contains(&w.id))
+            .cloned()
+            .collect();
         let desired: Vec<crate::isolates::Desired> = isolate_workloads
             .into_iter()
             .filter_map(|workload| {
@@ -877,17 +912,18 @@ impl Runner {
             // New networks get the bindings proxy without waiting for its next pass.
             self.networks_created.notify_one();
         }
-        self.remove_unused_networks(&assignment.workloads).await;
+        // A sleeping environment keeps its network for its class hosts.
+        self.remove_unused_networks(&all_containers).await;
         let mut containers = self.report(&assignment.workloads, failed).await;
         // Outdated class hosts stop before workerd's object hosts start: a restore of their
         // environment may come with the new version (opngw ADR-0121).
-        errors.extend(self.classes.stop_outdated(&assignment.workloads).await);
+        errors.extend(self.classes.stop_outdated(&all_containers).await);
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
         let mut object_hosts = workerd_object_hosts(&desired, &hosted);
         containers.extend(hosted);
         errors.extend(host_errors);
         // Class hosts after the components' containers: their networks exist then.
-        let (class_hosts, class_errors) = self.classes.reconcile(&assignment.workloads).await;
+        let (class_hosts, class_errors) = self.classes.reconcile(&all_containers, asleep).await;
         self.classes.postgres_instances(&assignment.workloads).await;
         object_hosts.extend(class_hosts);
         errors.extend(class_errors);

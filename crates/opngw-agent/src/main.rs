@@ -245,6 +245,17 @@ struct RunArgs {
         value_parser = isolates::parse_host_idle
     )]
     isolate_host_idle: std::time::Duration,
+    /// How long the class host of a container component (its Durable Object classes) keeps
+    /// running while its environment sleeps, after the last event of its objects; it starts again
+    /// for the next event and shortly before an alarm (`30m`, `90s`, `2h`; at least 10 s after
+    /// it started) (opngw ADR-0121 §2).
+    #[arg(
+        long,
+        env = "OPNGW_CLASS_HOST_IDLE",
+        default_value = "30m",
+        value_parser = isolates::parse_host_idle
+    )]
+    class_host_idle: std::time::Duration,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -703,6 +714,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         workerd_image,
         isolate_sharing,
         isolate_host_idle,
+        class_host_idle,
         pretty,
     } = options;
     init_logging(pretty);
@@ -748,6 +760,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
             container,
             dir: bindings_dir,
         }),
+        class_host_idle,
     })
     .await
 }

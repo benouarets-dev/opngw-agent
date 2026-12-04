@@ -87,8 +87,13 @@ pub struct PostgresInstance {
 pub struct ObjectHost {
     /// The component whose classes it hosts.
     pub component: String,
-    /// `ip:port` in the environment's network.
+    /// `ip:port` in the environment's network; empty while it starts or sleeps (the proxy waits
+    /// for it).
     pub address: String,
+    /// Its environment sleeps (opngw ADR-0121 §2): the runner stops it when idle, and the proxy
+    /// asks for it ([`crate::bindings_rpc::objects`]'s wake requests) when an event comes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
 }
 
 /// One binding of an environment.
@@ -187,6 +192,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         .parent()
         .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
     crate::queue_signal::set_dir(&base);
+    crate::classhosts::set_dir(&base);
     tokio::spawn(sockets(base, Arc::clone(&state)));
     tokio::spawn(accept(http, Arc::clone(&state), Kind::Http));
     accept(postgres, state, Kind::Postgres).await;
