@@ -8,6 +8,11 @@
 import * as main from __MAIN__;
 export * from __MAIN__;
 
+// What the runner found in the bundle's /opngw (opngw ADR-0122 §5): `assets` (binding,
+// run_worker_first, worker), `d1` (migrations per binding) and `workflow` (the exported
+// WorkflowEntrypoint class of a workflow component).
+const OPNGW = __OPNGW__;
+
 const encoder = new TextEncoder();
 
 // Constant-time comparison of two strings.
@@ -240,7 +245,10 @@ async function invoke(kind, request, env, ctx) {
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
     return problem(400, "bad_request", "the body is not a JSON object");
   }
-  const call = handler(kind, env, ctx);
+  const call =
+    kind === "workflow" && OPNGW.workflow
+      ? workflowClass(OPNGW.workflow, env, ctx)
+      : handler(kind, env, ctx);
   if (!call) {
     return problem(501, "no_handler", `the main module exports no ${kind} handler`);
   }
@@ -409,10 +417,187 @@ export default {
       if (path === "/.opngw/v1/queue") return invoke("queue", request, env, ctx);
       if (path === "/.opngw/v1/email") return invoke("email", request, env, ctx);
     }
+    if (OPNGW.d1) {
+      try {
+        await migrate(env);
+      } catch (error) {
+        return problem(500, "migration_failed", text(error));
+      }
+    }
     const fetch = handler("fetch", env, ctx);
+    const assets = OPNGW.assets ? env[OPNGW.assets.binding] : null;
+    if (assets) {
+      const path = new URL(request.url).pathname;
+      if (!fetch || !OPNGW.assets.worker) return assets.fetch(request, { redirect: "manual" });
+      const read = request.method === "GET" || request.method === "HEAD";
+      if (read && !workerFirst(path)) {
+        const headers = new Headers(request.headers);
+        headers.set("x-opngw-assets", "probe");
+        const probe = new Request(request.url, { method: request.method, headers, redirect: "manual" });
+        const answer = await assets.fetch(probe);
+        if (answer.headers.get("x-opngw-assets-miss") !== "1") return answer;
+      }
+    }
     if (!fetch) {
       return problem(501, "no_handler", "the main module exports no fetch handler");
     }
     return fetch(request);
   },
 };
+
+// `run_worker_first`: true, or patterns (`*` any characters, `!` excludes) that go to the
+// Worker before the assets (Cloudflare's semantics).
+function workerFirst(path) {
+  const rule = OPNGW.assets.run_worker_first;
+  if (rule === true) return true;
+  if (!Array.isArray(rule)) return false;
+  const match = (p) =>
+    new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`).test(path);
+  const include = rule.filter((p) => !p.startsWith("!"));
+  const exclude = rule.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+  return include.some(match) && !exclude.some(match);
+}
+
+// D1 migrations (opngw ADR-0122 §5): applied once per isolate before the first request, each
+// in one transaction with its row in Wrangler's table; a racing generation fails on the unique
+// name and finds it applied.
+let migrated = null;
+function migrate(env) {
+  migrated ??= (async () => {
+    for (const db of OPNGW.d1) {
+      const d1 = env[db.binding];
+      if (!d1 || typeof d1.exec !== "function") continue;
+      const table = `"${String(db.table).replaceAll('"', '""')}"`;
+      await d1.exec(
+        `CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`,
+      );
+      const applied = async () =>
+        new Set(((await d1.prepare(`SELECT name FROM ${table}`).all()).results ?? []).map((r) => r.name));
+      let done = await applied();
+      for (const m of db.migrations) {
+        if (done.has(m.name)) continue;
+        const name = m.name.replaceAll("'", "''");
+        const sql = `${m.sql.trim().replace(/;?\s*$/, ";")}\nINSERT INTO ${table} (name) VALUES ('${name}');`;
+        try {
+          await d1.exec(sql);
+        } catch (error) {
+          done = await applied();
+          if (!done.has(m.name)) throw new Error(`D1 migration ${m.name} of ${db.binding}: ${text(error)}`);
+        }
+      }
+    }
+  })().catch((error) => {
+    migrated = null;
+    throw error;
+  });
+  return migrated;
+}
+
+// A Cloudflare `WorkflowEntrypoint` class run with the engine's replay protocol (opngw ADR-0087
+// §4): recorded steps return their output, the first new step runs, sleeps and waits suspend.
+const SUSPEND = new Promise(() => {});
+const UNITS = { millisecond: 1, second: 1e3, minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5, month: 2592e6, year: 31536e6 };
+function durationMs(duration) {
+  if (typeof duration === "number") return duration;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([a-z]+?)s?\s*$/.exec(String(duration));
+  if (!m || !UNITS[m[2]]) throw new TypeError(`invalid duration ${duration}`);
+  return Number(m[1]) * UNITS[m[2]];
+}
+function workflowClass(name, env, ctx) {
+  const Class = main[name];
+  if (typeof Class !== "function") return null;
+  return (body) => runWorkflow(new Class(ctx, env), body);
+}
+async function runWorkflow(workflow, body) {
+  const instance = body.instance ?? {};
+  const recorded = body.steps ?? {};
+  const done = [];
+  const outputs = new Map();
+  const started = new Map();
+  const settled = [];
+  let next;
+  let wake;
+  const suspended = new Promise((resolve) => (wake = resolve));
+  const suspend = (what) => {
+    if (!next) {
+      next = what;
+      wake();
+    }
+    return SUSPEND;
+  };
+  const replayed = (name) => {
+    if (outputs.has(name)) return { found: true, value: outputs.get(name) };
+    const step = Object.hasOwn(recorded, name) ? recorded[name] : undefined;
+    if (step && Object.hasOwn(step, "output")) return { found: true, value: step.output };
+    if (step?.error !== undefined) throw new Error(step.error);
+    return { found: false };
+  };
+  const attempt = async (name, config, fn) => {
+    let timer;
+    try {
+      const work = Promise.resolve().then(fn);
+      const bounded = config.timeout
+        ? Promise.race([work, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`step ${name} timed out`)), durationMs(config.timeout))))])
+        : work;
+      settled.push(bounded.catch(() => undefined));
+      const value = await bounded;
+      const output = value === undefined ? null : JSON.parse(JSON.stringify(value));
+      done.push({ name, output });
+      outputs.set(name, output);
+      return output;
+    } catch (error) {
+      const fatal = error?.name === "NonRetryableError" || error?.constructor?.name === "NonRetryableError";
+      const retries = config.retries;
+      return suspend({
+        kind: "retry",
+        name,
+        error: text(error),
+        ...(fatal
+          ? { retries: { limit: 0 } }
+          : retries
+            ? { retries: { limit: retries.limit, ...(retries.delay !== undefined ? { delay_ms: durationMs(retries.delay) } : {}), ...(retries.backoff ? { backoff: retries.backoff } : {}) } }
+            : {}),
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  const step = {
+    async do(name, configOrFn, maybeFn) {
+      const fn = typeof configOrFn === "function" ? configOrFn : maybeFn;
+      const config = typeof configOrFn === "function" ? {} : (configOrFn ?? {});
+      const replay = replayed(name);
+      if (replay.found) return replay.value;
+      if (started.has(name)) return started.get(name);
+      if (next) return SUSPEND;
+      const promise = attempt(name, config, fn);
+      started.set(name, promise);
+      return promise;
+    },
+    async sleep(name, duration) {
+      if (replayed(name).found) return;
+      return suspend({ kind: "sleep", name, until: new Date(Date.now() + durationMs(duration)).toISOString() });
+    },
+    async sleepUntil(name, timestamp) {
+      if (replayed(name).found) return;
+      return suspend({ kind: "sleep", name, until: new Date(timestamp).toISOString() });
+    },
+    async waitForEvent(name, options) {
+      const replay = replayed(name);
+      if (replay.found) return { type: options.type, payload: replay.value, timestamp: new Date() };
+      return suspend({ kind: "wait", name, event: options.type, ...(options.timeout !== undefined ? { timeout_ms: durationMs(options.timeout) } : {}) });
+    },
+  };
+  const event = { payload: instance.params, timestamp: new Date(instance.created_at ?? Date.now()), instanceId: instance.id };
+  const finished = Promise.resolve()
+    .then(() => workflow.run(event, step))
+    .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+  const outcome = await Promise.race([finished, suspended.then(() => null)]);
+  await Promise.allSettled(settled);
+  let result;
+  if (next) result = next;
+  else if (outcome === null) result = { kind: "continue" };
+  else if (outcome.ok) result = { kind: "complete", output: outcome.value === undefined ? null : outcome.value };
+  else result = { kind: "fail", error: text(outcome.error) };
+  return { steps: done, next: result };
+}

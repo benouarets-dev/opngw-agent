@@ -22,8 +22,12 @@ fn settings_are_checked_against_the_pinned_workerd() {
     assert!(with(|i| i.main = "x.ts".into()).is_err());
     assert!(with(|i| i.compatibility_date = "2026-1-01".into()).is_err());
     assert!(with(|i| i.compatibility_date = "2020-01-01".into()).is_err());
-    let newer = with(|i| i.compatibility_date = "2099-01-01".into());
-    assert!(newer.is_err_and(|e| e.contains(WORKERD_DATE)));
+    // A newer date runs at workerd's own date (opngw ADR-0122 §6).
+    assert_eq!(with(|i| i.compatibility_date = "2099-01-01".into()), Ok(()));
+    let mut newer = isolate();
+    newer.compatibility_date = "2099-01-01".into();
+    assert_eq!(newer.date(), WORKERD_DATE);
+    assert_eq!(isolate().date(), "2026-11-01");
     assert!(with(|i| i.compatibility_flags = vec!["Bad-Flag".into()]).is_err());
 }
 
@@ -242,6 +246,7 @@ fn worker(name: &str, port: u16, network: &str, bindings: &[(&str, &str)]) -> Wo
         socket: format!("{network}.sock"),
         namespaces: Vec::new(),
         objects: Vec::new(),
+        runtime: Runtime::default(),
     }
 }
 
@@ -316,6 +321,7 @@ async fn workerd_serves_the_generated_config() {
         )
         .unwrap();
     }
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
     std::fs::write(
         dir.join(BINDINGS_FILE),
         r#"export function sqlite(env) { return { async ping() {
@@ -522,6 +528,7 @@ async fn workerd_passes_invocations_through_the_entry_module() {
             socket: "app-prod.sock".into(),
             namespaces: Vec::new(),
             objects: Vec::new(),
+            runtime: Runtime::default(),
         }
     };
     let config = render(&Host {
@@ -862,7 +869,7 @@ fn class_host_namespaces_and_postgres_go_through_the_proxy() {
         heap_mib: None,
     });
     assert!(
-        config.contains(r#"(name = "counters", wrapped = (moduleName = "opngw:bindings", entrypoint = "durable_object", innerBindings = [(name = "rpc", service = "opngw-bindings-app-prod"), (name = "name", text = "counters"), (name = "class_name", text = "Counter"), (name = "unique_key", text = "a-p-Counter")]))"#),
+        config.contains(r#"(name = "counters", wrapped = (moduleName = "opngw:cloudflare", entrypoint = "durable_object", innerBindings = [(name = "rpc", service = "opngw-bindings-app-prod"), (name = "name", text = "counters"), (name = "class_name", text = "Counter"), (name = "unique_key", text = "a-p-Counter")]))"#),
         "{config}"
     );
     assert!(
@@ -1039,4 +1046,279 @@ async fn workerd_runs_durable_objects_of_the_generated_config() {
     assert_eq!(fired.as_deref(), Some("2"));
     child.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn workers_projects_keep_their_binding_names_json_vars_and_assets() {
+    let env: BTreeMap<String, String> = [
+        (
+            "OPNGW_BINDINGS".to_owned(),
+            r#"{"my-db": {"kind": "sqlite", "binding": "DB"}, "cache": {"kind": "kv"}}"#.to_owned(),
+        ),
+        ("OPNGW_JSON_VARS".to_owned(), "LIMITS".to_owned()),
+        ("OPNGW_WORKFLOW_CLASS".to_owned(), "Checkout".to_owned()),
+        ("LIMITS".to_owned(), r#"{"max":3}"#.to_owned()),
+    ]
+    .into();
+    let (text, bindings) = Worker::environment(&env, BTreeMap::new());
+    assert_eq!(bindings["DB"], "sqlite\nmy-db");
+    assert_eq!(bindings["cache"], "kv");
+    assert!(!text.contains_key("OPNGW_JSON_VARS"));
+    let mut runtime = Runtime::from_env(&env);
+    assert_eq!(runtime.workflow.as_deref(), Some("Checkout"));
+    runtime.assets = Some(
+        serde_json::json!({ "binding": "ASSETS", "worker": true, "files": { "/index.html": { "etag": "e", "type": "text/html", "size": 1 } } }),
+    );
+    let mut w = worker("w1", 8100, "net", &[]);
+    w.text = text;
+    w.bindings = bindings;
+    w.isolate.compatibility_date = "2099-01-01".into();
+    w.runtime = runtime;
+    let config = render(&Host {
+        workers: vec![w],
+        objects: false,
+        heap_mib: None,
+    });
+    assert!(config.contains(r#"(name = "DB", wrapped = (moduleName = "opngw:cloudflare", entrypoint = "sqlite", innerBindings = [(name = "rpc", service = "opngw-bindings-net"), (name = "name", text = "my-db")]))"#), "{config}");
+    assert!(
+        config.contains(r#"(name = "LIMITS", json = "{\"max\":3}")"#),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"(name = "ASSETS", service = "opngw-assets-w1")"#),
+        "{config}"
+    );
+    assert!(config.contains(r#"(name = "opngw-assets-files-w1", disk = (path = "/etc/opngw-workerd/a/w1", writable = false))"#), "{config}");
+    assert!(config.contains(&format!("compatibilityDate = {}", quote(WORKERD_DATE))));
+    assert!(
+        config.contains("Checkout"),
+        "the entry module names the workflow class"
+    );
+}
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): a Workers project's assets with
+/// Cloudflare's html and not-found handling, a JSON variable, its binding names and a
+/// `WorkflowEntrypoint` class run with the replay protocol (opngw ADR-0122 §5).
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-wrangler-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("w/site")).unwrap();
+    std::fs::write(
+        dir.join("w/site/index.js"),
+        r#"import { WorkflowEntrypoint } from "cloudflare:workers";
+        export class Checkout extends WorkflowEntrypoint {
+            async run(event, step) {
+                const a = await step.do("reserve", async () => ({ item: event.payload.item, limit: this.env.LIMITS.max }));
+                await step.sleep("cool-off", "1 minute");
+                return a;
+            }
+        }
+        export default {
+            async fetch(request, env) {
+                const url = new URL(request.url);
+                if (url.pathname === "/via-binding") return env.ASSETS.fetch(new Request(new URL("/about", url)));
+                return new Response(`worker ${url.pathname} ${env.LIMITS.max}`);
+            },
+        };"#,
+    )
+    .unwrap();
+    let files = [
+        ("/index.html", "home"),
+        ("/about.html", "about"),
+        ("/docs/index.html", "docs"),
+        ("/404.html", "missing"),
+        ("/app.js", "js"),
+    ];
+    let mut listed = serde_json::Map::new();
+    for (path, body) in files {
+        let target = dir.join(format!("a/site{path}"));
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, body).unwrap();
+        listed.insert(
+            path.to_owned(),
+            serde_json::json!({ "etag": format!("e{}", body.len()), "type": "text/html", "size": body.len() }),
+        );
+    }
+    let assets = serde_json::json!({
+        "binding": "ASSETS", "html_handling": "auto-trailing-slash",
+        "not_found_handling": "404-page", "run_worker_first": ["/api/*"], "worker": true,
+        "headers": "/app.js\n  X-Test: yes\n", "redirects": "/old /about 301\n",
+        "files": listed,
+    });
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, site) = (free(), free());
+    let mut runtime = Runtime::from_env(&BTreeMap::from([
+        ("OPNGW_JSON_VARS".to_owned(), "LIMITS".to_owned()),
+        ("OPNGW_WORKFLOW_CLASS".to_owned(), "Checkout".to_owned()),
+    ]));
+    runtime.assets = Some(assets);
+    let worker = Worker {
+        name: "site".into(),
+        port: site,
+        dir: "w/site".into(),
+        modules: modules(&dir.join("w/site"), "index.js").unwrap(),
+        isolate: Isolate {
+            main: "index.js".into(),
+            compatibility_date: "2025-06-01".into(),
+            compatibility_flags: Vec::new(),
+            asleep: false,
+        },
+        text: BTreeMap::from([
+            ("LIMITS".to_owned(), r#"{"max": 3}"#.to_owned()),
+            ("OPNGW_INVOCATION_TOKEN".to_owned(), "s3cret".to_owned()),
+        ]),
+        bindings: BTreeMap::new(),
+        network: "app-prod".into(),
+        socket: "app-prod.sock".into(),
+        namespaces: Vec::new(),
+        objects: Vec::new(),
+        runtime,
+    };
+    let config = render(&Host {
+        workers: vec![worker],
+        objects: false,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy())
+    .replace(&quote(WORKERD_DATE), &quote("2025-06-01"));
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let send = |method: &'static str,
+                path: &'static str,
+                extra: &'static str,
+                body: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", site))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.0\r\nhost: x\r\n{extra}content-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut out = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buffer).await.ok()?;
+            out.extend_from_slice(&buffer[..n]);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length || n == 0 {
+                    let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
+                    return Some((status, head.to_ascii_lowercase(), body.to_owned()));
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+        }
+    };
+    let mut ready = false;
+    for _ in 0..100 {
+        if send("GET", "/", "", "").await.is_some() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "workerd did not start");
+    let get = |path: &'static str| send("GET", path, "", "");
+    assert_eq!(get("/").await.unwrap().2, "home");
+    assert_eq!(get("/about").await.unwrap().2, "about");
+    let (status, head, _) = get("/about.html").await.unwrap();
+    assert_eq!(status, 307);
+    assert!(head.contains("location: /about"), "{head}");
+    let (status, head, _) = get("/docs").await.unwrap();
+    assert_eq!(
+        (status, head.contains("location: /docs/")),
+        (307, true),
+        "{head}"
+    );
+    assert_eq!(get("/docs/").await.unwrap().2, "docs");
+    let (status, head, _) = get("/old").await.unwrap();
+    assert_eq!((status, head.contains("location: /about")), (301, true));
+    let (_, head, body) = get("/app.js").await.unwrap();
+    assert_eq!(body, "js");
+    assert!(
+        head.contains("x-test: yes") && head.contains("etag: \"e2\""),
+        "{head}"
+    );
+    let (status, _, _) = send("GET", "/app.js", "if-none-match: \"e2\"\r\n", "")
+        .await
+        .unwrap();
+    assert_eq!(status, 304);
+    // Misses go to the Worker; run_worker_first sends /api/* there; the binding serves with
+    // the not-found handling.
+    assert_eq!(get("/nothing").await.unwrap().2, "worker /nothing 3");
+    assert_eq!(
+        get("/api/index.html").await.unwrap().2,
+        "worker /api/index.html 3"
+    );
+    assert_eq!(get("/via-binding").await.unwrap().2, "about");
+    assert_eq!(
+        send("POST", "/about", "", "x").await.unwrap().2,
+        "worker /about 3"
+    );
+    // The workflow class: the first call runs the step and sleeps, the replay completes.
+    let (status, _, body) = send(
+        "POST",
+        "/.opngw/v1/workflow",
+        "authorization: Bearer s3cret\r\ncontent-type: application/json\r\n",
+        r#"{"version":1,"workflow":"checkout","instance":{"id":"i1","params":{"item":"book"},"created_at":"2026-12-05T00:00:00Z"}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        answer["steps"][0]["output"],
+        serde_json::json!({ "item": "book", "limit": 3 })
+    );
+    assert_eq!(answer["next"]["kind"], "sleep");
+    let (_, _, body) = send(
+        "POST",
+        "/.opngw/v1/workflow",
+        "authorization: Bearer s3cret\r\ncontent-type: application/json\r\n",
+        r#"{"version":1,"workflow":"checkout","instance":{"id":"i1","params":{"item":"book"},"created_at":"2026-12-05T00:00:00Z"},"steps":{"reserve":{"output":{"item":"book","limit":3}},"cool-off":{"output":null}}}"#,
+    )
+    .await
+    .unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["next"]["kind"], "complete", "{answer}");
+    assert_eq!(answer["next"]["output"]["item"], "book");
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

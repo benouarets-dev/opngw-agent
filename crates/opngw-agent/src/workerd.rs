@@ -36,6 +36,13 @@ pub const FIRST_PORT: u16 = 8100;
 pub const BINDINGS_MODULE: &str = "opngw:bindings";
 /// File name of that module next to the config.
 pub const BINDINGS_FILE: &str = "opngw-bindings.js";
+/// Internal module with Cloudflare's binding APIs on top of the SDK's (opngw ADR-0122 §9): the
+/// module of every wrapped binding.
+pub const CLOUDFLARE_MODULE: &str = "opngw:cloudflare";
+/// File name of that module next to the config.
+pub const CLOUDFLARE_FILE: &str = "opngw-cloudflare.js";
+/// Its source.
+pub const CLOUDFLARE_JS: &str = include_str!("workerd/opngw-cloudflare.js");
 /// `OPNGW_` variables an isolate gets as text; the SDK reads them with `createEnv({ vars: env })`,
 /// and the entry module checks invocations against `OPNGW_INVOCATION_TOKEN` (opngw ADR-0087).
 const PASSED: [&str; 3] = [
@@ -50,6 +57,72 @@ pub const ENTRY_MODULE: &str = "opngw-entry.js";
 /// received mail, with the environment's invocation token) go to the main module's `scheduled`,
 /// `workflow`, `queue` and `email`, every other request to its `fetch`. `__MAIN__` is the main module's specifier as a JSON string.
 const ENTRY_JS: &str = include_str!("workerd/opngw-entry.js");
+/// The assets worker of a Workers project (opngw ADR-0122 §5); `__ASSETS__` is the build's
+/// manifest (`/opngw/assets.json`).
+const ASSETS_JS: &str = include_str!("workerd/opngw-assets.js");
+/// The binding of an isolate's assets worker when `assets.binding` names none.
+pub const ASSETS_BINDING: &str = "OPNGW_ASSETS";
+
+/// What a Workers project's build and translation add to an isolate (opngw ADR-0122 §5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Runtime {
+    /// `/opngw/assets.json` of the bundle image; its files are in the host's `a/<worker>`.
+    pub assets: Option<Value>,
+    /// `/opngw/d1.json`: D1 migrations per binding.
+    pub d1: Option<Value>,
+    /// `OPNGW_WORKFLOW_CLASS`: the `WorkflowEntrypoint` class a workflow component runs.
+    pub workflow: Option<String>,
+    /// `OPNGW_JSON_VARS`: variables whose text is a JSON value (`json` bindings).
+    pub json_vars: Vec<String>,
+}
+
+impl Runtime {
+    /// The translator's variables of a workload (`OPNGW_WORKFLOW_CLASS`, `OPNGW_JSON_VARS`).
+    #[must_use]
+    pub fn from_env(env: &BTreeMap<String, String>) -> Self {
+        Self {
+            workflow: env
+                .get("OPNGW_WORKFLOW_CLASS")
+                .filter(|c| class_name(c))
+                .cloned(),
+            json_vars: env.get("OPNGW_JSON_VARS").map_or_else(Vec::new, |v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|n| variable(n))
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// The binding name of the assets worker.
+    #[must_use]
+    pub fn assets_binding(&self) -> Option<String> {
+        let assets = self.assets.as_ref()?;
+        Some(
+            assets
+                .get("binding")
+                .and_then(Value::as_str)
+                .filter(|b| variable(b))
+                .unwrap_or(ASSETS_BINDING)
+                .to_owned(),
+        )
+    }
+
+    /// What the entry module learns (`__OPNGW__`).
+    fn entry_json(&self) -> String {
+        let assets = self.assets.as_ref().map(|a| {
+            serde_json::json!({
+                "binding": self.assets_binding(),
+                "run_worker_first": a.get("run_worker_first").cloned().unwrap_or(Value::Bool(false)),
+                "worker": a.get("worker").and_then(Value::as_bool).unwrap_or(true),
+            })
+        });
+        serde_json::json!({ "assets": assets, "d1": self.d1, "workflow": self.workflow })
+            .to_string()
+    }
+}
 
 /// How an isolate runs (the manifest's `isolate` block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,12 +163,8 @@ impl Isolate {
                 self.compatibility_date
             ));
         }
-        if self.compatibility_date.as_str() > WORKERD_DATE {
-            return Err(format!(
-                "compatibility date {} is newer than this runner's workerd ({WORKERD_DATE})",
-                self.compatibility_date
-            ));
-        }
+        // A newer date runs at workerd's own date (opngw ADR-0122 §6), as Wrangler's local
+        // runtime does; see [`Isolate::date`].
         if self.compatibility_flags.len() > MAX_FLAGS
             || !self.compatibility_flags.iter().all(|f| {
                 !f.is_empty()
@@ -107,6 +176,15 @@ impl Isolate {
             return Err("invalid compatibility flags".into());
         }
         Ok(())
+    }
+}
+
+impl Isolate {
+    /// The compatibility date workerd runs the isolate with: the setting, at most workerd's
+    /// own date (opngw ADR-0122 §6).
+    #[must_use]
+    pub fn date(&self) -> &str {
+        self.compatibility_date.as_str().min(WORKERD_DATE)
     }
 }
 
@@ -364,6 +442,8 @@ pub struct Worker {
     /// Durable Object namespaces of its environment as bindings: name, class and the service
     /// (workload) that defines it.
     pub objects: Vec<ObjectBinding>,
+    /// Assets, D1 migrations, a workflow class and JSON variables (opngw ADR-0122).
+    pub runtime: Runtime,
 }
 
 /// A Durable Object namespace an isolate defines (opngw ADR-0091).
@@ -410,7 +490,8 @@ pub fn described_objects(env: &BTreeMap<String, String>) -> Vec<DescribedObject>
             let object = DescribedObject {
                 class_name: field("class_name")?,
                 component: field("component")?,
-                name,
+                // The name in `env` (opngw ADR-0122).
+                name: field("binding").unwrap_or(name),
             };
             (variable(&object.name) && class_name(&object.class_name)).then_some(object)
         })
@@ -449,11 +530,23 @@ impl Worker {
             .and_then(|text| serde_json::from_str::<BTreeMap<String, Value>>(text).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(name, value)| {
+            .filter_map(|(resource, value)| {
                 let kind = value.get("kind")?.as_str()?.to_owned();
+                // The name in `env` (opngw ADR-0122): the binding's, else the resource's; the
+                // resource's name follows a newline when they differ (see `worker_service`).
+                let alias = value
+                    .get("binding")
+                    .and_then(Value::as_str)
+                    .filter(|b| variable(b))
+                    .map(str::to_owned);
+                let name = alias.clone().unwrap_or_else(|| resource.clone());
                 if !variable(&name) {
                     return None;
                 }
+                let suffix = match &alias {
+                    Some(a) if *a != resource => format!("\n{resource}"),
+                    _ => String::new(),
+                };
                 let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
                 if kind == OBJECT_KIND {
                     // workerd's own namespaces, except those of class hosts: the proxy's
@@ -462,21 +555,24 @@ impl Worker {
                     return (field("runtime") == "container"
                         && class_name(class)
                         && !key.is_empty())
-                    .then(|| (name, format!("{OBJECT_KIND}\t{class}\t{key}")));
+                    .then(|| (name, format!("{OBJECT_KIND}\t{class}\t{key}{suffix}")));
                 }
                 if kind == "postgres" {
                     // A hyperdrive binding for drivers over workerd's sockets (opngw ADR-0121
                     // §11), with the application role's password.
-                    let password = secrets.get(&password_variable(&name));
+                    let password = secrets.get(&password_variable(&resource));
                     let (database, user) = (field("database"), field("user"));
                     if let Some(password) = password
                         && !database.is_empty()
                         && !user.is_empty()
                     {
-                        return Some((name, format!("postgres\t{database}\t{user}\t{password}")));
+                        return Some((
+                            name,
+                            format!("postgres\t{database}\t{user}\t{password}{suffix}"),
+                        ));
                     }
                 }
-                Some((name, kind))
+                Some((name, format!("{kind}{suffix}")))
             })
             .collect();
         let text = env
@@ -560,9 +656,46 @@ pub const TAIL_SERVICE: &str = "opngw-tail";
 
 /// The entry module of an isolate whose main module is `main` (a checked module path).
 #[must_use]
-pub fn entry_module(main: &str) -> String {
+pub fn entry_module(main: &str, runtime: &Runtime) -> String {
     let specifier = serde_json::to_string(&format!("./{main}")).unwrap_or_default();
-    ENTRY_JS.replace("__MAIN__", &specifier)
+    ENTRY_JS
+        .replace("__MAIN__", &specifier)
+        .replace("__OPNGW__", &runtime.entry_json())
+}
+
+/// The assets worker of an isolate, with the build's manifest.
+#[must_use]
+pub fn assets_module(assets: &Value) -> String {
+    ASSETS_JS.replace("__ASSETS__", &assets.to_string())
+}
+
+/// The services of an isolate's assets: the files (a read-only disk) and the worker.
+fn assets_services(worker: &Worker) -> Vec<String> {
+    let Some(assets) = &worker.runtime.assets else {
+        return Vec::new();
+    };
+    vec![
+        format!(
+            "(name = {}, disk = (path = {}, writable = false))",
+            quote(&assets_files_service(&worker.name)),
+            quote(&format!("{CONFIG_DIR}/a/{}", worker.name))
+        ),
+        format!(
+            "(name = {}, worker = (modules = [(name = \"assets.js\", esModule = {})], compatibilityDate = {}, bindings = [(name = \"FILES\", service = {})]))",
+            quote(&assets_service(&worker.name)),
+            quote(&assets_module(assets)),
+            quote(WORKERD_DATE),
+            quote(&assets_files_service(&worker.name))
+        ),
+    ]
+}
+
+fn assets_service(worker: &str) -> String {
+    format!("opngw-assets-{worker}")
+}
+
+fn assets_files_service(worker: &str) -> String {
+    format!("opngw-assets-files-{worker}")
 }
 
 const HEALTH_WORKER: &str = "export default { fetch() { return new Response(\"ok\") } }";
@@ -577,7 +710,7 @@ fn worker_modules(worker: &Worker) -> Vec<String> {
     std::iter::once(format!(
         "(name = {}, esModule = {})",
         quote(ENTRY_MODULE),
-        quote(&entry_module(main))
+        quote(&entry_module(main, &worker.runtime))
     ))
     .chain(worker.modules.iter().map(|m| {
         format!(
@@ -597,9 +730,27 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
     let mut bindings: Vec<String> = worker
         .text
         .iter()
-        .map(|(k, v)| format!("(name = {}, text = {})", quote(k), quote(v)))
+        .map(|(k, v)| {
+            // JSON values of `vars` (opngw ADR-0122), when they parse.
+            if worker.runtime.json_vars.contains(k) && serde_json::from_str::<Value>(v).is_ok() {
+                format!("(name = {}, json = {})", quote(k), quote(v))
+            } else {
+                format!("(name = {}, text = {})", quote(k), quote(v))
+            }
+        })
         .collect();
+    if let Some(binding) = worker.runtime.assets_binding() {
+        bindings.push(format!(
+            "(name = {}, service = {})",
+            quote(&binding),
+            quote(&assets_service(&worker.name))
+        ));
+    }
     for (name, described) in &worker.bindings {
+        // The resource's name follows a newline when `env` calls it otherwise (opngw ADR-0122).
+        let (described, resource) = described
+            .split_once('\n')
+            .unwrap_or((described.as_str(), name.as_str()));
         // `kind`, or `durable_object\t<class>\t<unique key>` and
         // `postgres\t<database>\t<user>\t<password>` (opngw ADR-0121).
         let mut fields = described.split('\t');
@@ -610,7 +761,7 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
                 "(name = \"rpc\", service = {})",
                 quote(&bindings_service(&worker.network))
             ),
-            format!("(name = \"name\", text = {})", quote(name)),
+            format!("(name = \"name\", text = {})", quote(resource)),
         ];
         match (kind, extra.as_slice()) {
             (OBJECT_KIND, [class, key]) => {
@@ -629,7 +780,7 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         bindings.push(format!(
             "(name = {}, wrapped = (moduleName = {}, entrypoint = {}, innerBindings = [{}]))",
             quote(name),
-            quote(BINDINGS_MODULE),
+            quote(CLOUDFLARE_MODULE),
             quote(kind),
             inner.join(", ")
         ));
@@ -673,7 +824,7 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\"{objects}, tails = [(name = {}, props = (json = {}))]))",
         quote(&worker.name),
         modules.join(", "),
-        quote(&worker.isolate.compatibility_date),
+        quote(worker.isolate.date()),
         flags.join(", "),
         bindings.join(", "),
         quote(TAIL_SERVICE),
@@ -735,6 +886,7 @@ pub fn render(host: &Host) -> String {
         "(name = \"opngw-health\", address = \"*:{HEALTH_PORT}\", http = (), service = \"opngw-health\")"
     )];
     for worker in &host.workers {
+        services.extend(assets_services(worker));
         services.push(worker_service(worker, host.objects));
         sockets.push(format!(
             "(name = {}, address = \"*:{}\", http = (), service = {})",
@@ -747,9 +899,11 @@ pub fn render(host: &Host) -> String {
         String::new()
     } else {
         format!(
-            "  extensions = [(modules = [(name = {}, internal = true, esModule = embed {})])],\n",
+            "  extensions = [(modules = [(name = {}, internal = true, esModule = embed {}), (name = {}, internal = true, esModule = embed {})])],\n",
             quote(BINDINGS_MODULE),
-            quote(BINDINGS_FILE)
+            quote(BINDINGS_FILE),
+            quote(CLOUDFLARE_MODULE),
+            quote(CLOUDFLARE_FILE)
         )
     };
     format!(

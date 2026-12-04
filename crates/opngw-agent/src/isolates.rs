@@ -637,7 +637,15 @@ impl Hosts {
                     continue;
                 }
             };
-            let (modules, bundle, text) = prepared;
+            let (modules, bundle, text, extras) = prepared;
+            let mut runtime = workerd::Runtime::from_env(&w.env);
+            match runtime_extras(&extras, &mut runtime, &format!("a/{}", w.id)) {
+                Ok(assets) => files.extend(assets),
+                Err(error) => {
+                    failed.insert(w.id.clone(), error);
+                    continue;
+                }
+            }
             let (text, bindings) = workerd::Worker::environment(&w.env, text);
             if !bindings.is_empty() && self.settings.sockets.is_none() {
                 failed.insert(
@@ -686,6 +694,7 @@ impl Hosts {
                     })
                     .collect(),
                 objects: Vec::new(),
+                runtime,
             });
         }
         if workers.is_empty() {
@@ -723,6 +732,10 @@ impl Hosts {
             writer.bytes(
                 &format!("opngw-workerd/{}", workerd::BINDINGS_FILE),
                 BINDINGS_JS.as_bytes(),
+            )?;
+            writer.bytes(
+                &format!("opngw-workerd/{}", workerd::CLOUDFLARE_FILE),
+                workerd::CLOUDFLARE_JS.as_bytes(),
             )?;
         }
         let mut dirs = BTreeSet::new();
@@ -796,12 +809,14 @@ impl Hosts {
             Vec<workerd::Module>,
             Vec<(String, Vec<u8>)>,
             BTreeMap<String, String>,
+            PathBuf,
         ),
         String,
     > {
         d.isolate.check()?;
         let dir = self.bundle(&d.workload.image).await?;
         let modules = workerd::modules(&dir, &d.isolate.main)?;
+        let extras = self.extras(&d.workload.image).await?;
         let files = modules
             .iter()
             .map(|m| {
@@ -811,7 +826,66 @@ impl Hosts {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let secrets = self.secret_values(&d.workload).await?;
-        Ok((modules, files, secrets))
+        Ok((modules, files, secrets, extras))
+    }
+
+    /// `/opngw` of a Workers project's bundle image (opngw ADR-0122 §4): copied out once next to
+    /// the bundle (`bundles/<digest>.opngw`, empty for images without it).
+    async fn extras(&self, image: &str) -> Result<PathBuf, String> {
+        let digest = image
+            .rsplit_once("sha256:")
+            .map(|(_, d)| d.to_owned())
+            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("the bundle image is not pinned by digest")?;
+        let dir = self
+            .state_dir
+            .join("bundles")
+            .join(format!("{digest}.opngw"));
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        // `bundle` pulled the image already.
+        let id = self
+            .docker
+            .create(
+                &format!("opngw-extras-{}", &digest[..16]),
+                &json!({
+                    "Image": image,
+                    "Entrypoint": ["/opngw-never-runs"],
+                    "Labels": { "com.opngw.bundle": "true" },
+                    "NetworkDisabled": true,
+                }),
+            )
+            .await?;
+        let archive = self
+            .docker
+            .get_archive(
+                &id,
+                "/opngw",
+                usize::try_from(EXTRAS_BYTES).unwrap_or(usize::MAX) + (16 << 20),
+            )
+            .await;
+        let _ = self.docker.remove(&id).await;
+        let files = match archive {
+            Ok(archive) => crate::tar::files(&archive, EXTRAS_FILES, EXTRAS_BYTES)?,
+            // An image without /opngw (not built by the wrangler preset).
+            Err(_) => Vec::new(),
+        };
+        let partial = self
+            .state_dir
+            .join("bundles")
+            .join(format!(".{digest}.opngw.partial"));
+        let _ = std::fs::remove_dir_all(&partial);
+        std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+        for (name, data) in files {
+            let path = partial.join(&name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, data).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
+        Ok(dir)
     }
 
     async fn secret_values(&mut self, w: &Workload) -> Result<BTreeMap<String, String>, String> {
@@ -1296,6 +1370,51 @@ pub(crate) fn earliest_alarm(path: &std::path::Path) -> Option<std::time::System
 /// generation, and while a running generation has not answered yet.
 fn starting(created: bool, health: &HashMap<String, Health>) -> bool {
     created || health.values().any(|h| h.running && !h.served)
+}
+
+/// Most files and bytes of a bundle image's `/opngw` (assets: Cloudflare's 20 000 files).
+const EXTRAS_FILES: usize = 20_100;
+const EXTRAS_BYTES: u64 = 512 << 20;
+
+/// Reads `/opngw` of a bundle (opngw ADR-0122 §5) into the isolate's runtime: the assets
+/// manifest and D1 migrations; returns the asset files for the host's archive under `prefix`.
+fn runtime_extras(
+    dir: &std::path::Path,
+    runtime: &mut workerd::Runtime,
+    prefix: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let read_json = |name: &str| -> Result<Option<serde_json::Value>, String> {
+        match std::fs::read(dir.join(name)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("bundle /opngw/{name}: {e}")),
+            Err(_) => Ok(None),
+        }
+    };
+    runtime.d1 = read_json("d1.json")?;
+    runtime.assets = read_json("assets.json")?;
+    let mut files = Vec::new();
+    let Some(assets) = &runtime.assets else {
+        return Ok(files);
+    };
+    let listed = assets
+        .get("files")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("bundle /opngw/assets.json lists no files")?;
+    for path in listed.keys() {
+        let relative = path.trim_start_matches('/');
+        if relative.is_empty()
+            || relative
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(format!("asset {path:?} has an unusable path"));
+        }
+        let data = std::fs::read(dir.join("assets").join(relative))
+            .map_err(|e| format!("asset {path}: {e}"))?;
+        files.push((format!("{prefix}/{relative}"), data));
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

@@ -1596,6 +1596,8 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             });
         }
     });
+    std::fs::write(dir.0.join(workerd::CLOUDFLARE_FILE), workerd::CLOUDFLARE_JS)
+        .unwrap_or_else(|e| fail(e));
     std::fs::write(
         dir.0.join(BINDINGS_FILE),
         include_str!("../workerd/opngw-bindings.js"),
@@ -1664,6 +1666,7 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             socket: "net.sock".into(),
             namespaces: Vec::new(),
             objects: Vec::new(),
+            runtime: workerd::Runtime::default(),
         }],
         objects: false,
         heap_mib: Some(64),
