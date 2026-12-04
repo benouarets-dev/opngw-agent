@@ -50,6 +50,8 @@ const DEFAULT_CPU_MILLIS: u32 = 100;
 const BASE_MEMORY: u64 = 64 << 20;
 const PIDS_LIMIT: i64 = 256;
 const DRAIN: Duration = Duration::from_secs(30);
+/// A failed restore of Durable Objects is tried again after this (opngw ADR-0092).
+const RESTORE_RETRY: Duration = Duration::from_mins(1);
 const WATCHDOG: Duration = Duration::from_secs(10);
 const PROBE: Duration = Duration::from_secs(2);
 const PROBE_FAST: Duration = Duration::from_millis(250);
@@ -251,6 +253,8 @@ pub struct Hosts {
     /// Where restores of Durable Objects come from (opngw ADR-0092): the control plane's channel
     /// (for the backup bucket) and the `objects` volume's lock.
     backups: Option<(Channel, crate::objects_backup::Lock)>,
+    /// Restores that failed, by id: when and why; tried again after [`RESTORE_RETRY`].
+    restore_failed: HashMap<String, (Instant, String)>,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -285,6 +289,7 @@ impl Hosts {
             created: false,
             asleep_since: HashMap::new(),
             backups: None,
+            restore_failed: HashMap::new(),
         }
     }
 
@@ -880,32 +885,35 @@ impl Hosts {
         Ok(dir)
     }
 
-    async fn create(&self, group: &str, plan: &Plan) -> Result<(), String> {
+    async fn create(&mut self, group: &str, plan: &Plan) -> Result<(), String> {
         let image = self
             .settings
             .image
-            .as_deref()
+            .clone()
             .ok_or("this runner has no workerd image (--workerd-image)")?;
-        if !self.docker.has_image(image).await? {
+        if !self.docker.has_image(&image).await? {
             tracing::info!(image, "pulling workerd");
-            self.docker.pull(image, None).await?;
+            self.docker.pull(&image, None).await?;
         }
         if let (Some(subdir), Some(sockets)) = (&plan.sockets, &self.settings.sockets)
             && !subdir.is_empty()
         {
             std::fs::create_dir_all(sockets.local.join(subdir)).map_err(|e| e.to_string())?;
         }
-        if let (Some(subdir), Some(objects)) = (&plan.objects, &self.settings.objects) {
-            objects_dir(&objects.local.join(subdir))?;
+        let objects = match (&plan.objects, &self.settings.objects) {
+            (Some(subdir), Some(objects)) => Some((objects.local.join(subdir), subdir.as_str())),
+            _ => None,
+        };
+        if let Some((dir, subdir)) = objects {
+            objects_dir(&dir)?;
             if let Some(restore) = &plan.restore {
-                self.restore_objects(&objects.local.join(subdir), subdir, restore)
-                    .await?;
+                self.restore_objects(&dir, subdir, restore).await?;
             }
         }
         let config = host_config(
             group,
             plan,
-            image,
+            &image,
             &self.publish,
             (
                 self.settings.sockets.as_ref(),
@@ -935,7 +943,7 @@ impl Hosts {
     /// Puts a backup in place of an object host's Durable Objects, once per restore; the host's
     /// previous generation has stopped (opngw ADR-0092).
     async fn restore_objects(
-        &self,
+        &mut self,
         dir: &std::path::Path,
         subdir: &str,
         restore: &crate::objects_backup::Restore,
@@ -943,6 +951,27 @@ impl Hosts {
         if !crate::objects_backup::pending(dir, restore) {
             return Ok(());
         }
+        if let Some((at, error)) = self.restore_failed.get(&restore.id)
+            && at.elapsed() < RESTORE_RETRY
+        {
+            return Err(error.clone());
+        }
+        let result = self.restore_now(dir, subdir, restore).await;
+        match &result {
+            Ok(()) => self.restore_failed.remove(&restore.id),
+            Err(error) => self
+                .restore_failed
+                .insert(restore.id.clone(), (Instant::now(), error.clone())),
+        };
+        result
+    }
+
+    async fn restore_now(
+        &self,
+        dir: &std::path::Path,
+        subdir: &str,
+        restore: &crate::objects_backup::Restore,
+    ) -> Result<(), String> {
         let (channel, lock) = self
             .backups
             .as_ref()
