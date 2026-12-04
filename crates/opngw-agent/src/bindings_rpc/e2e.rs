@@ -825,9 +825,10 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
 }
 
-/// An isolate in a real workerd (`OPNGW_TEST_WORKERD`) uses `env.cache` (D1-like) and
-/// `env.files` (R2-like) built by the SDK's bindings module over a Unix socket into the proxy's
-/// RPC, through to a real database node and storage node (opngw ADR-0086).
+/// An isolate in a real workerd (`OPNGW_TEST_WORKERD`) uses `env.cache` (D1-like),
+/// `env.files` (R2-like) and `env.payments` (a service binding, ADR-0087) built by the SDK's
+/// bindings module over a Unix socket into the proxy's RPC, through to a real database node,
+/// storage node and the service's target (opngw ADR-0086).
 #[tokio::test]
 async fn isolates_use_sqlite_and_buckets_from_env() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -871,7 +872,14 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             const row = await env.cache.prepare("SELECT n + 1 AS answer FROM hits").first();
             await env.files.put("greeting.txt", "hello from an isolate");
             const object = await env.files.get("greeting.txt");
-            return Response.json({ answer: row.answer, text: await object.text() });
+            const charge = await env.payments.fetch("http://payments/charges?currency=EUR", {
+                method: "POST", headers: { "content-type": "text/plain" }, body: "7 EUR" });
+            const echo = await charge.json();
+            let down = "";
+            try { await env.down.fetch("/"); } catch (error) { down = error.name; }
+            return Response.json({ answer: row.answer, text: await object.text(),
+                service: [charge.status, echo.path, echo.query, echo.host, echo.caller, echo.body].join(" "),
+                down });
         } }"#,
     )
     .unwrap_or_else(|e| fail(e));
@@ -897,10 +905,15 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
                 asleep: false,
             },
             text: std::collections::BTreeMap::new(),
-            bindings: [("cache", "sqlite"), ("files", "bucket")]
-                .into_iter()
-                .map(|(n, k)| (n.to_owned(), k.to_owned()))
-                .collect(),
+            bindings: [
+                ("cache", "sqlite"),
+                ("files", "bucket"),
+                ("payments", "service"),
+                ("down", "service"),
+            ]
+            .into_iter()
+            .map(|(n, k)| (n.to_owned(), k.to_owned()))
+            .collect(),
             network: "net".into(),
             socket: "net.sock".into(),
         }],
@@ -938,7 +951,9 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
     }
     assert_eq!(
         body.as_deref(),
-        Some(r#"{"answer":42,"text":"hello from an isolate"}"#)
+        Some(
+            r#"{"answer":42,"text":"hello from an isolate","service":"200 /charges currency=EUR api a/production 7 EUR","down":"UnavailableError"}"#
+        )
     );
     let _ = child.kill().await;
     let _ = std::fs::remove_file(&socket);

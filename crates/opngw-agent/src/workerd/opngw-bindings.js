@@ -1,5 +1,3 @@
-// @opngw/sdk dist/workerd-bindings.js, opngw-sdk commit 710f61f (AGPL-3.0-only). Vendored: the
-// runner loads it into workerd as the internal module opngw:bindings (opngw ADR-0086).
 // src/errors.ts
 var OpngwError = class extends Error {
   name = "OpngwError";
@@ -378,6 +376,11 @@ var BindingsRpc = class {
       cursor: body.cursor ?? void 0
     };
   }
+  // --- Services -----------------------------------------------------------------------------
+  /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
+  service(name, pathAndQuery, init) {
+    return serviceCall(this.fetch, this.baseUrl, name, pathAndQuery, init);
+  }
   // --- PostgreSQL ---------------------------------------------------------------------------
   /** `GET /v1/postgres/{name}?role=app|owner`. */
   async postgres(name, role) {
@@ -395,6 +398,29 @@ var BindingsRpc = class {
     };
   }
 };
+var SERVICE_FAILURES = /* @__PURE__ */ new Set([
+  "binding_not_found",
+  "wrong_kind",
+  "unknown_call",
+  "invalid",
+  "unavailable",
+  "timeout"
+]);
+async function serviceCall(fetchImpl, baseUrl, name, pathAndQuery, init) {
+  const ctx = `service ${name}`;
+  const path = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
+  const url = `${baseUrl.replace(/\/+$/, "")}/v1/service/${encodeURIComponent(name)}${path}`;
+  let response;
+  try {
+    response = await fetchImpl(url, init);
+  } catch (cause) {
+    if (init.signal?.aborted) throw cause;
+    throw networkError(ctx, cause);
+  }
+  const code = response.headers.get(ERROR_HEADER);
+  if (code && SERVICE_FAILURES.has(code)) throw await errorFromResponse(response, ctx);
+  return response;
+}
 async function postSqliteQuery(fetchImpl, url, headers, statements, context) {
   const body = statements.length === 1 ? statements[0] : { batch: statements };
   let res;
@@ -670,6 +696,40 @@ function rpcBucketBackend(rpc, name) {
   };
 }
 
+// src/service.ts
+var ServiceBinding = class {
+  kind = "service";
+  name;
+  send;
+  constructor(name, send) {
+    this.name = name;
+    this.send = send;
+  }
+  /**
+   * Sends a request to the bound component, as `fetch` does. Only the path and query of the URL
+   * count (`"/charges"`, `"http://payments/charges"` and a `Request` for any host are the same);
+   * method, headers and body are passed on, redirects come back as they are. Throws
+   * `BindingNotFoundError`, `WrongKindError` or `UnavailableError` (no ready instance of the
+   * target within 30 s) for failures of the binding; the target's own answers, errors included,
+   * are returned.
+   */
+  async fetch(input, init) {
+    const request = input instanceof Request && init === void 0 ? input : new Request(
+      input instanceof Request ? input : new URL(String(input), `http://${this.name}`),
+      init
+    );
+    const url = new URL(request.url);
+    const hasBody = request.body !== null && request.method !== "GET" && request.method !== "HEAD";
+    return this.send(url.pathname + url.search, {
+      method: request.method,
+      headers: request.headers,
+      redirect: "manual",
+      signal: request.signal,
+      ...hasBody ? { body: request.body, duplex: "half" } : {}
+    });
+  }
+};
+
 // src/split.ts
 function splitStatements(text) {
   const out = [];
@@ -859,6 +919,10 @@ function sqlite(env) {
 function bucket(env) {
   return new BucketBinding(env.name, rpcBucketBackend(rpcOf(env), env.name));
 }
+function service(env) {
+  const rpc = rpcOf(env);
+  return new ServiceBinding(env.name, (path, init) => rpc.service(env.name, path, init));
+}
 function postgres(env) {
   const fail = () => {
     throw new ConfigurationError(
@@ -880,5 +944,6 @@ function postgres(env) {
 export {
   bucket,
   postgres,
+  service,
   sqlite
 };
