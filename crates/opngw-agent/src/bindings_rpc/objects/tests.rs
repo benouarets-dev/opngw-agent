@@ -160,6 +160,7 @@ async fn proxy(host: SocketAddr, environment: &str) -> SocketAddr {
                 component: "api".into(),
                 address: host.to_string(),
             }],
+            postgres_instances: Vec::new(),
             bindings: vec![Binding {
                 name: "counters".into(),
                 kind: "durable_object".into(),
@@ -476,6 +477,7 @@ async fn websockets_to_isolate_classes_pass_the_gateways() {
             key_pem: pki.environment.1.clone(),
             socket: String::new(),
             object_hosts: Vec::new(),
+            postgres_instances: Vec::new(),
             bindings: vec![Binding {
                 name: "rooms".into(),
                 kind: "durable_object".into(),

@@ -888,6 +888,7 @@ impl Runner {
         errors.extend(host_errors);
         // Class hosts after the components' containers: their networks exist then.
         let (class_hosts, class_errors) = self.classes.reconcile(&assignment.workloads).await;
+        self.classes.postgres_instances(&assignment.workloads).await;
         object_hosts.extend(class_hosts);
         errors.extend(class_errors);
         // Last: the containers and object hosts of removed workloads are gone by now.

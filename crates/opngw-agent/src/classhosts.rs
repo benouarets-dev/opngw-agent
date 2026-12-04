@@ -43,6 +43,13 @@ const RESTORE_RETRY: Duration = Duration::from_mins(1);
 pub static ADDRESSES: LazyLock<watch::Sender<BTreeMap<String, Vec<ObjectHost>>>> =
     LazyLock::new(|| watch::channel(BTreeMap::new()).0);
 
+/// The environments' own PostgreSQL instances (opngw ADR-0068) in their networks, by
+/// `<application>/<environment>`: the proxy passes an isolate's PostgreSQL connection for such a
+/// database straight to it, unpooled like a container's (opngw ADR-0121 §11).
+pub static INSTANCES: LazyLock<
+    watch::Sender<BTreeMap<String, Vec<crate::bindings::PostgresInstance>>>,
+> = LazyLock::new(|| watch::channel(BTreeMap::new()).0);
+
 /// `opngw.runner.v1.ObjectHostReport`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct ObjectHostReport {
@@ -387,6 +394,68 @@ impl ClassHosts {
             component: workload.component.clone(),
             address: self.address(workload, container).await?,
         })
+    }
+
+    /// Where the environments' own PostgreSQL instances are, for the proxy (their databases from
+    /// `OPNGW_BINDINGS`, their addresses in the environments' networks).
+    pub async fn postgres_instances(&self, workloads: &[Workload]) {
+        let mut found: BTreeMap<String, Vec<crate::bindings::PostgresInstance>> = BTreeMap::new();
+        let instances: Vec<&Workload> = workloads.iter().filter(|w| w.postgres_backup).collect();
+        if !instances.is_empty()
+            && let Ok(listed) = self.docker.containers().await
+        {
+            for instance in instances {
+                let env_key = format!("{}/{}", instance.application, instance.environment);
+                let database = workloads
+                    .iter()
+                    .filter(|w| {
+                        w.application == instance.application
+                            && w.environment == instance.environment
+                    })
+                    .find_map(|w| {
+                        let described: BTreeMap<String, Value> =
+                            serde_json::from_str(w.env.get("OPNGW_BINDINGS")?).ok()?;
+                        let entry = described.get(&instance.component)?;
+                        (entry.get("kind")?.as_str()? == "postgres")
+                            .then(|| entry.get("database")?.as_str().map(str::to_owned))?
+                    });
+                let container = listed.iter().find(|c| {
+                    c.state == "running"
+                        && c.labels.get("com.opngw.workload").map(String::as_str)
+                            == Some(instance.id.as_str())
+                });
+                let (Some(database), Some(container), Some(port)) =
+                    (database, container, instance.port)
+                else {
+                    continue;
+                };
+                let network = crate::reconcile::network_name(instance);
+                let Ok(attached) = self.docker.attachments(&container.id).await else {
+                    continue;
+                };
+                if let Some(ip) = attached
+                    .get(&network)
+                    .and_then(|(a, _)| a.split('/').next().map(str::to_owned))
+                    .filter(|ip| !ip.is_empty())
+                {
+                    found
+                        .entry(env_key)
+                        .or_default()
+                        .push(crate::bindings::PostgresInstance {
+                            database,
+                            address: format!("{ip}:{port}"),
+                        });
+                }
+            }
+        }
+        INSTANCES.send_if_modified(|current| {
+            if *current == found {
+                false
+            } else {
+                *current = found;
+                true
+            }
+        });
     }
 
     /// The class host's address in its environment's network.

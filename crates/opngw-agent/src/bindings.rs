@@ -69,6 +69,17 @@ pub struct Environment {
     /// proxy delivers the events of their objects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_hosts: Vec<ObjectHost>,
+    /// The environment's own PostgreSQL instances (opngw ADR-0121 §11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub postgres_instances: Vec<PostgresInstance>,
+}
+
+/// An own PostgreSQL instance of the environment (opngw ADR-0068): its database and its address
+/// in the environment's network, for isolates' connections (opngw ADR-0121 §11).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresInstance {
+    pub database: String,
+    pub address: String,
 }
 
 /// A class host in the environment's network (opngw ADR-0121 §2).
@@ -133,6 +144,7 @@ pub(crate) struct Served {
     pub(crate) tls: Arc<rustls::ClientConfig>,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) object_hosts: Vec<ObjectHost>,
+    pub(crate) postgres_instances: Vec<PostgresInstance>,
 }
 
 #[derive(Debug, Default)]
@@ -257,6 +269,7 @@ pub(crate) fn build(config: &Config) -> Result<State, String> {
             tls: Arc::new(tls),
             bindings: env.bindings.clone(),
             object_hosts: env.object_hosts.clone(),
+            postgres_instances: env.postgres_instances.clone(),
         });
         if !env.socket.is_empty() {
             by_socket.insert(env.socket.clone(), Arc::clone(&served));
@@ -424,6 +437,24 @@ where
         .iter()
         .filter(|b| b.kind == "postgres")
         .collect();
+    // The environment's own instance: straight to it in the environment's network, unpooled
+    // like a container's connection; PostgreSQL checks the password.
+    if let Some(instance) = env
+        .postgres_instances
+        .iter()
+        .find(|i| database == Some(i.database.as_str()))
+    {
+        let mut upstream = tokio::time::timeout(CONNECT, TcpStream::connect(&instance.address))
+            .await
+            .map_err(|_| "the PostgreSQL instance did not answer")?
+            .map_err(|e| e.to_string())?;
+        upstream
+            .write_all(&start.raw)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        return Ok(());
+    }
     let binding = all
         .iter()
         .find(|b| database == Some(b.database.as_str()))
@@ -822,6 +853,7 @@ mod tests {
                 cert_pem: pki.environment.0.clone(),
                 key_pem: pki.environment.1.clone(),
                 object_hosts: Vec::new(),
+                postgres_instances: Vec::new(),
                 bindings: vec![Binding {
                     name: "cache".into(),
                     kind: "sqlite".into(),
@@ -903,6 +935,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// opngw ADR-0121 §11: an isolate's PostgreSQL connection for the environment's own instance
+    /// goes straight to the instance, startup message first.
+    #[tokio::test]
+    async fn isolates_reach_their_own_postgresql_instance() {
+        use tokio::io::AsyncReadExt;
+
+        let instance = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let address = instance
+            .local_addr()
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let (seen_tx, seen) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = instance.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 64];
+            let n = stream.read(&mut buffer).await.unwrap_or(0);
+            buffer.truncate(n);
+            let _ = stream.write_all(b"R").await;
+            let _ = seen_tx.send(buffer);
+        });
+        let pki = crate::testing::pki();
+        let config = Config {
+            gateway: "127.0.0.1:9".into(),
+            ca_pem: pki.ca_pem.clone(),
+            environments: vec![Environment {
+                application: "a".into(),
+                environment: "pg".into(),
+                address: String::new(),
+                cert_pem: pki.environment.0.clone(),
+                key_pem: pki.environment.1.clone(),
+                object_hosts: Vec::new(),
+                postgres_instances: vec![PostgresInstance {
+                    database: "app".into(),
+                    address: address.to_string(),
+                }],
+                bindings: Vec::new(),
+                socket: "sockets/t1/net-pg.sock".into(),
+            }],
+        };
+        let state = build(&config).unwrap_or_else(|e| crate::testing::fail(e));
+        let base = std::env::temp_dir().join(format!("opngw-pgsock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let task = tokio::spawn(sockets(
+            base.clone(),
+            Arc::new(RwLock::new(Arc::new(state))),
+        ));
+        let path = base.join("sockets/t1/net-pg.sock");
+        for _ in 0..50 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut pg = tokio::net::UnixStream::connect(&path)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let mut startup = vec![0u8, 3, 0, 0];
+        startup.extend_from_slice(b"user\0app_user\0database\0app\0\0");
+        let mut message = u32::try_from(startup.len() + 4)
+            .unwrap_or_default()
+            .to_be_bytes()
+            .to_vec();
+        message.extend_from_slice(&startup);
+        pg.write_all(&message)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        let mut answer = [0u8; 1];
+        pg.read_exact(&mut answer)
+            .await
+            .unwrap_or_else(|e| crate::testing::fail(e));
+        assert_eq!(&answer, b"R");
+        assert_eq!(seen.await.unwrap_or_default(), message);
+        task.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// `http://payments/…` in the environment's network: the proxy forwards each request to the
     /// binding's component through the gateway, as `host: api` from `app1/production` (opngw
     /// ADR-0087).
@@ -941,6 +1052,7 @@ mod tests {
                 cert_pem: pki.environment.0.clone(),
                 key_pem: pki.environment.1.clone(),
                 object_hosts: Vec::new(),
+                postgres_instances: Vec::new(),
                 bindings: vec![Binding {
                     name: "payments".into(),
                     kind: "service".into(),

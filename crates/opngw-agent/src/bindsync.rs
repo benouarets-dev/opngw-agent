@@ -201,6 +201,7 @@ async fn attach(
 ) {
     let mut written: Option<Config> = None;
     let mut hosts = crate::classhosts::ADDRESSES.subscribe();
+    let mut instances = crate::classhosts::INSTANCES.subscribe();
     loop {
         let set = sets.borrow_and_update().clone();
         if let Some(set) = set {
@@ -221,6 +222,7 @@ async fn attach(
             () = networks_created.notified() => {}
             // Class hosts came, went or moved (opngw ADR-0121).
             _ = hosts.changed() => {}
+            _ = instances.changed() => {}
             () = tokio::time::sleep(TICK) => {}
         }
     }
@@ -327,6 +329,11 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                     })
                     .collect(),
                 object_hosts: crate::classhosts::ADDRESSES
+                    .borrow()
+                    .get(&format!("{}/{}", env.application, env.environment))
+                    .cloned()
+                    .unwrap_or_default(),
+                postgres_instances: crate::classhosts::INSTANCES
                     .borrow()
                     .get(&format!("{}/{}", env.application, env.environment))
                     .cloned()

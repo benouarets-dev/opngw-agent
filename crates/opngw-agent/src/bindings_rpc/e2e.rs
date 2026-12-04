@@ -152,6 +152,7 @@ async fn setup_at(address: &str) -> Setup {
             cert_pem: pki.environment.0.clone(),
             key_pem: pki.environment.1.clone(),
             object_hosts: Vec::new(),
+            postgres_instances: Vec::new(),
             socket: String::new(),
             bindings: vec![
                 Binding {
