@@ -22,6 +22,7 @@ opngw-core.workspace = true
 opngw-database.workspace = true
 opngw-proto.workspace = true
 opngw-storage.workspace = true
+opngw-workerd.workspace = true
 prost.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

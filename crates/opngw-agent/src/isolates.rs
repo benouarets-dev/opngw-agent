@@ -56,8 +56,6 @@ const WATCHDOG: Duration = Duration::from_secs(10);
 const PROBE: Duration = Duration::from_secs(2);
 const PROBE_FAST: Duration = Duration::from_millis(250);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// The SDK's bindings module (opngw-sdk `dist/workerd-bindings.js`).
-const BINDINGS_JS: &str = include_str!("workerd/opngw-bindings.js");
 
 /// How tenants share workerd processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -731,7 +729,7 @@ impl Hosts {
         if !tenants.is_empty() {
             writer.bytes(
                 &format!("opngw-workerd/{}", workerd::BINDINGS_FILE),
-                BINDINGS_JS.as_bytes(),
+                workerd::BINDINGS_JS.as_bytes(),
             )?;
             writer.bytes(
                 &format!("opngw-workerd/{}", workerd::CLOUDFLARE_FILE),

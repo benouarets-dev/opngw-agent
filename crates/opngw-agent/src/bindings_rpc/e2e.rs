@@ -1708,11 +1708,7 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
     });
     std::fs::write(dir.0.join(workerd::CLOUDFLARE_FILE), workerd::CLOUDFLARE_JS)
         .unwrap_or_else(|e| fail(e));
-    std::fs::write(
-        dir.0.join(BINDINGS_FILE),
-        include_str!("../workerd/opngw-bindings.js"),
-    )
-    .unwrap_or_else(|e| fail(e));
+    std::fs::write(dir.0.join(BINDINGS_FILE), workerd::BINDINGS_JS).unwrap_or_else(|e| fail(e));
     std::fs::write(
         dir.0.join("w/edge/index.js"),
         r#"export default { async fetch(request, env) {
