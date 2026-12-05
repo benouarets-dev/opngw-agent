@@ -46,7 +46,8 @@ fn restore_requests_are_read_from_the_variable() {
         requested(&env(r#"{"id":"0b6c-1","backup":"1796000000000"}"#)),
         Some(Restore {
             id: "0b6c-1".into(),
-            backup: "1796000000000".into()
+            backup: "1796000000000".into(),
+            import: None,
         })
     );
     assert_eq!(requested(&env(r#"{"id":"../x","backup":"1"}"#)), None);
@@ -170,6 +171,7 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     let restore = Restore {
         id: "r1".into(),
         backup: first_id.to_string(),
+        import: None,
     };
     assert!(pending(&dir, &restore));
     let files = super::restore(&bucket, (&dir, &prefix), &restore)
@@ -211,6 +213,7 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     let broken = Restore {
         id: "r2".into(),
         backup: first_id.to_string(),
+        import: None,
     };
     let error = super::restore(&bucket, (&dir, &prefix), &broken)
         .await
@@ -221,6 +224,7 @@ async fn backups_upload_changes_only_and_restore_into_place() {
     let missing = Restore {
         id: "r3".into(),
         backup: "1".into(),
+        import: None,
     };
     assert!(
         super::restore(&bucket, (&dir, &prefix), &missing)
@@ -309,6 +313,7 @@ async fn restores_on_the_same_runner_move_workerds_directories_inside_the_enviro
     let restore = |id: &str| Restore {
         id: id.into(),
         backup: backup.to_string(),
+        import: None,
     };
     assert_eq!(
         super::restore(&bucket, (&dir, &prefix), &restore("r1"))
@@ -416,6 +421,7 @@ fn restore_outcomes_name_their_environment() {
         Some(Restore {
             id: id.into(),
             backup: "1".into(),
+            import: None,
         })
     };
     let here = HashMap::from([
@@ -529,4 +535,71 @@ fn closed_metadata_is_read_for_its_alarm() {
         std::time::UNIX_EPOCH.checked_add(Duration::from_secs(1_796_000_000))
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// opngw ADR-0134 §2: a class moved from another application takes only its namespace from
+/// that application's backup, under the same unique key, once, and never over objects.
+#[tokio::test]
+async fn imports_take_one_namespace_of_another_applications_backup() {
+    let source = temp("import-source");
+    let target = temp("import-target");
+    let scratch = temp("import-scratch");
+    let bucket = MemoryStore::default();
+    let from = prefix("t/b/production");
+    drop(object(&source, "b-production-Room", "lobby", 7));
+    drop(object(&source, "b-production-Other", "x", 1));
+    let backup = back_up(
+        &bucket,
+        (&source, &from),
+        &mut Known::default(),
+        ("runner-1", ""),
+        &scratch,
+    )
+    .await
+    .unwrap()
+    .backup
+    .unwrap();
+    let env = BTreeMap::from([(
+        IMPORT_VARIABLE.to_owned(),
+        format!(
+            r#"[{{"id":"i1","source":"t/b/production","backup":"{backup}","key":"b-production-Room"}},{{"id":"bad","source":"../x","backup":"1","key":"k"}}]"#
+        ),
+    )]);
+    let imports = imports(&env);
+    assert_eq!(imports.len(), 1);
+    let import = &imports[0];
+    // The target environment's own namespace directory exists already (made before the host).
+    namespace_dir(&target.join("b-production-Room")).unwrap();
+    assert!(pending(&target, import));
+    let files = super::restore(&bucket, (&target, &prefix("t/a/production")), import)
+        .await
+        .unwrap();
+    assert_eq!(files, 1);
+    assert_eq!(value(&target.join("b-production-Room/lobby.sqlite")), 7);
+    assert!(!target.join("b-production-Other").exists());
+    assert!(!pending(&target, import));
+    // A restore marker of the environment's own is a different record.
+    assert!(pending(
+        &target,
+        &Restore {
+            id: "i1".into(),
+            backup: backup.to_string(),
+            import: None,
+        }
+    ));
+    // Never over objects the environment has.
+    let again = Restore {
+        id: "i2".into(),
+        ..import.clone()
+    };
+    let error = super::restore(&bucket, (&target, &prefix("t/a/production")), &again)
+        .await
+        .unwrap_err();
+    assert!(error.contains("already has objects"), "{error}");
+    assert_eq!(value(&target.join("b-production-Room/lobby.sqlite")), 7);
+    release(&target);
+    release(&source);
+    for dir in [source, target, scratch] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

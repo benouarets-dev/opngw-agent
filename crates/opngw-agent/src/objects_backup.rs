@@ -212,6 +212,57 @@ pub struct Restore {
     pub id: String,
     /// The backup's id (unix milliseconds).
     pub backup: String,
+    /// A Durable Object class moved here from another application (opngw ADR-0134 §2): the
+    /// source environment (`<tenant>/<application>/<environment>`, whose backup `backup` is) and
+    /// the namespace's unique key, the only namespace taken from it. `None`: a restore of the
+    /// environment's own backup.
+    pub import: Option<(String, String)>,
+}
+
+/// The variable a deployment puts Durable Object classes moved from another application in
+/// (opngw ADR-0134 §2): `[{"id", "source", "backup", "key"}]`.
+pub const IMPORT_VARIABLE: &str = "OPNGW_OBJECTS_IMPORT";
+/// The ids of the imports applied to an environment's directory, one per line.
+pub const IMPORTED: &str = ".opngw-imported";
+/// Most imports one deployment carries.
+const MAX_IMPORTS: usize = 16;
+
+/// The imports a workload's variables request (well-formed ones only).
+#[must_use]
+pub fn imports(env: &BTreeMap<String, String>) -> Vec<Restore> {
+    let Some(list) = env
+        .get(IMPORT_VARIABLE)
+        .and_then(|v| serde_json::from_str::<Vec<serde_json::Value>>(v).ok())
+    else {
+        return Vec::new();
+    };
+    let token = |s: &str, max: usize| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    list.iter()
+        .take(MAX_IMPORTS)
+        .filter_map(|v| {
+            let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+            let (id, source, backup, key) = (
+                field("id")?,
+                field("source")?,
+                field("backup")?,
+                field("key")?,
+            );
+            let parts: Vec<&str> = source.split('/').collect();
+            (token(id, 64)
+                && token(backup, 20)
+                && backup.bytes().all(|b| b.is_ascii_digit())
+                && parts.len() == 3
+                && parts.iter().all(|p| token(p, 64))
+                && safe_name(key))
+            .then(|| Restore {
+                id: id.to_owned(),
+                backup: backup.to_owned(),
+                import: Some((source.to_owned(), key.to_owned())),
+            })
+        })
+        .collect()
 }
 
 /// The restore a workload's variables request, if any (and well-formed).
@@ -227,6 +278,7 @@ pub fn requested(env: &BTreeMap<String, String>) -> Option<Restore> {
         Restore {
             id: id.to_owned(),
             backup: backup.to_owned(),
+            import: None,
         }
     })
 }
@@ -234,6 +286,10 @@ pub fn requested(env: &BTreeMap<String, String>) -> Option<Restore> {
 /// Whether a restore still has to be applied to the environment's directory.
 #[must_use]
 pub fn pending(dir: &Path, restore: &Restore) -> bool {
+    if restore.import.is_some() {
+        return std::fs::read_to_string(dir.join(IMPORTED))
+            .map_or(true, |done| !done.lines().any(|l| l.trim() == restore.id));
+    }
     std::fs::read_to_string(dir.join(MARKER)).map_or(true, |done| done.trim() != restore.id)
 }
 
@@ -721,6 +777,9 @@ pub async fn restore(
     (dir, prefix): (&Path, &str),
     restore: &Restore,
 ) -> Result<usize, String> {
+    if let Some((source, namespace)) = &restore.import {
+        return import(bucket, dir, (&self::prefix(source), namespace), restore).await;
+    }
     let key = format!("{prefix}backups/{}.json", restore.backup);
     let manifest = bucket
         .get(&key)
@@ -772,6 +831,100 @@ pub async fn restore(
     swapped?;
     std::fs::write(dir.join(MARKER), &restore.id).map_err(|e| e.to_string())?;
     Ok(manifest.files.len())
+}
+
+/// Puts the namespace `namespace` of another application's backup (`prefix`, its environment)
+/// into `dir` (opngw ADR-0134 §2): a Durable Object class moved here keeps its unique key, so its
+/// objects keep their ids. Only that namespace's files are fetched; a namespace that already holds
+/// objects here is never overwritten. Records the import in [`IMPORTED`]. Returns the number of
+/// files (0: the class had no objects).
+async fn import(
+    bucket: &dyn ObjectStore,
+    dir: &Path,
+    (prefix, namespace): (&str, &str),
+    restore: &Restore,
+) -> Result<usize, String> {
+    let manifest = bucket
+        .get(&format!("{prefix}backups/{}.json", restore.backup))
+        .await?
+        .ok_or_else(|| format!("backup {} of the source not found", restore.backup))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&manifest).map_err(|e| format!("backup {}: {e}", restore.backup))?;
+    let files: Vec<&ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|f| f.path.split_once('/').is_some_and(|(n, _)| n == namespace))
+        .collect();
+    if let Some(bad) = files.iter().find(|f| !safe_path(&f.path)) {
+        return Err(format!(
+            "backup {}: invalid path {:?}",
+            restore.backup, bad.path
+        ));
+    }
+    let target = dir.join(namespace);
+    let occupied = std::fs::read_dir(&target).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".sqlite"))
+    });
+    if occupied {
+        return Err(format!(
+            "the namespace {namespace} already has objects in this environment"
+        ));
+    }
+    let staging = dir.join(format!("{STAGING}-{}", restore.id));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(staging.join(namespace))
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    let fetched = async {
+        for file in &files {
+            let path = staging.join(&file.path);
+            if !bucket
+                .get_to_file(&format!("{prefix}files/{}", file.sha256), &path)
+                .await?
+            {
+                return Err(format!(
+                    "backup {}: {} is missing",
+                    restore.backup, file.path
+                ));
+            }
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != file.size || hex(&bytes) != file.sha256 {
+                return Err(format!(
+                    "backup {}: {} is damaged",
+                    restore.backup, file.path
+                ));
+            }
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = fetched {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let moved = (|| {
+        let io = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+        if target.exists() {
+            unguard(&target);
+            std::fs::remove_dir_all(&target).map_err(|e| io(&target, e))?;
+        }
+        std::fs::rename(staging.join(namespace), &target).map_err(|e| io(&target, e))?;
+        for file in std::fs::read_dir(&target)
+            .map_err(|e| io(&target, e))?
+            .filter_map(Result::ok)
+        {
+            hand_over(&file.path())?;
+        }
+        guard(&target)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    moved?;
+    let mut done = std::fs::read_to_string(dir.join(IMPORTED)).unwrap_or_default();
+    done.push_str(&restore.id);
+    done.push('\n');
+    std::fs::write(dir.join(IMPORTED), done).map_err(|e| e.to_string())?;
+    Ok(files.len())
 }
 
 /// Moves the namespaces of `dir` aside and those of `staging` in; the object host is stopped.

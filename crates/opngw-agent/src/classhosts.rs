@@ -858,6 +858,10 @@ impl ClassHosts {
         if let Some(restore) = crate::objects_backup::requested(&workload.env) {
             self.restore(&dir, &subdir(workload), &restore).await?;
         }
+        // Classes moved here from other applications (opngw ADR-0134 §2).
+        for import in crate::objects_backup::imports(&workload.env) {
+            self.restore(&dir, &subdir(workload), &import).await?;
+        }
         for namespace in namespaces {
             crate::objects_backup::namespace_dir(&dir.join(&namespace.unique_key))?;
         }

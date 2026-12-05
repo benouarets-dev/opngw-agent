@@ -2009,3 +2009,121 @@ async fn workerd_runs_worker_loaders() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): a Durable Object class moved to
+/// another application under another name keeps its objects when its namespace keeps the source's
+/// unique key and the namespace's directory is copied over (opngw ADR-0134 §2): ids come from the
+/// key, not from the class or the application.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_keeps_moved_objects_under_their_unique_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-objects-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = unique_key("old-app", "production", "ChatRoom");
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    // One host per application, each with its own objects directory.
+    let run = async |app: &str, class: &str, copy_from: Option<&std::path::Path>| -> String {
+        let host_dir = dir.join(app);
+        let objects = host_dir.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        if let Some(from) = copy_from {
+            std::fs::create_dir_all(objects.join(&key)).unwrap();
+            for file in std::fs::read_dir(from.join(&key)).unwrap().flatten() {
+                std::fs::copy(file.path(), objects.join(&key).join(file.file_name())).unwrap();
+            }
+        }
+        std::fs::create_dir_all(host_dir.join("w/chat")).unwrap();
+        std::fs::write(
+            host_dir.join("w/chat/index.js"),
+            format!(
+                r#"import {{ DurableObject }} from "cloudflare:workers";
+                export class {class} extends DurableObject {{
+                  async increment() {{
+                    const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+                    await this.ctx.storage.put("n", n);
+                    return n;
+                  }}
+                }}
+                export default {{ async fetch(request, env) {{
+                  return new Response(String(await env.rooms.getByName("lobby").increment()));
+                }} }}"#
+            ),
+        )
+        .unwrap();
+        let (health, port) = (free(), free());
+        let mut chat = worker("chat", port, "app-prod", &[]);
+        chat.isolate.compatibility_flags.clear();
+        chat.namespaces = vec![Namespace {
+            class_name: class.into(),
+            unique_key: key.clone(),
+        }];
+        chat.objects = vec![ObjectBinding {
+            name: "rooms".into(),
+            class_name: class.into(),
+            service: "chat".into(),
+        }];
+        let config = render(&Host {
+            workers: vec![chat],
+            objects: true,
+            heap_mib: None,
+        })
+        .replace("*:", "127.0.0.1:")
+        .replace(CONFIG_DIR, &host_dir.to_string_lossy());
+        std::fs::write(host_dir.join("config.capnp"), config).unwrap();
+        let mut child = tokio::process::Command::new(&binary)
+            .arg("serve")
+            .arg(host_dir.join("config.capnp"))
+            .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+            .arg(format!(
+                "--directory-path={OBJECTS_SERVICE}={}",
+                objects.display()
+            ))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let get = || async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .ok()?;
+            stream
+                .write_all(b"GET / HTTP/1.0\r\nhost: x\r\n\r\n")
+                .await
+                .ok()?;
+            let mut out = String::new();
+            stream.read_to_string(&mut out).await.ok()?;
+            out.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
+        };
+        let mut last = None;
+        for _ in 0..100 {
+            last = get().await;
+            if last.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let second = get().await;
+        child.kill().await.unwrap();
+        let _ = child.wait().await;
+        format!(
+            "{} {}",
+            last.unwrap_or_default(),
+            second.unwrap_or_default()
+        )
+    };
+    assert_eq!(run("old-app", "ChatRoom", None).await, "1 2");
+    let old_objects = dir.join("old-app/objects");
+    assert_eq!(run("new-app", "Room", Some(&old_objects)).await, "3 4");
+    let _ = std::fs::remove_dir_all(&dir);
+}

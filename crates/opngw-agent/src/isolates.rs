@@ -231,6 +231,9 @@ struct Plan {
     /// A restore of the object host's Durable Objects, applied before it starts (opngw
     /// ADR-0092).
     restore: Option<crate::objects_backup::Restore>,
+    /// Durable Object classes moved here from other applications, applied after `restore`
+    /// (opngw ADR-0134 §2).
+    imports: Vec<crate::objects_backup::Restore>,
     /// The directories of the object host's namespaces (their `uniqueKey`s), made by the runner
     /// before it starts (opngw ADR-0092 addendum).
     namespaces: Vec<String>,
@@ -608,6 +611,15 @@ impl Hosts {
                 .iter()
                 .find_map(|d| crate::objects_backup::requested(&d.workload.env))
         });
+        let imports = if objects.is_some() {
+            members
+                .iter()
+                .map(|d| crate::objects_backup::imports(&d.workload.env))
+                .find(|i| !i.is_empty())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let namespaces: Vec<String> = match (&objects, members.first()) {
             (Some(_), Some(first)) => described
                 .iter()
@@ -781,6 +793,7 @@ impl Hosts {
             "sockets": sockets,
             "objects": objects,
             "restore": restore.as_ref().map(|r| &r.id),
+            "imports": imports.iter().map(|r| &r.id).collect::<Vec<_>>(),
             "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
             // A new version whose bundle is byte for byte the old one's (a rebuild) still gets
             // a generation of its own: the report names the version a generation runs.
@@ -801,6 +814,7 @@ impl Hosts {
             sockets,
             objects,
             restore,
+            imports,
             namespaces,
         }))
     }
@@ -1022,6 +1036,9 @@ impl Hosts {
             objects_dir(&dir)?;
             if let Some(restore) = &plan.restore {
                 self.restore_objects(&dir, subdir, restore).await?;
+            }
+            for import in &plan.imports {
+                self.restore_objects(&dir, subdir, import).await?;
             }
             for namespace in &plan.namespaces {
                 crate::objects_backup::namespace_dir(&dir.join(namespace))?;

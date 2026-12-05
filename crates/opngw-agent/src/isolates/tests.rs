@@ -15,6 +15,7 @@ fn plan(sockets: Option<&str>) -> Plan {
         sockets: sockets.map(str::to_owned),
         objects: None,
         restore: None,
+        imports: Vec::new(),
         namespaces: Vec::new(),
     }
 }
