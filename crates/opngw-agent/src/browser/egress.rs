@@ -205,28 +205,33 @@ impl Egress {
             .is_some_and(|networks| networks.iter().any(|n| n.contains(ip)))
     }
 
-    /// Resolves `host` and connects to its first permitted address; `None` if none is.
-    async fn connect(&self, peer: IpAddr, host: &str, port: u16) -> Option<TcpStream> {
+    /// Resolves `host` with the runner's resolver and connects to its first address that answers,
+    /// if every address is permitted.
+    async fn connect(&self, peer: IpAddr, host: &str, port: u16) -> Result<TcpStream, Refusal> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let addresses: Vec<SocketAddr> =
-            tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host, port)))
-                .await
-                .ok()?
-                .ok()?
-                .collect();
+            match tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(found)) => found.collect(),
+                Ok(Err(_)) | Err(_) => Vec::new(),
+            };
+        if addresses.is_empty() {
+            tracing::info!(%peer, host, "browser egress: the host does not resolve");
+            return Err(Refusal::Unresolved);
+        }
         for address in &addresses {
             if !self.permits(peer, address.ip()).await {
                 tracing::info!(%peer, host, %address, "browser egress refused");
-                return None;
+                return Err(Refusal::Denied);
             }
         }
-        for address in addresses {
+        for address in &addresses {
             if let Ok(Ok(stream)) = tokio::time::timeout(TIMEOUT, TcpStream::connect(address)).await
             {
-                return Some(stream);
+                return Ok(stream);
             }
         }
-        None
+        tracing::info!(%peer, host, ?addresses, "browser egress: no address answered");
+        Err(Refusal::Unreachable)
     }
 
     /// One proxied connection: `CONNECT host:port` (TLS, `WebSockets`) or a plain HTTP request in
@@ -246,10 +251,11 @@ impl Egress {
         );
         if method.eq_ignore_ascii_case("CONNECT") {
             let Some((host, port)) = split_host_port(target, 443) else {
-                return refuse(&mut client, 400).await;
+                return refuse(&mut client, Refusal::Invalid).await;
             };
-            let Some(mut upstream) = self.connect(peer, &host, port).await else {
-                return refuse(&mut client, 403).await;
+            let mut upstream = match self.connect(peer, &host, port).await {
+                Ok(upstream) => upstream,
+                Err(refusal) => return refuse(&mut client, refusal).await,
             };
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -263,14 +269,15 @@ impl Egress {
             return Ok(());
         }
         let Some(rest) = target.strip_prefix("http://") else {
-            return refuse(&mut client, 400).await;
+            return refuse(&mut client, Refusal::Invalid).await;
         };
         let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
         let Some((host, port)) = split_host_port(authority, 80) else {
-            return refuse(&mut client, 400).await;
+            return refuse(&mut client, Refusal::Invalid).await;
         };
-        let Some(mut upstream) = self.connect(peer, &host, port).await else {
-            return refuse(&mut client, 403).await;
+        let mut upstream = match self.connect(peer, &host, port).await {
+            Ok(upstream) => upstream,
+            Err(refusal) => return refuse(&mut client, refusal).await,
         };
         let mut out = format!("{method} {path} {version}\r\n");
         for line in lines.take_while(|l| !l.is_empty()) {
@@ -338,14 +345,33 @@ fn split_host_port(authority: &str, default: u16) -> Option<(String, u16)> {
     (!host.is_empty()).then_some((host, port))
 }
 
-async fn refuse(client: &mut TcpStream, status: u16) -> Result<(), String> {
-    let (reason, text) = if status == 403 {
-        (
+/// Why the proxy did not connect a browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Not a proxy request it serves.
+    Invalid,
+    /// An address of the host is not public (nor allowed).
+    Denied,
+    /// The runner's resolver does not know the host.
+    Unresolved,
+    /// No address of the host accepted the connection.
+    Unreachable,
+}
+
+async fn refuse(client: &mut TcpStream, refusal: Refusal) -> Result<(), String> {
+    let (status, reason, text) = match refusal {
+        Refusal::Invalid => (400, "Bad Request", "opngw: invalid proxy request"),
+        Refusal::Denied => (
+            403,
             "Forbidden",
             "opngw: the browser may reach public addresses only (ADR-0130)",
-        )
-    } else {
-        ("Bad Request", "opngw: invalid proxy request")
+        ),
+        Refusal::Unresolved => (
+            502,
+            "Bad Gateway",
+            "opngw: the host name does not resolve (DNS of the runner)",
+        ),
+        Refusal::Unreachable => (502, "Bad Gateway", "opngw: the host did not answer"),
     };
     let answer = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -504,5 +530,10 @@ mod tests {
         assert!(egress.permits(ip("127.0.0.1"), ip("1.1.1.1")).await);
         egress.forget(ip("127.0.0.1"));
         assert!(!egress.permits(ip("127.0.0.1"), ip("10.9.1.2")).await);
+        // A name the resolver does not know is not reported as a private address.
+        let unknown = "GET http://opngw-egress-test.invalid/ HTTP/1.1\r\nHost: x\r\n\r\n";
+        let answer = ask(egress.address, unknown).await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        assert!(answer.contains("does not resolve"), "{answer}");
     }
 }
