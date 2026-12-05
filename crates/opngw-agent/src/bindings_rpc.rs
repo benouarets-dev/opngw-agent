@@ -13,10 +13,12 @@ mod e2e;
 mod email;
 mod images;
 mod kv;
+mod media;
 pub(crate) mod objects;
 mod queue;
 mod s3;
 mod service;
+mod stream;
 mod vectorize;
 mod workflow;
 
@@ -211,6 +213,8 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "vectorize" => "vectorize",
         "browser" => "browser",
         "images" => "images",
+        "stream" => "stream",
+        "media" => "media",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -265,6 +269,8 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "vectorize" => vectorize::serve(request, caller, binding, rest.unwrap_or("")).await,
         "browser" => browser::serve(request, caller, binding, rest.unwrap_or("")).await,
         "images" => images::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "stream" => stream::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "media" => media::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
