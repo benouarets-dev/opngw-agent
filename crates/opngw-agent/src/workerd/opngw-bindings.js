@@ -32,6 +32,20 @@ var InstanceNotFoundError = class extends NotFoundError {
 var WorkflowNotFoundError = class extends NotFoundError {
   name = "WorkflowNotFoundError";
 };
+var MessageNotFoundError = class extends NotFoundError {
+  name = "MessageNotFoundError";
+};
+var RejectedError = class extends OpngwError {
+  name = "RejectedError";
+};
+var RateLimitedError = class extends OpngwError {
+  name = "RateLimitedError";
+  retryAfter;
+  constructor(code, message, status = 0, options) {
+    super(code, message, status, options);
+    this.retryAfter = options?.retryAfter;
+  }
+};
 var InstanceExistsError = class extends OpngwError {
   name = "InstanceExistsError";
 };
@@ -214,6 +228,8 @@ function codeOfStatus(status, kind) {
       return "precondition_failed";
     case 413:
       return "too_large";
+    case 429:
+      return "rate_limited";
     case 507:
       return "full";
     case 416:
@@ -280,6 +296,23 @@ async function errorFromResponse(response, context, kind = {}) {
       return new InstanceFinishedError(code, text, status);
     case "busy":
       return new InstanceBusyError(code, text, status);
+    case "message_not_found":
+      return new MessageNotFoundError(code, text, status);
+    case "from_not_allowed":
+    case "destination_not_allowed":
+    case "domain_not_verified":
+    case "recipient_suppressed":
+      return new RejectedError(code, text, status);
+    case "rate_limited":
+    case "queue_full": {
+      const seconds = Number(response.headers.get("retry-after") ?? "");
+      return new RateLimitedError(
+        code,
+        text,
+        status,
+        response.headers.has("retry-after") && Number.isFinite(seconds) && seconds >= 0 ? { retryAfter: seconds } : {}
+      );
+    }
     case "unavailable":
     case "overloaded":
       return new UnavailableError(code, text, status);
@@ -597,6 +630,33 @@ var BindingsRpc = class {
   async workflowEvent(name, id, event) {
     const res = await this.workflowCall(name, "POST", `/${encodeURIComponent(id)}/events`, event);
     await res.body?.cancel();
+  }
+  // --- Email (ADR-0108) ------------------------------------------------------------------
+  /**
+   * `POST /v1/email/{name}/messages` (structured or `{"from", "to", "raw"}`, optional
+   * `Idempotency-Key`) → `202` with the message, `200` on an idempotent replay.
+   */
+  async emailSend(name, body, idempotencyKey) {
+    const ctx = `email ${name}`;
+    const headers = { "content-type": "application/json" };
+    if (idempotencyKey !== void 0) headers["idempotency-key"] = idempotencyKey;
+    const res = await this.expectOk(
+      await this.call(
+        `${this.baseUrl}/v1/email/${encodeURIComponent(name)}/messages`,
+        { method: "POST", headers, body: JSON.stringify(body) },
+        ctx
+      ),
+      ctx
+    );
+    const replayed = res.status === 200 || res.headers.get("idempotent-replayed")?.toLowerCase() === "true";
+    return { view: await res.json(), replayed };
+  }
+  /** `GET /v1/email/{name}/messages/{id}`: the message and its delivery events. */
+  async emailStatus(name, id) {
+    const ctx = `email ${name}`;
+    const url = `${this.baseUrl}/v1/email/${encodeURIComponent(name)}/messages/${encodeURIComponent(id)}`;
+    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    return await res.json();
   }
   // --- Services -----------------------------------------------------------------------------
   /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
