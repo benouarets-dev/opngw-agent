@@ -1414,6 +1414,7 @@ dependencies = [
  "opngw-workerd",
  "prost",
  "rcgen",
+ "regex",
  "ring",
  "rusqlite",
  "rustls",

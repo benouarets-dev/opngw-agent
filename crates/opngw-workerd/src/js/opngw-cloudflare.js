@@ -356,3 +356,10 @@ export function email(env) {
 export function vectorize(env) {
   return sdk.vectorize(env);
 }
+
+// Browser Run (opngw ADR-0130): the SDK's binding has Cloudflare's shape for
+// @cloudflare/puppeteer and @cloudflare/playwright (fetch on Cloudflare's paths, acquire, launch,
+// connectSession, listSessions, getSession, closeSession, history, limits, quickAction).
+export function browser(env) {
+  return sdk.browser(env);
+}

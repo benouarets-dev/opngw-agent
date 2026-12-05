@@ -201,6 +201,146 @@ function toJson(body) {
   return used ? text.replace(used.text, "$1") : text;
 }
 
+// src/images.ts
+var ImagesError = class extends Error {
+  name = "ImagesError";
+  code;
+  constructor(code, message, options) {
+    super(`IMAGES_TRANSFORM_ERROR ${code}: ${message}`, options);
+    this.code = code;
+  }
+};
+var FORMATS = {
+  avif: "image/avif",
+  webp: "image/webp",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif"
+};
+function outputMimeType(format) {
+  if (typeof format !== "string" || !format) throw new ImagesError(9401, "output format is missing");
+  const f = format.toLowerCase();
+  const mime = FORMATS[f] ?? (Object.values(FORMATS).includes(f) ? f : void 0);
+  if (mime) return mime;
+  if (f === "rgb" || f === "rgba")
+    throw new ImagesError(9432, `output format ${format} is not supported`);
+  throw new ImagesError(9401, `unknown output format ${format}`);
+}
+async function readAll(stream, options) {
+  const chunks = [];
+  let size = 0;
+  const reader = stream.getReader();
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  if (options?.encoding !== "base64") return out;
+  const binary = atob(new TextDecoder().decode(out).replace(/\s+/g, ""));
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+function streamOf(bytes2) {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes2);
+      controller.close();
+    }
+  });
+}
+var ImageTransformationResult = class {
+  constructor(bytes2, type) {
+    this.bytes = bytes2;
+    this.type = type;
+  }
+  /** The image as a response with its `content-type` (and the headers given). */
+  response(options) {
+    const headers = new Headers(options?.headers);
+    headers.set("content-type", this.type);
+    return new Response(this.bytes, { headers });
+  }
+  contentType() {
+    return this.type;
+  }
+  /** The image's bytes; base64 text with `encoding: "base64"`. */
+  image(options) {
+    if (options?.encoding !== "base64") return streamOf(this.bytes);
+    let binary = "";
+    for (const b of this.bytes) binary += String.fromCharCode(b);
+    return streamOf(new TextEncoder().encode(btoa(binary)));
+  }
+};
+var ImageTransformer = class _ImageTransformer {
+  constructor(backend, input, inputOptions) {
+    this.backend = backend;
+    this.input = input;
+    this.inputOptions = inputOptions;
+  }
+  transforms = [];
+  draws = [];
+  bytes;
+  transform(transform) {
+    this.transforms.push({ ...transform });
+    return this;
+  }
+  /** Draws an image (or another chain's result, its transformations applied) over this one. */
+  draw(image, options = {}) {
+    this.draws.push({ source: image, options: { ...options } });
+    return this;
+  }
+  /** Runs the chain and returns the image in `options.format`. */
+  async output(options) {
+    const output = { ...options, format: outputMimeType(options?.format) };
+    const wire = { transforms: this.transforms, draws: [], output };
+    const parts = [];
+    for (const [i, d] of this.draws.entries()) {
+      const { composite, ...rest } = d.options;
+      if (composite !== void 0 && composite !== "over")
+        throw new ImagesError(9432, `composite ${composite} is not supported`);
+      let transforms = [];
+      if (d.source instanceof _ImageTransformer) {
+        if (d.source.draws.length) throw new ImagesError(9432, "nested draws are not supported");
+        transforms = d.source.transforms;
+        parts.push(await d.source.read());
+      } else parts.push(await readAll(d.source));
+      wire.draws.push({ image: `draw-${i}`, transforms, ...rest });
+    }
+    const answer = await this.backend.transform(wire, await this.read(), parts);
+    return new ImageTransformationResult(answer.body, answer.contentType);
+  }
+  read() {
+    this.bytes ??= readAll(this.input, this.inputOptions);
+    return this.bytes;
+  }
+};
+var ImagesBinding = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  kind = "images";
+  /** Format, size and dimensions of an image (SVG: the format only). */
+  async info(stream, options) {
+    return await this.backend.info(await readAll(stream, options));
+  }
+  /** Starts a chain of transformations on an image. */
+  input(stream, options) {
+    return new ImageTransformer(this.backend, stream, options);
+  }
+  /** Text overlays are not supported on opngw: throws ImagesError 9432. */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  text(content, options) {
+    throw new ImagesError(9432, "text overlays are not supported");
+  }
+};
+
 // src/transport.ts
 var HTTP_METADATA_HEADERS = [
   ["contentType", "content-type"],
@@ -321,7 +461,8 @@ async function errorFromResponse(response, context, kind = {}) {
     case "recipient_suppressed":
       return new RejectedError(code, text, status);
     case "rate_limited":
-    case "queue_full": {
+    case "queue_full":
+    case "too_many_sessions": {
       const seconds = Number(response.headers.get("retry-after") ?? "");
       return new RateLimitedError(
         code,
@@ -712,6 +853,84 @@ var BindingsRpc = class {
     const ctx = `vectorize ${name}`;
     const url = `${this.baseUrl}/v1/vectorize/${encodeURIComponent(name)}`;
     const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    return res.json();
+  }
+  // --- Images (ADR-0131 §2) ----------------------------------------------------------------
+  /** An `images_<code>` refusal as Cloudflare's ImagesError, any other as the RPC's error. */
+  async imagesOk(response, context) {
+    if (response.ok) return response;
+    let code = "";
+    let message = "";
+    try {
+      const body = await response.clone().json();
+      if (typeof body.error?.code === "string") code = body.error.code;
+      if (typeof body.error?.message === "string") message = body.error.message;
+    } catch {
+    }
+    code ||= response.headers.get(ERROR_HEADER) ?? "";
+    const m = /^images_(\d+)$/.exec(code);
+    if (m)
+      throw new ImagesError(
+        Number(m[1]),
+        message || response.statusText || `HTTP ${response.status}`
+      );
+    throw await errorFromResponse(response, context);
+  }
+  /** `POST /v1/images/{name}/info` with the image; format, size and dimensions. */
+  async imagesInfo(name, image) {
+    const ctx = `images ${name}`;
+    const res = await this.imagesOk(
+      await this.call(
+        `${this.baseUrl}/v1/images/${encodeURIComponent(name)}/info`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: image
+        },
+        ctx
+      ),
+      ctx
+    );
+    return res.json();
+  }
+  /**
+   * `POST /v1/images/{name}/transform`, multipart: `options` (JSON), `image` and `draw-<n>`; the
+   * transformed image and its content type.
+   */
+  async imagesTransform(name, options, image, draws) {
+    const ctx = `images ${name}`;
+    const form = new FormData();
+    form.append("options", new Blob([JSON.stringify(options)], { type: "application/json" }));
+    form.append("image", new Blob([image]), "image");
+    draws.forEach(
+      (d, i) => form.append(`draw-${i}`, new Blob([d]), `draw-${i}`)
+    );
+    const res = await this.imagesOk(
+      await this.call(
+        `${this.baseUrl}/v1/images/${encodeURIComponent(name)}/transform`,
+        { method: "POST", body: form },
+        ctx
+      ),
+      ctx
+    );
+    return {
+      body: new Uint8Array(await res.arrayBuffer()),
+      contentType: res.headers.get("content-type") ?? options.output.format
+    };
+  }
+  // --- Browsers (ADR-0130) ------------------------------------------------------------------
+  /** The URL of `/v1/browser/{name}{path}`. */
+  browserUrl(name, path) {
+    return `${this.baseUrl}/v1/browser/${encodeURIComponent(name)}${path}`;
+  }
+  /** `ANY /v1/browser/{name}{path}`: the raw answer, whatever its status. */
+  browserFetch(name, path, init = {}) {
+    return this.call(this.browserUrl(name, path), init, `browser ${name}`);
+  }
+  /** `ANY /v1/browser/{name}{path}` with a JSON answer; a failed call throws its error. */
+  async browserCall(name, path, init = {}) {
+    const ctx = `browser ${name}`;
+    const res = await this.expectOk(await this.call(this.browserUrl(name, path), init, ctx), ctx);
     return res.json();
   }
   // --- Services -----------------------------------------------------------------------------
@@ -2493,6 +2712,87 @@ function vectorize(env) {
     describe: () => rpc.vectorizeDescribe(env.name)
   });
 }
+function images(env) {
+  const rpc = rpcOf(env);
+  return new ImagesBinding(env.name, {
+    info: (image) => rpc.imagesInfo(env.name, image),
+    transform: (options, image, draws) => rpc.imagesTransform(env.name, options, image, draws)
+  });
+}
+function unsupportedInOpngw(what) {
+  return new UnsupportedError(
+    "unsupported_in_opngw",
+    `${what} of Cloudflare's browser binding is not available on opngw (ADR-0130)`
+  );
+}
+function browser(env) {
+  const base = `${BASE}/v1/browser/${encodeURIComponent(env.name)}`;
+  const send = (path, init) => env.rpc.fetch(`${base}${path}`, init);
+  const json = async (path, init) => {
+    const res = await send(path, init);
+    if (!res.ok) throw await errorFromResponse(res, `browser ${env.name}`);
+    return res.json();
+  };
+  const session = (id) => `/v1/devtools/browser/${encodeURIComponent(id)}`;
+  const checkOptions = (options) => {
+    for (const key of ["recording", "guardrails", "outboundByHost"]) {
+      if (options?.[key] !== void 0) throw unsupportedInOpngw(`the option ${key}`);
+    }
+  };
+  const acquire = async (options) => {
+    checkOptions(options);
+    const query = options?.keepAlive !== void 0 ? `?keep_alive=${options.keepAlive}` : "";
+    return await json(`/v1/devtools/browser${query}`, { method: "POST" });
+  };
+  const connectSession = (sessionId) => Promise.resolve({
+    sessionId,
+    webSocket: {
+      fetch: (_input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set("upgrade", "websocket");
+        return send(session(sessionId), { ...init, method: "GET", headers, body: null });
+      }
+    }
+  });
+  return {
+    fetch: (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      return env.rpc.fetch(`${base}${url.pathname}${url.search}`, request);
+    },
+    acquire,
+    launch: async (options) => connectSession((await acquire(options)).sessionId),
+    connectSession,
+    listSessions: async () => (await json("/v1/sessions")).sessions ?? [],
+    getSession: async (sessionId) => {
+      const res = await send(session(sessionId));
+      if (res.status === 404) {
+        const error = await errorFromResponse(res, `browser ${env.name}`);
+        if (error.code === "binding_not_found") throw error;
+        return null;
+      }
+      if (!res.ok) throw await errorFromResponse(res, `browser ${env.name}`);
+      return await res.json();
+    },
+    closeSession: (sessionId) => json(session(sessionId), { method: "DELETE" }),
+    history: async () => (await json("/v1/history")).history ?? [],
+    limits: () => json("/v1/limits"),
+    quickAction: (action, body) => send(`/quick/${encodeURIComponent(action)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }),
+    getLiveView: () => {
+      throw unsupportedInOpngw("Live View");
+    },
+    script: () => {
+      throw unsupportedInOpngw("script");
+    },
+    get devtools() {
+      throw unsupportedInOpngw("devtools");
+    }
+  };
+}
 function queue(env) {
   const rpc = rpcOf(env);
   return new QueueBinding(env.name, {
@@ -2556,8 +2856,10 @@ function postgres(env) {
   });
 }
 export {
+  browser,
   bucket,
   durable_object,
+  images,
   kv,
   postgres,
   queue,

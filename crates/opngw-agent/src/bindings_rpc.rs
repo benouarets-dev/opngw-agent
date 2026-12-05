@@ -7,6 +7,7 @@
 //! data service goes over mutual TLS to the gateways' bindings listener, like the native
 //! protocols.
 
+pub(crate) mod browser;
 #[cfg(test)]
 mod e2e;
 mod email;
@@ -207,6 +208,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "workflow" => "workflow",
         "email" => "email",
         "vectorize" => "vectorize",
+        "browser" => "browser",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -259,6 +261,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "workflow" => workflow::serve(request, caller, binding, rest.unwrap_or("")).await,
         "email" => email::serve(request, caller, binding, rest.unwrap_or("")).await,
         "vectorize" => vectorize::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "browser" => browser::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }

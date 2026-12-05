@@ -70,6 +70,8 @@ pub struct Options {
     /// How long a class host of a sleeping environment runs after its last activity (opngw
     /// ADR-0121 §2).
     pub class_host_idle: Duration,
+    /// Image of the browser sessions (opngw ADR-0130).
+    pub browser_image: String,
 }
 
 /// Isolate settings by workload id.
@@ -257,6 +259,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         ));
         // Events for class hosts of sleeping environments start them (ADR-0121 §2).
         tokio::spawn(crate::classhosts::receive_wakes(proxy.dir.clone()));
+        // Browser sessions of the `browser` bindings (ADR-0130).
+        tokio::spawn(crate::browser::run(
+            proxy.dir.clone(),
+            Docker::new(&options.docker_socket),
+            options.browser_image.clone(),
+        ));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),

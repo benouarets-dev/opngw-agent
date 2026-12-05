@@ -10,6 +10,7 @@ mod bindings;
 mod bindings_pg;
 mod bindings_rpc;
 mod bindsync;
+mod browser;
 mod build;
 mod classhosts;
 mod database;
@@ -256,6 +257,10 @@ struct RunArgs {
         value_parser = isolates::parse_host_idle
     )]
     class_host_idle: std::time::Duration,
+    /// Image of the browser sessions of `browser` bindings: Chromium's headless shell with
+    /// `DevTools` on port 9222 (opngw ADR-0130).
+    #[arg(long, env = "OPNGW_BROWSER_IMAGE", default_value = browser::DEFAULT_IMAGE)]
+    browser_image: String,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -720,6 +725,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         isolate_sharing,
         isolate_host_idle,
         class_host_idle,
+        browser_image,
         pretty,
     } = options;
     init_logging(pretty);
@@ -766,6 +772,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
             dir: bindings_dir,
         }),
         class_host_idle,
+        browser_image,
     })
     .await
 }
