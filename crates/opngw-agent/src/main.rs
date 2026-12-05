@@ -290,11 +290,6 @@ struct ServiceArgs {
     /// default `127.0.0.1:9000` (storage) or `127.0.0.1:9100` (database).
     #[arg(long, env = "OPNGW_LISTEN")]
     listen: Option<std::net::SocketAddr>,
-    /// Database nodes: where the other database nodes reach this node's API to pull read
-    /// replicas (`http(s)://host:port`, opngw ADR-0125); without it the node's databases have
-    /// no replicas.
-    #[arg(long, env = "OPNGW_ADVERTISE_URL")]
-    advertise_url: Option<String>,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -801,7 +796,6 @@ async fn database_command(options: ServiceArgs) -> Result<(), String> {
         state_dir,
         data_dir,
         listen,
-        advertise_url: options.advertise_url,
     })
     .await
 }
