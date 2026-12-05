@@ -899,6 +899,8 @@ impl Runner {
                     version: assignment.version,
                     error: error.chars().take(1024).collect(),
                     containers: Vec::new(),
+                    // Object hosts go in classhosts::Report.
+                    ..Default::default()
                 };
                 return (report, Vec::new());
             }
@@ -955,6 +957,7 @@ impl Runner {
             version: assignment.version,
             error,
             containers,
+            ..Default::default()
         };
         (report, object_hosts)
     }

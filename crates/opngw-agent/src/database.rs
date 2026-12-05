@@ -594,6 +594,7 @@ mod branch_tests {
                 ..Default::default()
             }],
             backup: None,
+            ..Default::default()
         };
         let decoded = DatabaseState::decode(old.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded.version, 3);
