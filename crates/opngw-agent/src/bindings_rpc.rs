@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 mod e2e;
+mod email;
 mod kv;
 pub(crate) mod objects;
 mod queue;
@@ -203,6 +204,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "kv" => "kv",
         "queue" => "queue",
         "workflow" => "workflow",
+        "email" => "email",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -253,6 +255,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "kv" => kv::serve(request, caller, binding, rest.unwrap_or("")).await,
         "queue" => queue::serve(request, caller, binding, rest.unwrap_or("")).await,
         "workflow" => workflow::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "email" => email::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }

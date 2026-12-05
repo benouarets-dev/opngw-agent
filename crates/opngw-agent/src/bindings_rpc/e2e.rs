@@ -144,7 +144,7 @@ async fn setup_at(address: &str) -> Setup {
         .unwrap_or_else(|e| fail(e));
     let control_address = control_listener.local_addr().unwrap_or_else(|e| fail(e));
     tokio::spawn(async move {
-        let _ = axum::serve(control_listener, workflows()).await;
+        let _ = axum::serve(control_listener, workflows().merge(emails())).await;
     });
     let pki = crate::testing::pki();
     // `down.binding.opngw` has no route: the gateway closes the connection as it does when no
@@ -160,6 +160,7 @@ async fn setup_at(address: &str) -> Setup {
             ("jobs-dlq.binding.opngw", database_address),
             ("payments.binding.opngw", service_address),
             ("checkout.binding.opngw", control_address),
+            ("mail.binding.opngw", control_address),
         ],
     )
     .await;
@@ -236,6 +237,13 @@ async fn setup_at(address: &str) -> Setup {
                     ..Binding::default()
                 },
                 Binding {
+                    name: "mail".into(),
+                    kind: "email".into(),
+                    caller: "a/production".into(),
+                    token: EMAIL_TOKEN.into(),
+                    ..Binding::default()
+                },
+                Binding {
                     name: "checkout".into(),
                     kind: "workflow".into(),
                     component: "checkout".into(),
@@ -300,6 +308,108 @@ async fn enable_versioning(storage: SocketAddr, binding: &Binding) {
     .unwrap_or_else(|e| fail(e.message().to_owned()));
     let answer = call(storage, request).await;
     assert_eq!(answer.status, 200, "{:?}", answer.body);
+}
+
+/// The environment's email token the stand-in control plane takes.
+const EMAIL_TOKEN: &str = "mail-token";
+
+/// A stand-in for the control plane's bindings API (opngw ADR-0108 §8) for the email binding
+/// `mail` of `a/production`: senders on `example.com` only, messages kept with their events,
+/// idempotency keys replayed, `busy@…` rate limited.
+fn emails() -> axum::Router {
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+
+    type Messages = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>;
+    fn problem(status: StatusCode, code: &'static str) -> axum::response::Response {
+        (
+            status,
+            [("x-opngw-error", code)],
+            axum::Json(json!({ "error": { "code": code, "message": code } })),
+        )
+            .into_response()
+    }
+    let authorized = |headers: &HeaderMap| {
+        headers.get("authorization").and_then(|v| v.to_str().ok())
+            == Some(&format!("Bearer {EMAIL_TOKEN}"))
+    };
+    let base = "/v1/environments/a/production/email/mail/messages";
+    let messages: Messages = Arc::default();
+    axum::Router::new()
+        .route(
+            base,
+            axum::routing::post(
+                move |State(messages): State<Messages>, headers: HeaderMap, body: Bytes| async move {
+                    if !authorized(&headers) {
+                        return problem(StatusCode::UNAUTHORIZED, "denied");
+                    }
+                    let Ok(input) = serde_json::from_slice::<Value>(&body) else {
+                        return problem(StatusCode::BAD_REQUEST, "invalid");
+                    };
+                    let from = input["from"].as_str().unwrap_or_default().to_owned();
+                    if !from.ends_with("@example.com") {
+                        return problem(StatusCode::FORBIDDEN, "from_not_allowed");
+                    }
+                    let to: Vec<Value> = match &input["to"] {
+                        Value::String(one) => vec![Value::String(one.to_lowercase())],
+                        Value::Array(list) => list.clone(),
+                        _ => return problem(StatusCode::BAD_REQUEST, "invalid"),
+                    };
+                    if to.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("busy@"))) {
+                        let mut answer = problem(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+                        answer
+                            .headers_mut()
+                            .insert("retry-after", axum::http::HeaderValue::from_static("7"));
+                        return answer;
+                    }
+                    let key = headers
+                        .get("idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let mut map = messages.lock().unwrap_or_else(|e| fail(e.to_string()));
+                    if let Some(key) = &key
+                        && let Some(earlier) = map.values().find(|m| m["key"] == key.as_str())
+                    {
+                        let mut answer = axum::Json(earlier.clone()).into_response();
+                        answer.headers_mut().insert(
+                            "idempotent-replayed",
+                            axum::http::HeaderValue::from_static("true"),
+                        );
+                        return answer;
+                    }
+                    let id = Uuid::new_v4().to_string();
+                    let message = json!({
+                        "id": id, "status": "queued", "from": from, "recipients": to,
+                        "raw": input.get("raw").is_some(), "key": key,
+                    });
+                    map.insert(id, message.clone());
+                    (StatusCode::ACCEPTED, axum::Json(message)).into_response()
+                },
+            ),
+        )
+        .route(
+            &format!("{base}/{{id}}"),
+            axum::routing::get(
+                move |State(messages): State<Messages>,
+                      headers: HeaderMap,
+                      Path(id): Path<String>| async move {
+                    if !authorized(&headers) {
+                        return problem(StatusCode::UNAUTHORIZED, "denied");
+                    }
+                    let map = messages.lock().unwrap_or_else(|e| fail(e.to_string()));
+                    match map.get(&id) {
+                        Some(m) => {
+                            let mut m = m.clone();
+                            m["events"] = json!([{ "type": "queued" }]);
+                            axum::Json(m).into_response()
+                        }
+                        None => problem(StatusCode::NOT_FOUND, "message_not_found"),
+                    }
+                },
+            ),
+        )
+        .with_state(messages)
 }
 
 /// The environment's workflows token the stand-in control plane takes.
@@ -1556,7 +1666,7 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     // Printed for the scripts that start this mode (cargo test --nocapture).
     println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
     println!(
-        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"archive":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"archive":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"mail":{{"kind":"email"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
     );
     println!("serving the bindings RPC for {seconds} s");
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
@@ -1709,4 +1819,63 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
     );
     let _ = child.kill().await;
     let _ = std::fs::remove_file(&socket);
+}
+
+/// An email binding through the RPC reaches the control plane's bindings API over the gateways'
+/// bindings listener, with the environment in the path and its email token; statuses, codes,
+/// `Retry-After` and `Idempotent-Replayed` come back unchanged (opngw ADR-0108 §8).
+#[tokio::test]
+async fn email_bindings_reach_the_control_plane() {
+    let setup = setup().await;
+    let rpc = async |method: &str, path: &str, payload: Option<Value>, key: Option<&str>| {
+        let body = payload.map_or_else(super::empty, |v| super::full(v.to_string()));
+        let mut builder = request(method, &format!("/v1/email/{path}"))
+            .header("content-type", "application/json");
+        if let Some(key) = key {
+            builder = builder.header("idempotency-key", key);
+        }
+        call(setup.rpc, builder.body(body).unwrap_or_else(|e| fail(e))).await
+    };
+    let message = json!({ "from": "noreply@example.com", "to": "Ops@Customer.example", "subject": "Hi", "text": "Hi" });
+    let sent = rpc("POST", "mail/messages", Some(message.clone()), Some("k1")).await;
+    assert_eq!(sent.status, 202);
+    assert_eq!(sent.json()["recipients"], json!(["ops@customer.example"]));
+    let again = rpc("POST", "mail/messages", Some(message), Some("k1")).await;
+    assert_eq!(again.status, 200);
+    assert_eq!(again.headers["idempotent-replayed"], "true");
+    assert_eq!(again.json()["id"], sent.json()["id"]);
+    let raw = rpc(
+        "POST",
+        "mail/messages",
+        Some(json!({ "from": "a@example.com", "to": ["b@customer.example"], "raw": "RnJvbTogYUBleGFtcGxlLmNvbQ0KDQpoaQ==" })),
+        None,
+    )
+    .await;
+    assert_eq!(raw.status, 202);
+    assert_eq!(raw.json()["raw"], true);
+    let id = sent.json()["id"].as_str().unwrap_or_default().to_owned();
+    let read = rpc("GET", &format!("mail/messages/{id}"), None, None).await;
+    assert_eq!(read.status, 200);
+    assert_eq!(read.json()["events"][0]["type"], "queued");
+    let busy = rpc(
+        "POST",
+        "mail/messages",
+        Some(json!({ "from": "a@example.com", "to": "busy@customer.example", "subject": "x", "text": "x" })),
+        None,
+    )
+    .await;
+    assert_eq!(busy.status, 429);
+    assert_eq!(busy.headers["retry-after"], "7");
+    for (method, path, status, code) in [
+        ("POST", "mail/messages", 403, "from_not_allowed"),
+        ("GET", "mail/messages/0194f2c1-7b6e-7a1d-9f00-1c2d3e4f5a6b", 404, "message_not_found"),
+        ("GET", "mail/messages", 405, "method_not_allowed"),
+        ("POST", "mail/other", 404, "unknown_call"),
+        ("POST", "checkout/messages", 409, "wrong_kind"),
+    ] {
+        let payload = (method == "POST").then(|| json!({ "from": "x@elsewhere.example", "to": "a@b.example" }));
+        let answer = rpc(method, path, payload, None).await;
+        assert_eq!(answer.status, status, "{method} {path}");
+        assert_eq!(answer.headers["x-opngw-error"], code, "{method} {path}");
+    }
 }
