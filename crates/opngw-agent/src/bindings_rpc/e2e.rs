@@ -166,6 +166,7 @@ async fn setup_at(address: &str) -> Setup {
         ],
     )
     .await;
+    let vectors = vector_store().await;
     let config = Config {
         gateway: gateway.to_string(),
         ca_pem: pki.ca_pem.clone(),
@@ -176,95 +177,99 @@ async fn setup_at(address: &str) -> Setup {
             cert_pem: pki.environment.0.clone(),
             key_pem: pki.environment.1.clone(),
             object_hosts: Vec::new(),
-            postgres_instances: Vec::new(),
+            postgres_instances: vectors.iter().map(|v| v.0.clone()).collect(),
             socket: String::new(),
-            bindings: vec![
-                Binding {
-                    name: "files".into(),
-                    kind: "bucket".into(),
-                    bucket: "shop-production-files".into(),
-                    access_key_id: "OPNGWTESTKEY".into(),
-                    secret_access_key: "test-secret".into(),
-                    ..Binding::default()
-                },
-                // Versioning enabled (opngw ADR-0107); `files` stays unversioned.
-                archive,
-                Binding {
-                    name: "cache".into(),
-                    kind: "sqlite".into(),
-                    database_id: database_id.to_string(),
-                    token: "test-token".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "gone".into(),
-                    kind: "sqlite".into(),
-                    database_id: Uuid::new_v4().to_string(),
-                    token: "test-token".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "config".into(),
-                    kind: "kv".into(),
-                    database_id: kv_id.to_string(),
-                    token: "test-token".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "jobs".into(),
-                    kind: "queue".into(),
-                    database_id: queues_id.to_string(),
-                    token: "test-token".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "jobs-dlq".into(),
-                    kind: "queue".into(),
-                    database_id: queues_id.to_string(),
-                    token: "test-token".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "payments".into(),
-                    kind: "service".into(),
-                    component: "api".into(),
-                    caller: "a/production".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "down".into(),
-                    kind: "service".into(),
-                    component: "api".into(),
-                    caller: "a/production".into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "mail".into(),
-                    kind: "email".into(),
-                    caller: "a/production".into(),
-                    token: EMAIL_TOKEN.into(),
-                    ..Binding::default()
-                },
-                Binding {
-                    name: "checkout".into(),
-                    kind: "workflow".into(),
-                    component: "checkout".into(),
-                    caller: "a/production".into(),
-                    token: WORKFLOWS_TOKEN.into(),
-                    ..Binding::default()
-                },
-                // The proxy answers the accessor from its configuration; nothing listens there.
-                Binding {
-                    name: "db".into(),
-                    kind: "postgres".into(),
-                    database: "shop".into(),
-                    user: "shop_app".into(),
-                    password: "app p@ss/word".into(),
-                    owner_user: "shop_owner".into(),
-                    owner_password: "owner-secret".into(),
-                    ..Binding::default()
-                },
-            ],
+            bindings: vectors
+                .into_iter()
+                .map(|v| v.1)
+                .chain([
+                    Binding {
+                        name: "files".into(),
+                        kind: "bucket".into(),
+                        bucket: "shop-production-files".into(),
+                        access_key_id: "OPNGWTESTKEY".into(),
+                        secret_access_key: "test-secret".into(),
+                        ..Binding::default()
+                    },
+                    // Versioning enabled (opngw ADR-0107); `files` stays unversioned.
+                    archive,
+                    Binding {
+                        name: "cache".into(),
+                        kind: "sqlite".into(),
+                        database_id: database_id.to_string(),
+                        token: "test-token".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "gone".into(),
+                        kind: "sqlite".into(),
+                        database_id: Uuid::new_v4().to_string(),
+                        token: "test-token".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "config".into(),
+                        kind: "kv".into(),
+                        database_id: kv_id.to_string(),
+                        token: "test-token".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "jobs".into(),
+                        kind: "queue".into(),
+                        database_id: queues_id.to_string(),
+                        token: "test-token".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "jobs-dlq".into(),
+                        kind: "queue".into(),
+                        database_id: queues_id.to_string(),
+                        token: "test-token".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "payments".into(),
+                        kind: "service".into(),
+                        component: "api".into(),
+                        caller: "a/production".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "down".into(),
+                        kind: "service".into(),
+                        component: "api".into(),
+                        caller: "a/production".into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "mail".into(),
+                        kind: "email".into(),
+                        caller: "a/production".into(),
+                        token: EMAIL_TOKEN.into(),
+                        ..Binding::default()
+                    },
+                    Binding {
+                        name: "checkout".into(),
+                        kind: "workflow".into(),
+                        component: "checkout".into(),
+                        caller: "a/production".into(),
+                        token: WORKFLOWS_TOKEN.into(),
+                        ..Binding::default()
+                    },
+                    // The proxy answers the accessor from its configuration; nothing listens there.
+                    Binding {
+                        name: "db".into(),
+                        kind: "postgres".into(),
+                        database: "shop".into(),
+                        user: "shop_app".into(),
+                        password: "app p@ss/word".into(),
+                        owner_user: "shop_owner".into(),
+                        owner_password: "owner-secret".into(),
+                        ..Binding::default()
+                    },
+                ])
+                .collect(),
         }],
     };
     let state = crate::bindings::build(&config).unwrap_or_else(|e| fail(e));
@@ -290,6 +295,59 @@ async fn setup_at(address: &str) -> Setup {
         }
     });
     Setup { rpc, _dir: dir }
+}
+
+/// The vector index `vectors` (opngw ADR-0126: cosine, 3 dimensions, a metadata index on
+/// `genre`) when `OPNGW_TEST_VECTORIZE_STORE_URL` names a PostgreSQL database with pgvector **of its
+/// own**: its store is that database, and the schema `opngw_vectorize` there is dropped first so
+/// every run starts empty.
+async fn vector_store() -> Option<(crate::bindings::PostgresInstance, Binding)> {
+    let text = std::env::var("OPNGW_TEST_VECTORIZE_STORE_URL").ok()?;
+    let url = url::Url::parse(&text)
+        .unwrap_or_else(|e| fail(format!("OPNGW_TEST_VECTORIZE_STORE_URL: {e}")));
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&text)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    for statement in [
+        "CREATE EXTENSION IF NOT EXISTS vector",
+        "DROP SCHEMA IF EXISTS opngw_vectorize CASCADE",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| fail(e));
+    }
+    pool.close().await;
+    let decode = |s: &str| {
+        url::form_urlencoded::parse(format!("x={s}").as_bytes())
+            .next()
+            .map_or_default(|(_, v)| v.into_owned())
+    };
+    let database = url.path().trim_start_matches('/').to_owned();
+    Some((
+        crate::bindings::PostgresInstance {
+            database: database.clone(),
+            address: format!(
+                "{}:{}",
+                url.host_str().unwrap_or("127.0.0.1"),
+                url.port().unwrap_or(5432)
+            ),
+            resource: "vectors-store".into(),
+        },
+        Binding {
+            name: "vectors".into(),
+            kind: "vectorize".into(),
+            component: "vectors-store".into(),
+            database,
+            owner_user: decode(url.username()),
+            owner_password: decode(url.password().unwrap_or_default()),
+            settings: json!({ "dimensions": 3, "metric": "cosine", "metadata_indexes": { "genre": "string" } })
+                .to_string(),
+            ..Binding::default()
+        },
+    ))
 }
 
 /// S3's `PutBucketVersioning` (`Enabled`) for the binding's bucket, sent to the storage node
@@ -339,6 +397,16 @@ fn emails() -> axum::Router {
     let base = "/v1/environments/a/production/email/mail/messages";
     let messages: Messages = Arc::default();
     axum::Router::new()
+        // Cloudflare's send (opngw ADR-0117), as isolates' send_email binding calls it.
+        .route(
+            "/v1/environments/a/production/email/mail/send",
+            axum::routing::post(move |headers: HeaderMap| async move {
+                if !authorized(&headers) {
+                    return problem(StatusCode::UNAUTHORIZED, "denied");
+                }
+                axum::Json(json!({ "message_id": "<send-1@example.com>" })).into_response()
+            }),
+        )
         .route(
             base,
             axum::routing::post(
@@ -1457,6 +1525,90 @@ async fn workflow_bindings_reach_the_control_plane() {
 /// KV namespaces and queues (ADR-0090) on the database node through the gateways: values with
 /// metadata and expiration, ordered lists by prefix with cursors, the proxy's cache, and queue
 /// sends, pulls, acks and retries up to dead messages.
+/// opngw ADR-0126: a vector index over the RPC, with its store in the database of
+/// `OPNGW_TEST_VECTORIZE_STORE_URL` (one of its own; skipped without).
+#[tokio::test]
+async fn vector_indexes_answer_like_vectorize() {
+    if std::env::var_os("OPNGW_TEST_VECTORIZE_STORE_URL").is_none() {
+        eprintln!("skipped: OPNGW_TEST_VECTORIZE_STORE_URL not set");
+        return;
+    }
+    let setup = setup().await;
+    let rpc = |method: &str, path: &str, payload: Body| {
+        call(
+            setup.rpc,
+            request(method, path)
+                .body(payload)
+                .unwrap_or_else(|e| fail(e)),
+        )
+    };
+    let listed = rpc("GET", "/v1/bindings", super::empty()).await.json();
+    assert_eq!(
+        listed["bindings"]["vectors"],
+        json!({ "kind": "vectorize", "dimensions": 3, "metric": "cosine" })
+    );
+    let written = rpc(
+        "POST",
+        "/v1/vectorize/vectors/upsert",
+        body(
+            json!({ "vectors": [
+                { "id": "a", "values": [1, 0, 0], "metadata": { "genre": "drama" } },
+                { "id": "b", "values": [0, 1, 0], "namespace": "n" },
+            ] })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(written.status, 200);
+    assert_eq!(written.json()["count"], 2);
+    let found = rpc(
+        "POST",
+        "/v1/vectorize/vectors/query",
+        body(json!({ "vector": [1, 0.1, 0], "topK": 1, "returnMetadata": "all" }).to_string()),
+    )
+    .await
+    .json();
+    assert_eq!(found["matches"][0]["id"], "a");
+    assert_eq!(found["matches"][0]["metadata"], json!({ "genre": "drama" }));
+    let info = rpc("GET", "/v1/vectorize/vectors", super::empty())
+        .await
+        .json();
+    assert_eq!(info["vectorCount"], 2);
+    assert_eq!(info["dimensions"], 3);
+    let wrong = rpc(
+        "POST",
+        "/v1/vectorize/vectors/query",
+        body(json!({ "vector": [1, 0] }).to_string()),
+    )
+    .await;
+    assert_eq!(wrong.status, 400);
+    assert_eq!(wrong.headers["x-opngw-error"], "invalid");
+    let wrong = rpc("GET", "/v1/vectorize/vectors/query", super::empty()).await;
+    assert_eq!(wrong.status, 405);
+    let wrong = rpc("POST", "/v1/vectorize/vectors/other", body("{}")).await;
+    assert_eq!(wrong.status, 404);
+    let wrong = rpc("GET", "/v1/vectorize/cache", super::empty()).await;
+    assert_eq!(wrong.status, 409);
+    let too_many: Vec<Value> = (0..1001)
+        .map(|i| json!({ "id": i.to_string(), "values": [1, 0, 0] }))
+        .collect();
+    let wrong = rpc(
+        "POST",
+        "/v1/vectorize/vectors/insert",
+        body(json!({ "vectors": too_many }).to_string()),
+    )
+    .await;
+    assert_eq!(wrong.status, 413);
+    let deleted = rpc(
+        "POST",
+        "/v1/vectorize/vectors/delete_by_ids",
+        body(json!({ "ids": ["a", "b"] }).to_string()),
+    )
+    .await
+    .json();
+    assert_eq!(deleted["count"], 2);
+}
+
 #[tokio::test]
 async fn kv_and_queues_reach_the_database() {
     let setup = setup().await;
@@ -1637,7 +1789,8 @@ async fn kv_and_queues_reach_the_database() {
 /// Bindings: `files` (bucket), `archive` (bucket with versioning enabled), `cache` (SQLite), `gone` (SQLite whose database does not exist:
 /// `502 unavailable`), `db` (PostgreSQL; the accessor answers from the configuration, no server
 /// behind it), `config` (KV namespace), `jobs` and `jobs-dlq` (queues of one queue database;
-/// nothing delivers to push consumers here, pull them). Start it with
+/// nothing delivers to push consumers here, pull them), and with `OPNGW_TEST_VECTORIZE_STORE_URL`
+/// `vectors` (a vector index, see [`vector_store`]). Start it with
 /// `scripts/bindings-rpc-test-server.sh`.
 ///
 /// Why this is safe: this module is `#[cfg(test)]`, so the code exists only in the test binary
@@ -1668,7 +1821,12 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
     // Printed for the scripts that start this mode (cargo test --nocapture).
     println!("OPNGW_BINDINGS_URL=http://{}", setup.rpc);
     println!(
-        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"archive":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"mail":{{"kind":"email"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}}}"#
+        r#"OPNGW_BINDINGS={{"files":{{"kind":"bucket"}},"archive":{{"kind":"bucket"}},"cache":{{"kind":"sqlite"}},"gone":{{"kind":"sqlite"}},"payments":{{"kind":"service"}},"down":{{"kind":"service"}},"mail":{{"kind":"email"}},"checkout":{{"kind":"workflow","workflow":"checkout"}},"db":{{"kind":"postgres","host":"db","port":5432,"database":"shop","user":"shop_app"}}{}}}"#,
+        if std::env::var_os("OPNGW_TEST_VECTORIZE_STORE_URL").is_some() {
+            r#","vectors":{"kind":"vectorize","dimensions":3,"metric":"cosine"}"#
+        } else {
+            ""
+        }
     );
     println!("serving the bindings RPC for {seconds} s");
     tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
@@ -1677,7 +1835,9 @@ async fn serve_bindings_rpc_for_sdk_contract_tests() {
 /// An isolate in a real workerd (`OPNGW_TEST_WORKERD`) uses `env.cache` (D1-like),
 /// `env.files` (R2-like) and `env.payments` (a service binding, ADR-0087) built by the SDK's
 /// bindings module over a Unix socket into the proxy's RPC, through to a real database node,
-/// storage node and the service's target (opngw ADR-0086).
+/// storage node and the service's target (opngw ADR-0086); `env.mail` sends through the email
+/// binding (opngw ADR-0108 §8) and, with `OPNGW_TEST_VECTORIZE_STORE_URL`, `env.vectors` is a
+/// vector index (opngw ADR-0126).
 #[tokio::test]
 async fn isolates_use_sqlite_and_buckets_from_env() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1730,7 +1890,19 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
             await env.jobs.send({ from: "edge" });
             const pulled = await env.jobs.pull({ batchSize: 10 });
             await env.jobs.ack(pulled.map((m) => m.leaseId));
+            const sent = await env.mail.send({ from: "noreply@example.com", to: "ops@customer.example",
+                subject: "From an isolate", text: "Hi" });
+            let vectors = "none";
+            if (env.vectors) {
+                await env.vectors.upsert([{ id: "iso-1", values: new Float32Array([1, 0, 0]), metadata: { genre: "iso" } },
+                    { id: "iso-2", values: [0, 1, 0] }]);
+                const found = await env.vectors.query([0.9, 0.1, 0], { topK: 1, filter: { genre: "iso" }, returnMetadata: "all" });
+                const info = await env.vectors.describe();
+                await env.vectors.deleteByIds(["iso-1", "iso-2"]);
+                vectors = [found.matches[0].id, found.matches[0].metadata.genre, info.dimensions].join(" ");
+            }
             return Response.json({ answer: row.answer, text: await object.text(),
+                mail: typeof sent.messageId, vectors,
                 service: [charge.status, echo.path, echo.query, echo.host, echo.caller, echo.body].join(" "),
                 down, kv: [flag.value, flag.metadata.by, keys.keys.length].join(" "),
                 queue: pulled.map((m) => m.body.from).join(",") });
@@ -1766,8 +1938,13 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
                 ("down", "service"),
                 ("config", "kv"),
                 ("jobs", "queue"),
+                ("mail", "email"),
             ]
             .into_iter()
+            .chain(
+                std::env::var_os("OPNGW_TEST_VECTORIZE_STORE_URL")
+                    .map(|_| ("vectors", "vectorize")),
+            )
             .map(|(n, k)| (n.to_owned(), k.to_owned()))
             .collect(),
             network: "net".into(),
@@ -1812,7 +1989,15 @@ async fn isolates_use_sqlite_and_buckets_from_env() {
     assert_eq!(
         body.as_deref(),
         Some(
-            r#"{"answer":42,"text":"hello from an isolate","service":"200 /charges currency=EUR api a/production 7 EUR","down":"UnavailableError","kv":"on edge 1","queue":"edge"}"#
+            format!(
+                r#"{{"answer":42,"text":"hello from an isolate","mail":"string","vectors":"{}","service":"200 /charges currency=EUR api a/production 7 EUR","down":"UnavailableError","kv":"on edge 1","queue":"edge"}}"#,
+                if std::env::var_os("OPNGW_TEST_VECTORIZE_STORE_URL").is_some() {
+                    "iso-1 iso 3"
+                } else {
+                    "none"
+                }
+            )
+            .as_str()
         )
     );
     let _ = child.kill().await;

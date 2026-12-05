@@ -31,6 +31,8 @@ rusqlite = { workspace = true, features = ["backup"] }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# PostgreSQL for vector indexes (opngw ADR-0126).
+sqlx = { workspace = true, features = ["postgres", "json"] }
 time.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tonic.workspace = true

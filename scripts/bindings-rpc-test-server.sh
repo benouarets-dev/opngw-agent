@@ -8,6 +8,9 @@
 #   scripts/bindings-rpc-test-server.sh [127.0.0.1:7787]
 #
 # OPNGW_TEST_BINDINGS_RPC_SECONDS (default 1800) bounds how long it serves; Ctrl-C stops it.
+# OPNGW_TEST_VECTORIZE_STORE_URL, a PostgreSQL database with pgvector of its own
+# (postgres://user:password@host:port/database), adds the vector index `vectors` (opngw ADR-0126);
+# the server drops the schema opngw_vectorize there when it starts.
 # CARGO_TARGET_DIR is honoured (build elsewhere than target/ if you like).
 set -euo pipefail
 

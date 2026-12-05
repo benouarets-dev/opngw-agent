@@ -97,6 +97,9 @@ pub struct Binding {
     /// sent as `x-opngw-entrypoint`; empty for its default export.
     #[prost(string, tag = "18")]
     pub entrypoint: String,
+    /// Kind-specific settings as JSON (opngw ADR-0126: a vector index's).
+    #[prost(string, tag = "19")]
+    pub settings: String,
 }
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
@@ -331,6 +334,7 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                         runtime: b.runtime.clone(),
                         unique_key: b.unique_key.clone(),
                         entrypoint: b.entrypoint.clone(),
+                        settings: b.settings.clone(),
                     })
                     .collect(),
                 object_hosts: crate::classhosts::ADDRESSES

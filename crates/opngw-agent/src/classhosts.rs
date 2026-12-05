@@ -768,6 +768,7 @@ impl ClassHosts {
                         .push(crate::bindings::PostgresInstance {
                             database,
                             address: format!("{ip}:{port}"),
+                            resource: instance.component.clone(),
                         });
                 }
             }

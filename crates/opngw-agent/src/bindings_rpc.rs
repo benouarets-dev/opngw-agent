@@ -15,6 +15,7 @@ pub(crate) mod objects;
 mod queue;
 mod s3;
 mod service;
+mod vectorize;
 mod workflow;
 
 pub use service::serve as serve_service;
@@ -205,6 +206,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "queue" => "queue",
         "workflow" => "workflow",
         "email" => "email",
+        "vectorize" => "vectorize",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -256,6 +258,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "queue" => queue::serve(request, caller, binding, rest.unwrap_or("")).await,
         "workflow" => workflow::serve(request, caller, binding, rest.unwrap_or("")).await,
         "email" => email::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "vectorize" => vectorize::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
@@ -277,6 +280,14 @@ fn discovery(bindings: &[Binding]) -> Value {
                 })
             } else if b.kind == "workflow" {
                 json!({ "kind": "workflow", "workflow": b.component })
+            } else if b.kind == "vectorize" {
+                // Dimensions and metric of the index (opngw ADR-0126), as in OPNGW_BINDINGS.
+                let settings: Value = serde_json::from_str(&b.settings).unwrap_or_default();
+                json!({
+                    "kind": "vectorize",
+                    "dimensions": settings.get("dimensions").cloned().unwrap_or(Value::Null),
+                    "metric": settings.get("metric").cloned().unwrap_or_else(|| json!("cosine")),
+                })
             } else {
                 json!({ "kind": b.kind })
             };

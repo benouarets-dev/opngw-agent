@@ -46,6 +46,14 @@ var RateLimitedError = class extends OpngwError {
     this.retryAfter = options?.retryAfter;
   }
 };
+var EmailSendError = class extends OpngwError {
+  name = "EmailSendError";
+  retryAfter;
+  constructor(code, message, status = 0, options) {
+    super(code, message, status, options);
+    this.retryAfter = options?.retryAfter;
+  }
+};
 var InstanceExistsError = class extends OpngwError {
   name = "InstanceExistsError";
 };
@@ -107,19 +115,19 @@ var UnsupportedError = class extends OpngwError {
 var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 var LOOKUP = new Uint8Array(128).fill(255);
 for (let i = 0; i < ALPHABET.length; i++) LOOKUP[ALPHABET.charCodeAt(i)] = i;
-function encodeBase64(bytes) {
+function encodeBase64(bytes2) {
   let out = "";
   let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2];
+  for (; i + 2 < bytes2.length; i += 3) {
+    const n = bytes2[i] << 16 | bytes2[i + 1] << 8 | bytes2[i + 2];
     out += ALPHABET[n >> 18 & 63] + ALPHABET[n >> 12 & 63] + ALPHABET[n >> 6 & 63] + ALPHABET[n & 63];
   }
-  const rest = bytes.length - i;
+  const rest = bytes2.length - i;
   if (rest === 1) {
-    const n = bytes[i] << 16;
+    const n = bytes2[i] << 16;
     out += ALPHABET[n >> 18 & 63] + ALPHABET[n >> 12 & 63] + "==";
   } else if (rest === 2) {
-    const n = bytes[i] << 16 | bytes[i + 1] << 8;
+    const n = bytes2[i] << 16 | bytes2[i + 1] << 8;
     out += ALPHABET[n >> 18 & 63] + ALPHABET[n >> 12 & 63] + ALPHABET[n >> 6 & 63] + "=";
   }
   return out;
@@ -257,6 +265,15 @@ async function errorFromResponse(response, context, kind = {}) {
   message ||= response.statusText || `HTTP ${response.status}`;
   const text = `${context}: ${message}`;
   const status = response.status;
+  if (/^E_[A-Z0-9_]+$/.test(code)) {
+    const seconds = Number(response.headers.get("retry-after") ?? "");
+    return new EmailSendError(
+      code,
+      message,
+      status,
+      response.headers.has("retry-after") && Number.isFinite(seconds) && seconds >= 0 ? { retryAfter: seconds } : {}
+    );
+  }
   switch (code) {
     case "invalid":
       return new InvalidRequestError(code, text, status);
@@ -366,9 +383,18 @@ var BindingsRpc = class {
   sqliteUrl(name) {
     return `${this.baseUrl}/v1/sqlite/${encodeURIComponent(name)}/query`;
   }
-  /** `POST /v1/sqlite/{name}/query`: one statement, or a batch in one transaction. */
-  sqliteQuery(name, statements) {
-    return postSqliteQuery(this.fetch, this.sqliteUrl(name), {}, statements, `sqlite ${name}`);
+  /**
+   * `POST /v1/sqlite/{name}/query`: one statement, or a batch in one transaction; `session` is
+   * the `x-opngw-session` header (none outside a session).
+   */
+  sqliteQuery(name, statements, session) {
+    return postSqliteQuery(
+      this.fetch,
+      this.sqliteUrl(name),
+      session === void 0 ? {} : { "x-opngw-session": session },
+      statements,
+      `sqlite ${name}`
+    );
   }
   // --- Buckets ------------------------------------------------------------------------------
   objectUrl(name, key, versionId) {
@@ -631,25 +657,30 @@ var BindingsRpc = class {
     const res = await this.workflowCall(name, "POST", `/${encodeURIComponent(id)}/events`, event);
     await res.body?.cancel();
   }
-  // --- Email (ADR-0108) ------------------------------------------------------------------
+  // --- Email (ADR-0108, ADR-0117) ----------------------------------------------------------
   /**
-   * `POST /v1/email/{name}/messages` (structured or `{"from", "to", "raw"}`, optional
-   * `Idempotency-Key`) → `202` with the message, `200` on an idempotent replay.
+   * `POST /v1/email/{name}/send` (ADR-0117 §1's builder, snake case) or `…/send_raw`
+   * (`{"from", "recipients", "mime_message"}`), optional `Idempotency-Key` → `200
+   * {"message_id", "queued", "suppressed_recipients"}`. Refusals carry Cloudflare's `E_*` codes
+   * and are thrown as {@link EmailSendError}.
    */
-  async emailSend(name, body, idempotencyKey) {
+  async emailSend(name, call, body, idempotencyKey) {
     const ctx = `email ${name}`;
     const headers = { "content-type": "application/json" };
     if (idempotencyKey !== void 0) headers["idempotency-key"] = idempotencyKey;
     const res = await this.expectOk(
       await this.call(
-        `${this.baseUrl}/v1/email/${encodeURIComponent(name)}/messages`,
+        `${this.baseUrl}/v1/email/${encodeURIComponent(name)}/${call}`,
         { method: "POST", headers, body: JSON.stringify(body) },
         ctx
       ),
       ctx
     );
-    const replayed = res.status === 200 || res.headers.get("idempotent-replayed")?.toLowerCase() === "true";
-    return { view: await res.json(), replayed };
+    const sent = await res.json();
+    if (typeof sent?.message_id !== "string" || sent.message_id === "") {
+      throw new UnavailableError("unavailable", `${ctx}: the answer has no message_id`, res.status);
+    }
+    return sent;
   }
   /** `GET /v1/email/{name}/messages/{id}`: the message and its delivery events. */
   async emailStatus(name, id) {
@@ -657,6 +688,31 @@ var BindingsRpc = class {
     const url = `${this.baseUrl}/v1/email/${encodeURIComponent(name)}/messages/${encodeURIComponent(id)}`;
     const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
     return await res.json();
+  }
+  // --- Vector indexes (ADR-0126) -----------------------------------------------------------
+  /** `POST /v1/vectorize/{name}/{op}` with the call's JSON; the answer's JSON. */
+  async vectorizeCall(name, op, body) {
+    const ctx = `vectorize ${name}`;
+    const res = await this.expectOk(
+      await this.call(
+        `${this.baseUrl}/v1/vectorize/${encodeURIComponent(name)}/${op}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        ctx
+      ),
+      ctx
+    );
+    return res.json();
+  }
+  /** `GET /v1/vectorize/{name}`: dimensions, metric, vector count, last mutation. */
+  async vectorizeDescribe(name) {
+    const ctx = `vectorize ${name}`;
+    const url = `${this.baseUrl}/v1/vectorize/${encodeURIComponent(name)}`;
+    const res = await this.expectOk(await this.call(url, {}, ctx), ctx);
+    return res.json();
   }
   // --- Services -----------------------------------------------------------------------------
   /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
@@ -768,8 +824,7 @@ async function postSqliteQuery(fetchImpl, url, headers, statements, context) {
     throw networkError(context, cause);
   }
   if (!res.ok) throw await errorFromResponse(res, context, { sqlite: true });
-  const parsed = await res.json();
-  return parsed.results;
+  return await res.json();
 }
 function objectFromHeaders(key, headers) {
   const customMetadata = {};
@@ -917,7 +972,7 @@ var TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 var PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 function normalizeCustomMetadata(metadata) {
   const out = {};
-  let bytes = 0;
+  let bytes2 = 0;
   for (const [name, value] of Object.entries(metadata ?? {})) {
     if (!TOKEN.test(name)) {
       throw new InvalidRequestError(
@@ -936,12 +991,12 @@ function normalizeCustomMetadata(metadata) {
       throw new InvalidRequestError("invalid", `metadata name ${lower} is given twice`);
     }
     out[lower] = value;
-    bytes += lower.length + value.length;
+    bytes2 += lower.length + value.length;
   }
-  if (bytes > MAX_CUSTOM_METADATA_BYTES) {
+  if (bytes2 > MAX_CUSTOM_METADATA_BYTES) {
     throw new TooLargeError(
       "too_large",
-      `custom metadata has ${bytes} bytes; names and values together have at most ${MAX_CUSTOM_METADATA_BYTES}`
+      `custom metadata has ${bytes2} bytes; names and values together have at most ${MAX_CUSTOM_METADATA_BYTES}`
     );
   }
   return out;
@@ -1363,9 +1418,9 @@ function hmacSha256(key, data) {
   outer.set(sha256(inner), 64);
   return sha256(outer);
 }
-function toHex(bytes) {
+function toHex(bytes2) {
   let out = "";
-  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  for (const b of bytes2) out += b.toString(16).padStart(2, "0");
   return out;
 }
 
@@ -1540,18 +1595,18 @@ function checkKey(key) {
     throw new TooLargeError("too_large", `a key has at most ${KV_MAX_KEY} bytes`);
   }
 }
-function convert(bytes, type) {
+function convert(bytes2, type) {
   switch (type) {
     case "text":
-      return decoder.decode(bytes);
+      return decoder.decode(bytes2);
     case "json":
-      return JSON.parse(decoder.decode(bytes));
+      return JSON.parse(decoder.decode(bytes2));
     case "arrayBuffer":
-      return bytes.slice().buffer;
+      return bytes2.slice().buffer;
     case "stream":
       return new ReadableStream({
         start(controller) {
-          controller.enqueue(bytes);
+          controller.enqueue(bytes2);
           controller.close();
         }
       });
@@ -1626,8 +1681,8 @@ var KvNamespace = class {
   /** Stores `value` under `key`; last write wins. */
   async put(key, value, options = {}) {
     checkKey(key);
-    const bytes = await bytesOf(value);
-    if (bytes.length > KV_MAX_VALUE) {
+    const bytes2 = await bytesOf(value);
+    if (bytes2.length > KV_MAX_VALUE) {
       throw new TooLargeError("too_large", "a value has at most 2 MiB");
     }
     if (options.metadata !== void 0 && options.metadata !== null) {
@@ -1636,7 +1691,7 @@ var KvNamespace = class {
         throw new TooLargeError("too_large", "metadata has at most 1024 bytes as JSON");
       }
     }
-    await this.backend.put(key, bytes, options);
+    await this.backend.put(key, bytes2, options);
   }
   /** Removes `key`; a missing key is no error. */
   async delete(key) {
@@ -1652,6 +1707,167 @@ var KvNamespace = class {
     const page = await this.backend.list({ ...options, limit });
     const keys = page.keys;
     return page.complete || !page.cursor ? { keys, list_complete: true, cacheStatus: null } : { keys, list_complete: false, cursor: page.cursor, cacheStatus: null };
+  }
+};
+
+// src/vectorize.ts
+var VECTORIZE_MAX_DIMENSIONS = 1536;
+var VECTORIZE_MAX_BATCH = 1e3;
+var VECTORIZE_MAX_IDS = 1e3;
+var VECTORIZE_MAX_ID = 64;
+var VECTORIZE_MAX_METADATA = 10 << 10;
+var VECTORIZE_MAX_TOP_K = 100;
+var VECTORIZE_MAX_TOP_K_WITH_DATA = 50;
+var encoder2 = new TextEncoder();
+var bytes = (text) => encoder2.encode(text).length;
+function invalid(name, message) {
+  return new InvalidRequestError("invalid", `vectorize ${name}: ${message}`);
+}
+function values(name, input, what) {
+  const list = input instanceof Float32Array || input instanceof Float64Array ? Array.from(input) : Array.isArray(input) ? input : void 0;
+  if (!list) throw invalid(name, `${what} are a list of numbers`);
+  if (list.length === 0 || list.length > VECTORIZE_MAX_DIMENSIONS)
+    throw invalid(name, `${what}: 1\u2013${VECTORIZE_MAX_DIMENSIONS} values`);
+  for (const v of list) {
+    if (typeof v !== "number" || !Number.isFinite(v))
+      throw invalid(name, `${what} are finite numbers`);
+  }
+  return list;
+}
+function checkId(name, id) {
+  if (typeof id !== "string" || id.length === 0 || bytes(id) > VECTORIZE_MAX_ID)
+    throw invalid(name, "an id is 1\u201364 bytes of text");
+  return id;
+}
+function wireVector(name, v, i) {
+  if (typeof v !== "object" || v === null) throw invalid(name, `vectors[${i}] is an object`);
+  const out = {
+    id: checkId(name, v.id),
+    values: values(name, v.values, `vectors[${i}].values`)
+  };
+  if (v.namespace !== void 0 && v.namespace !== null) {
+    if (typeof v.namespace !== "string" || bytes(v.namespace) > VECTORIZE_MAX_ID)
+      throw invalid(name, `vectors[${i}].namespace is text of at most 64 bytes`);
+    out.namespace = v.namespace;
+  }
+  if (v.metadata !== void 0 && v.metadata !== null) {
+    if (typeof v.metadata !== "object" || Array.isArray(v.metadata))
+      throw invalid(name, `vectors[${i}].metadata is an object`);
+    if (bytes(JSON.stringify(v.metadata)) > VECTORIZE_MAX_METADATA)
+      throw invalid(name, `vectors[${i}].metadata is at most 10 KiB`);
+    out.metadata = v.metadata;
+  }
+  return out;
+}
+function checkIds(name, ids) {
+  if (!Array.isArray(ids)) throw invalid(name, "ids is a list of ids");
+  if (ids.length > VECTORIZE_MAX_IDS)
+    throw new TooLargeError("too_large", `vectorize ${name}: at most ${VECTORIZE_MAX_IDS} ids`);
+  return ids.map((id) => checkId(name, id));
+}
+function wireOptions(name, options = {}) {
+  const out = {};
+  const data = options.returnValues === true || options.returnMetadata === true || options.returnMetadata === "all";
+  const max = data ? VECTORIZE_MAX_TOP_K_WITH_DATA : VECTORIZE_MAX_TOP_K;
+  if (options.topK !== void 0) {
+    if (!Number.isInteger(options.topK) || options.topK < 1 || options.topK > max)
+      throw invalid(
+        name,
+        `topK is 1\u2013${max}${data ? " with returnValues or returnMetadata: all" : ""}`
+      );
+    out.topK = options.topK;
+  }
+  if (options.namespace !== void 0) {
+    if (typeof options.namespace !== "string" || bytes(options.namespace) > VECTORIZE_MAX_ID)
+      throw invalid(name, "namespace is text of at most 64 bytes");
+    out.namespace = options.namespace;
+  }
+  if (options.returnValues !== void 0) out.returnValues = options.returnValues;
+  if (options.returnMetadata !== void 0) out.returnMetadata = options.returnMetadata;
+  if (options.filter !== void 0) {
+    const compact = JSON.stringify(options.filter);
+    if (Object.keys(options.filter).length === 0 || bytes(compact) >= 2048)
+      throw invalid(name, "a filter is non-empty and under 2048 bytes");
+    out.filter = options.filter;
+  }
+  return out;
+}
+function vector(v) {
+  const out = { id: v.id, values: v.values ?? [] };
+  if (v.namespace !== void 0 && v.namespace !== null) out.namespace = v.namespace;
+  if (v.metadata !== void 0 && v.metadata !== null) out.metadata = v.metadata;
+  return out;
+}
+function matches(answer) {
+  const wire = answer;
+  const list = (wire.matches ?? []).map((m) => {
+    const out = { id: m.id, score: m.score ?? 0 };
+    if (m.values !== void 0) out.values = m.values;
+    if (m.namespace !== void 0 && m.namespace !== null) out.namespace = m.namespace;
+    if (m.metadata !== void 0 && m.metadata !== null) out.metadata = m.metadata;
+    return out;
+  });
+  return { matches: list, count: wire.count ?? list.length };
+}
+function mutation(answer) {
+  const wire = answer;
+  return { mutationId: wire.mutationId ?? "", ids: wire.ids ?? [], count: wire.count ?? 0 };
+}
+var VectorizeIndex = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  kind = "vectorize";
+  /** Dimensions, vector count and the last mutation (Cloudflare's `VectorizeIndexInfo`). */
+  async describe() {
+    const wire = await this.backend.describe();
+    return {
+      vectorCount: wire.vectorCount ?? 0,
+      dimensions: wire.dimensions ?? 0,
+      processedUpToDatetime: wire.processedUpToDatetime ?? 0,
+      processedUpToMutation: wire.processedUpToMutation ?? 0,
+      ...wire.metric ? { metric: wire.metric } : {}
+    };
+  }
+  /** The `topK` nearest vectors to `vector`, best first (scores as Vectorize's for the metric). */
+  async query(vector2, options) {
+    const body = {
+      vector: values(this.name, vector2, "the query's values"),
+      ...wireOptions(this.name, options)
+    };
+    return matches(await this.backend.call("query", body));
+  }
+  /** The nearest vectors to the stored vector `vectorId`; none when it does not exist. */
+  async queryById(vectorId, options) {
+    const body = { id: checkId(this.name, vectorId), ...wireOptions(this.name, options) };
+    return matches(await this.backend.call("query", body));
+  }
+  /** Inserts vectors; an id that exists keeps its vector. */
+  insert(vectors) {
+    return this.write("insert", vectors);
+  }
+  /** Inserts vectors or replaces existing ones in full (values, namespace and metadata). */
+  upsert(vectors) {
+    return this.write("upsert", vectors);
+  }
+  async deleteByIds(ids) {
+    return mutation(await this.backend.call("delete_by_ids", { ids: checkIds(this.name, ids) }));
+  }
+  /** The vectors with these ids, with values, namespace and metadata; unknown ids are left out. */
+  async getByIds(ids) {
+    const answer = await this.backend.call("get_by_ids", { ids: checkIds(this.name, ids) });
+    return (answer.vectors ?? []).map(vector);
+  }
+  async write(op, vectors) {
+    if (!Array.isArray(vectors)) throw invalid(this.name, "vectors is a list of vectors");
+    if (vectors.length > VECTORIZE_MAX_BATCH)
+      throw new TooLargeError(
+        "too_large",
+        `vectorize ${this.name}: at most ${VECTORIZE_MAX_BATCH} vectors per call`
+      );
+    const body = { vectors: vectors.map((v, i) => wireVector(this.name, v, i)) };
+    return mutation(await this.backend.call(op, body));
   }
 };
 
@@ -1717,7 +1933,7 @@ var QUEUE_MAX_MESSAGE = 128 << 10;
 var QUEUE_MAX_BATCH = 100;
 var QUEUE_MAX_BATCH_BYTES = 256 << 10;
 var QUEUE_MAX_DELAY = 12 * 3600;
-var encoder2 = new TextEncoder();
+var encoder3 = new TextEncoder();
 function wireMessage(body, contentType, delaySeconds) {
   let type;
   if (contentType === void 0 || contentType === "v8") {
@@ -1733,22 +1949,22 @@ function wireMessage(body, contentType, delaySeconds) {
     if (!(body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
       throw new InvalidRequestError("invalid", "a bytes message's body is an ArrayBuffer or view");
     }
-    const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-    wire = encodeBase64(bytes);
-    size = bytes.length;
+    const bytes2 = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    wire = encodeBase64(bytes2);
+    size = bytes2.length;
   } else if (type === "text") {
     if (typeof body !== "string") {
       throw new InvalidRequestError("invalid", "a text message's body is a string");
     }
     wire = body;
-    size = encoder2.encode(body).length;
+    size = encoder3.encode(body).length;
   } else {
     const text = JSON.stringify(body);
     if (text === void 0) {
       throw new InvalidRequestError("invalid", "a json message's body must be JSON-serializable");
     }
     wire = body;
-    size = encoder2.encode(text).length;
+    size = encoder3.encode(text).length;
   }
   if (size > QUEUE_MAX_MESSAGE) {
     throw new TooLargeError("too_large", "a message has at most 128 KiB");
@@ -1920,12 +2136,19 @@ function splitStatements(text) {
 }
 
 // src/sqlite.ts
+var CONSTRAINTS = /* @__PURE__ */ new Set(["first-primary", "first-unconstrained"]);
+function answerOf(answer) {
+  return Array.isArray(answer) ? { results: answer } : answer;
+}
 function toMeta(meta) {
-  return {
+  const out = {
     changes: meta?.changes ?? 0,
     last_row_id: meta?.last_row_id ?? 0,
     duration: meta?.duration_ms ?? 0
   };
+  if (typeof meta?.served_by_primary === "boolean") out.served_by_primary = meta.served_by_primary;
+  if (typeof meta?.served_by_region === "string") out.served_by_region = meta.served_by_region;
+  return out;
 }
 function toRaw(result) {
   return {
@@ -1944,13 +2167,14 @@ function toObjects(raw) {
   });
 }
 var SqlitePreparedStatement = class _SqlitePreparedStatement {
-  constructor(db, sql, params = []) {
+  constructor(db, sql, params = [], session) {
     this.db = db;
     this.sql = sql;
     this.params = params;
+    this.session = session;
   }
-  bind(...values) {
-    return new _SqlitePreparedStatement(this.db, this.sql, values);
+  bind(...values2) {
+    return new _SqlitePreparedStatement(this.db, this.sql, values2, this.session);
   }
   /** @internal */
   toWire() {
@@ -1958,11 +2182,11 @@ var SqlitePreparedStatement = class _SqlitePreparedStatement {
   }
   /** All rows as objects. */
   async all() {
-    const raw = await this.db.executeOne(this);
+    const raw = await this.db.executeOne(this, this.session);
     return { results: toObjects(raw), success: true, meta: raw.meta };
   }
   async first(column) {
-    const raw = await this.db.executeOne(this);
+    const raw = await this.db.executeOne(this, this.session);
     const [row] = toObjects(raw);
     if (!row) return null;
     if (column === void 0) return row;
@@ -1973,11 +2197,11 @@ var SqlitePreparedStatement = class _SqlitePreparedStatement {
   }
   /** Runs the statement; the result carries meta data and no rows. */
   async run() {
-    const raw = await this.db.executeOne(this);
+    const raw = await this.db.executeOne(this, this.session);
     return { results: [], success: true, meta: raw.meta };
   }
   async raw(options) {
-    const raw = await this.db.executeOne(this);
+    const raw = await this.db.executeOne(this, this.session);
     const rows = raw.rows;
     return options?.columnNames ? [raw.columns, ...rows] : rows;
   }
@@ -1992,13 +2216,37 @@ var SqliteBinding = class {
     return new SqlitePreparedStatement(this, sql);
   }
   /** Runs the statements in one transaction: all or none. */
-  async batch(statements) {
+  batch(statements) {
+    return this.runBatch(statements);
+  }
+  /**
+   * Starts a session (D1's `withSession`, opngw ADR-0125): its queries see at least the state of
+   * the session's earlier queries, while reads may be answered by a read replica. Starts with
+   * `"first-unconstrained"` (any copy, the default), `"first-primary"`, or a bookmark of an
+   * earlier session's `getBookmark()` to continue at least from there. Queries outside a
+   * session always reach the primary.
+   */
+  withSession(constraintOrBookmark = "first-unconstrained") {
+    return new SqliteSession(this, constraintOrBookmark);
+  }
+  /** @internal */
+  async runBatch(statements, session) {
     if (statements.length === 0) return [];
-    const results = await this.executor.query(statements.map((s) => s.toWire()));
+    const results = await this.query(
+      statements.map((s) => s.toWire()),
+      session
+    );
     return results.map((r) => {
       const raw = toRaw(r);
       return { results: toObjects(raw), success: true, meta: raw.meta };
     });
+  }
+  /** @internal */
+  async query(statements, session) {
+    if (!session) return answerOf(await this.executor.query(statements)).results;
+    const answer = answerOf(await this.executor.query(statements, session.header()));
+    if (typeof answer.bookmark === "string") session.saw(answer.bookmark);
+    return answer.results;
   }
   /**
    * Runs SQL text without parameters, split at top-level semicolons, as one transaction.
@@ -2007,7 +2255,7 @@ var SqliteBinding = class {
   async exec(sql) {
     const statements = splitStatements(sql);
     if (statements.length === 0) return { count: 0, duration: 0 };
-    const results = await this.executor.query(statements.map((s) => ({ sql: s, params: [] })));
+    const results = await this.query(statements.map((s) => ({ sql: s, params: [] })));
     return {
       count: results.length,
       duration: results.reduce((sum, r) => sum + (r.meta?.duration_ms ?? 0), 0)
@@ -2020,13 +2268,47 @@ var SqliteBinding = class {
   async execute(statements) {
     if (statements.length === 0) return [];
     const wire = statements.map((s) => ({ sql: s.sql, params: (s.params ?? []).map(encodeValue) }));
-    return (await this.executor.query(wire)).map(toRaw);
+    return (await this.query(wire)).map(toRaw);
   }
   /** @internal */
-  async executeOne(statement) {
-    const [result] = await this.executor.query([statement.toWire()]);
+  async executeOne(statement, session) {
+    const [result] = await this.query([statement.toWire()], session);
     if (!result) throw new OpngwError("invalid", "the SQLite query API returned no result");
     return toRaw(result);
+  }
+};
+var SqliteSession = class {
+  /** @internal */
+  constructor(db, initial) {
+    this.db = db;
+    this.initial = initial;
+  }
+  #bookmark = null;
+  /** A statement that runs in this session. */
+  prepare(sql) {
+    return new SqlitePreparedStatement(this.db, sql, [], this);
+  }
+  /** Runs the statements in one transaction in this session. */
+  batch(statements) {
+    return this.db.runBatch(statements, this);
+  }
+  /**
+   * The latest state the session has seen: pass it to `withSession` to continue there. `null`
+   * before the first query (and from servers before read replicas).
+   */
+  getBookmark() {
+    return this.#bookmark;
+  }
+  /** @internal The `x-opngw-session` of the next query. */
+  header() {
+    const initial = this.initial;
+    const bookmark = this.#bookmark;
+    if (bookmark === null) return initial;
+    return !CONSTRAINTS.has(initial) && initial > bookmark ? initial : bookmark;
+  }
+  /** @internal */
+  saw(bookmark) {
+    if (this.#bookmark === null || bookmark > this.#bookmark) this.#bookmark = bookmark;
   }
 };
 
@@ -2048,7 +2330,7 @@ var ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/;
 function isWorkflowInstanceId(id) {
   return typeof id === "string" && ID.test(id);
 }
-function checkId(id) {
+function checkId2(id) {
   if (!isWorkflowInstanceId(id)) {
     throw new InvalidRequestError(
       "invalid",
@@ -2057,7 +2339,7 @@ function checkId(id) {
   }
   return id;
 }
-var encoder3 = new TextEncoder();
+var encoder4 = new TextEncoder();
 function checkJson(value, what) {
   let text;
   try {
@@ -2065,7 +2347,7 @@ function checkJson(value, what) {
   } catch (cause) {
     throw new InvalidRequestError("invalid", `${what} is not JSON`, 0, { cause });
   }
-  if (text !== void 0 && encoder3.encode(text).length > WORKFLOW_MAX_JSON) {
+  if (text !== void 0 && encoder4.encode(text).length > WORKFLOW_MAX_JSON) {
     throw new TooLargeError("too_large", `${what} has at most 1 MiB as JSON`);
   }
 }
@@ -2112,7 +2394,7 @@ var WorkflowInstance = class {
   }
   /** Delivers an event to `step.waitForEvent(…, { type })`; kept until a step waits for it. */
   async sendEvent(event) {
-    if (typeof event?.type !== "string" || event.type.trim() === "" || encoder3.encode(event.type).length > WORKFLOW_MAX_EVENT_TYPE) {
+    if (typeof event?.type !== "string" || event.type.trim() === "" || encoder4.encode(event.type).length > WORKFLOW_MAX_EVENT_TYPE) {
       throw new InvalidRequestError("invalid", "an event's type has 1\u2013256 characters");
     }
     if (event.payload !== void 0) checkJson(event.payload, "an event's payload");
@@ -2132,7 +2414,7 @@ var WorkflowBinding = class {
   }
   body(options) {
     const body = {};
-    if (options?.id !== void 0) body.id = checkId(options.id);
+    if (options?.id !== void 0) body.id = checkId2(options.id);
     if (options?.params !== void 0) {
       checkJson(options.params, "params");
       body.params = options.params;
@@ -2171,7 +2453,7 @@ var WorkflowBinding = class {
   }
   /** The instance of that id; throws `InstanceNotFoundError` when there is none. */
   async get(id) {
-    checkId(id);
+    checkId2(id);
     const found = await this.backend.status(id);
     return new WorkflowInstance(found.id || id, this.backend);
   }
@@ -2185,7 +2467,7 @@ function rpcOf(env) {
 function sqlite(env) {
   const rpc = rpcOf(env);
   return new SqliteBinding(env.name, {
-    query: (statements) => rpc.sqliteQuery(env.name, statements)
+    query: (statements, session) => rpc.sqliteQuery(env.name, statements, session)
   });
 }
 function bucket(env) {
@@ -2202,6 +2484,13 @@ function kv(env) {
     put: (k, v, o) => rpc.kvPut(env.name, k, v, o),
     delete: (k) => rpc.kvDelete(env.name, k),
     list: (o) => rpc.kvList(env.name, o)
+  });
+}
+function vectorize(env) {
+  const rpc = rpcOf(env);
+  return new VectorizeIndex(env.name, {
+    call: (op, body) => rpc.vectorizeCall(env.name, op, body),
+    describe: () => rpc.vectorizeDescribe(env.name)
   });
 }
 function queue(env) {
@@ -2274,5 +2563,6 @@ export {
   queue,
   service,
   sqlite,
+  vectorize,
   workflow
 };

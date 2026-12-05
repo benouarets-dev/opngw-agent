@@ -80,6 +80,9 @@ pub struct Environment {
 pub struct PostgresInstance {
     pub database: String,
     pub address: String,
+    /// The resource it runs (a vector index names its store by it, opngw ADR-0126).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resource: String,
 }
 
 /// A class host in the environment's network (opngw ADR-0121 §2).
@@ -141,6 +144,10 @@ pub struct Binding {
     /// Service (opngw ADR-0122): the target's named entrypoint, sent as `x-opngw-entrypoint`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub entrypoint: String,
+    /// Kind-specific settings as JSON; a vector index's dimensions, metric and metadata indexes
+    /// (opngw ADR-0126).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub settings: String,
 }
 
 /// An environment ready to serve.
@@ -981,6 +988,7 @@ mod tests {
                 postgres_instances: vec![PostgresInstance {
                     database: "app".into(),
                     address: address.to_string(),
+                    resource: String::new(),
                 }],
                 bindings: Vec::new(),
                 socket: "sockets/t1/net-pg.sock".into(),

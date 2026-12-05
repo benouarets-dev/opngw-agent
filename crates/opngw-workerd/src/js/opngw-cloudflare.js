@@ -350,3 +350,9 @@ export function email(env) {
     },
   };
 }
+
+// Vectorize (opngw ADR-0126): the SDK's index has Cloudflare's methods and shapes (describe,
+// query, queryById, insert, upsert, deleteByIds, getByIds) over the bindings RPC.
+export function vectorize(env) {
+  return sdk.vectorize(env);
+}
