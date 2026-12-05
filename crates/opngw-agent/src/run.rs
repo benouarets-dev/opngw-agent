@@ -298,6 +298,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         updates.clone(),
         options.state_dir.clone(),
     ));
+    // One-off containers such as the Stream transcoder (ADR-0131 §5).
+    tokio::spawn(crate::container_jobs::run(
+        channel.clone(),
+        Arc::clone(&token),
+        Docker::new(&options.docker_socket),
+    ));
     tokio::spawn(crate::pgquery::run(
         channel.clone(),
         Arc::clone(&token),

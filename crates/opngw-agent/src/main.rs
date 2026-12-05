@@ -13,6 +13,7 @@ mod bindsync;
 mod browser;
 mod build;
 mod classhosts;
+mod container_jobs;
 mod database;
 mod dns_server;
 mod docker;
