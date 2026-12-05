@@ -845,11 +845,14 @@ impl Hosts {
         if dir.is_dir() {
             return Ok(dir);
         }
-        // `bundle` pulled the image already.
+        // `bundle` pulled the image already. A container of this name left behind by an attempt
+        // that was cancelled between create and remove would block every later one.
+        let name = format!("opngw-extras-{}", &digest[..16]);
+        let _ = self.docker.remove(&name).await;
         let id = self
             .docker
             .create(
-                &format!("opngw-extras-{}", &digest[..16]),
+                &name,
                 &json!({
                     "Image": image,
                     "Entrypoint": ["/opngw-never-runs"],
@@ -947,11 +950,15 @@ impl Hosts {
             tracing::info!(image, "pulling an isolate bundle");
             self.docker.pull(image, auth.as_ref()).await?;
         }
-        // Created, never started: the image may have no command at all.
+        // Created, never started: the image may have no command at all. A container of this name
+        // left behind by an attempt that was cancelled between create and remove would block
+        // every later one (409 Conflict).
+        let name = format!("opngw-bundle-{}", &digest[..16]);
+        let _ = self.docker.remove(&name).await;
         let id = self
             .docker
             .create(
-                &format!("opngw-bundle-{}", &digest[..16]),
+                &name,
                 &json!({
                     "Image": image,
                     "Entrypoint": ["/opngw-never-runs"],
