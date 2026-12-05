@@ -2782,8 +2782,13 @@ function browser(env) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body)
     }),
-    getLiveView: () => {
-      throw unsupportedInOpngw("Live View");
+    getLiveView: async (sessionId, options) => {
+      const query = new URLSearchParams({ mode: options?.mode ?? "view" });
+      if (options?.targetId) query.set("target_id", options.targetId);
+      if (options?.liveViewUrlExpiresInMs !== void 0) {
+        query.set("expires_in_ms", String(options.liveViewUrlExpiresInMs));
+      }
+      return await json(`${session(sessionId)}/live_view?${query}`);
     },
     script: () => {
       throw unsupportedInOpngw("script");
