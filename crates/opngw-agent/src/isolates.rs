@@ -781,6 +781,9 @@ impl Hosts {
             "objects": objects,
             "restore": restore.as_ref().map(|r| &r.id),
             "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
+            // A new version whose bundle is byte for byte the old one's (a rebuild) still gets
+            // a generation of its own: the report names the version a generation runs.
+            "fingerprints": fingerprints,
         });
         let spec = workerd::hex(
             ring::digest::digest(&ring::digest::SHA256, shape.to_string().as_bytes()).as_ref(),
