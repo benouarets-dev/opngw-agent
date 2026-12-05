@@ -260,6 +260,44 @@ pub fn container_config<S: std::hash::BuildHasher>(
     config
 }
 
+/// Directory of the installation's root CA in application containers (opngw ADR-0137).
+pub const TRUST_DIR: &str = "/etc/opngw-trust";
+/// The root CA's file in [`TRUST_DIR`].
+pub const TRUST_FILE: &str = "/etc/opngw-trust/opngw-root-ca.pem";
+
+/// Makes a container trust the installation's root CA `pem` besides its own (opngw ADR-0137), so
+/// it can call the application's own hosts when their certificates come from the installation's
+/// PKI: Node.js adds `NODE_EXTRA_CA_CERTS`, Go reads every file of the `SSL_CERT_DIR`
+/// directories next to its bundle. Variables the workload sets itself win. Returns the archive
+/// to copy to `/` before the container starts, or `None` for a read-only root file system (the
+/// generated PostgreSQL) or without a CA.
+#[must_use]
+pub fn trust(config: &mut Value, pem: &[u8]) -> Option<Vec<u8>> {
+    if pem.is_empty() || config["HostConfig"]["ReadonlyRootfs"] == json!(true) {
+        return None;
+    }
+    let env = config["Env"].as_array_mut()?;
+    let set = |name: &str, env: &[Value]| {
+        env.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|v| v.starts_with(&format!("{name}=")))
+        })
+    };
+    for (name, value) in [
+        ("NODE_EXTRA_CA_CERTS", TRUST_FILE.to_owned()),
+        ("SSL_CERT_DIR", format!("{TRUST_DIR}:/etc/ssl/certs")),
+    ] {
+        if !set(name, env.as_slice()) {
+            env.push(json!(format!("{name}={value}")));
+        }
+    }
+    let mut writer = crate::tar::Writer::new(Vec::new());
+    let dir = TRUST_DIR.trim_start_matches('/');
+    writer.directory(&format!("{dir}/")).ok()?;
+    writer.bytes(TRUST_FILE.trim_start_matches('/'), pem).ok()?;
+    writer.finish().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use opngw_core::workload::Mount;
@@ -384,6 +422,37 @@ mod tests {
             ..seen(&web, 0, "running", true)
         };
         assert_eq!(plan(std::slice::from_ref(&web), &frozen, &[old]), []);
+    }
+
+    #[test]
+    fn containers_trust_the_installation_ca() {
+        let mut web = workload("web", 1);
+        web.env.insert("SSL_CERT_DIR".into(), "/own".into());
+        let mut config = container_config(&web, 0, "10.0.0.5", &std::collections::HashMap::new());
+        let archive = trust(&mut config, b"PEM").unwrap();
+        let env: Vec<&str> = config["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(env.contains(&"NODE_EXTRA_CA_CERTS=/etc/opngw-trust/opngw-root-ca.pem"));
+        // The workload's own setting wins.
+        assert!(env.contains(&"SSL_CERT_DIR=/own"));
+        assert_eq!(
+            env.iter()
+                .filter(|v| v.starts_with("SSL_CERT_DIR="))
+                .count(),
+            1
+        );
+        assert_eq!(&archive[..21], b"etc/opngw-trust/\0\0\0\0\0");
+        assert_eq!(&archive[512..547], b"etc/opngw-trust/opngw-root-ca.pem\0\0");
+        assert_eq!(&archive[1024..1027], b"PEM");
+        assert!(trust(&mut config, b"").is_none());
+        let mut db = workload("db", 1);
+        db.postgres_backup = true;
+        let mut db = container_config(&db, 0, "10.0.0.5", &std::collections::HashMap::new());
+        assert!(trust(&mut db, b"PEM").is_none());
     }
 
     #[test]

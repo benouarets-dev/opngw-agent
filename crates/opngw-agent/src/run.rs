@@ -208,7 +208,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     let ca = std::fs::read(&options.ca).map_err(|e| format!("{}: {e}", options.ca.display()))?;
     let channel = Endpoint::from_shared(options.endpoint.clone())
         .map_err(|e| format!("invalid endpoint: {e}"))?
-        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca.clone())))
         .map_err(|e| format!("invalid TLS configuration: {e}"))?
         .connect_timeout(Duration::from_secs(10))
         .connect_lazy();
@@ -374,6 +374,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         retired,
         objects: objects_dir.map(|dir| (dir, objects_lock)),
         unremovable: BTreeSet::new(),
+        trust: ca,
         classes: crate::classhosts::ClassHosts::new(
             Docker::new(&options.docker_socket),
             options.tenant_subnets,
@@ -759,6 +760,8 @@ struct Runner {
     unremovable: BTreeSet<String>,
     /// The class hosts of container components (opngw ADR-0121).
     classes: crate::classhosts::ClassHosts,
+    /// The installation's root CA (`--ca`), trusted in application containers (opngw ADR-0137).
+    trust: Vec<u8>,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -1146,7 +1149,21 @@ impl Runner {
             &mut config,
         )
         .await;
+        // The installation's root CA, for calls to the application's own hosts (opngw ADR-0137).
+        let trust = reconcile::trust(&mut config, &self.trust);
         let id = self.docker.create(&name, &config).await?;
+        if let Some(archive) = trust {
+            let path = self.state_dir.join(format!(".trust-{name}.tar"));
+            let copied = match std::fs::write(&path, &archive) {
+                Ok(()) => self.docker.put_archive(&id, "/", &path).await,
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = std::fs::remove_file(&path);
+            if let Err(error) = copied {
+                let _ = self.docker.remove(&id).await;
+                return Err(format!("trusted CA: {error}"));
+            }
+        }
         self.docker.start(&id).await?;
         tracing::info!(workload = workload.id, replica, "container started");
         Ok(())
