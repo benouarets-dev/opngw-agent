@@ -168,7 +168,7 @@ async fn attempt(
     pool.reserve(limits)
         .map_err(|_| Failed(429, 2001, "Rate limit exceeded, retry in 5 s".into()))?;
     let session = pool
-        .open(&limits.tenant, Duration::from_secs(600))
+        .open(limits, "", Duration::from_secs(600))
         .await
         .map_err(|f| Failed(503, 2002, f.message))?;
     let result = tokio::time::timeout(

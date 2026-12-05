@@ -264,6 +264,15 @@ pub async fn run(options: Options) -> Result<(), String> {
             proxy.dir.clone(),
             Docker::new(&options.docker_socket),
             options.browser_image.clone(),
+            url::Url::parse(&options.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .into_iter()
+                .collect(),
+            Some(crate::browser::LiveControl {
+                channel: channel.clone(),
+                token: Arc::clone(&token),
+            }),
         ));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),

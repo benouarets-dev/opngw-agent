@@ -25,7 +25,13 @@ fn serve(docker_socket: &Path) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("opngw-browser-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
     let image = std::env::var("OPNGW_TEST_BROWSER_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
-    tokio::spawn(run(dir.clone(), Docker::new(docker_socket), image));
+    tokio::spawn(run(
+        dir.clone(),
+        Docker::new(docker_socket),
+        image,
+        Vec::new(),
+        None,
+    ));
     dir.join(SOCKET)
 }
 
@@ -260,6 +266,54 @@ async fn sessions_cdp_and_quick_actions_in_chromium() {
     );
     assert_eq!(value["meta"]["title"], "Hi");
     assert!(headers.iter().any(|(k, _)| k == "x-browser-ms-used"));
+
+    // Egress (addendum E1): the metadata service and private networks are out of reach, the
+    // public internet is not.
+    for url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/",
+        "https://192.168.1.1/",
+        "http://127.0.0.1:9222/json/version",
+    ] {
+        let (status, _, body) = call(
+            &socket,
+            &limits,
+            "POST",
+            "/quick/content",
+            Some(json!({ "url": url, "gotoOptions": { "timeout": 15_000 } })),
+        )
+        .await;
+        let value = json_of(&body);
+        let text = value["result"].as_str().unwrap_or_default();
+        // Plain HTTP shows the filter's refusal (so the proxy answered), TLS fails to tunnel.
+        if url.starts_with("http://") {
+            assert!(
+                status == 200 && text.contains("public addresses only"),
+                "{url}: {status} {value}"
+            );
+        } else {
+            assert_eq!(status, 422, "{url}: {value}");
+        }
+        assert!(!text.contains("webSocketDebuggerUrl"), "{url}: {value}");
+    }
+    // Hosts without a resolver for the internet (lab hosts) skip the public check.
+    if tokio::net::lookup_host("example.com:443").await.is_ok() {
+        let (status, _, body) = call(
+            &socket,
+            &limits,
+            "POST",
+            "/quick/content",
+            Some(json!({ "url": "https://example.com/" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body:?}");
+        assert!(
+            json_of(&body)["result"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Example Domain")
+        );
+    }
     let (_, _, body) = call(
         &socket,
         &limits,

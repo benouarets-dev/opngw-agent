@@ -1131,6 +1131,60 @@ impl Docker {
         Ok(bytes)
     }
 
+    /// An internal bridge (no route out, no traffic between its containers), recreated when it
+    /// exists without `Internal` (no container may be attached then); answers the host's address
+    /// on it (the gateway), which its containers reach. Labelled `label` and not managed, so the
+    /// reconcile loop never removes it.
+    pub async fn ensure_internal_network(
+        &self,
+        name: &str,
+        label: &str,
+    ) -> Result<std::net::IpAddr, String> {
+        let path = format!("/networks/{}", encode(name));
+        let (status, bytes) = self.call(Method::GET, &path, None, &[], CALL).await?;
+        let mut network: Value = if status.is_success() {
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
+        } else if status == StatusCode::NOT_FOUND {
+            Value::Null
+        } else {
+            return Err(engine_error(status, &bytes));
+        };
+        if !network.is_null()
+            && (network["Internal"] != json!(true) || network["Labels"][label] != json!("true"))
+        {
+            // Another caller may have removed it already.
+            let _ = self.remove_network(name).await;
+            network = Value::Null;
+        }
+        if network.is_null() {
+            let body = json!({
+                "Name": name,
+                "Driver": "bridge",
+                "Internal": true,
+                "CheckDuplicate": true,
+                "Labels": { label: "true" },
+                "Options": { "com.docker.network.bridge.enable_icc": "false" },
+            });
+            // A conflict means another caller created it meanwhile.
+            let (status, bytes) = self
+                .call(Method::POST, "/networks/create", Some(&body), &[], CALL)
+                .await?;
+            if !status.is_success() && status != StatusCode::CONFLICT {
+                return Err(engine_error(status, &bytes));
+            }
+            let bytes = self.expect(Method::GET, &path, None).await?;
+            network = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        }
+        network["IPAM"]["Config"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["Gateway"].as_str())
+            .find_map(|g| g.parse::<std::net::Ipv4Addr>().ok())
+            .map(std::net::IpAddr::V4)
+            .ok_or_else(|| format!("network {name} has no IPv4 gateway"))
+    }
+
     /// Creates a bridge network without traffic between its containers unless it exists; its
     /// containers reach the outside world only.
     pub async fn ensure_isolated_network(&self, name: &str) -> Result<(), String> {
