@@ -11,6 +11,7 @@ pub(crate) mod browser;
 #[cfg(test)]
 mod e2e;
 mod email;
+mod images;
 mod kv;
 pub(crate) mod objects;
 mod queue;
@@ -209,6 +210,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "email" => "email",
         "vectorize" => "vectorize",
         "browser" => "browser",
+        "images" => "images",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -262,6 +264,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "email" => email::serve(request, caller, binding, rest.unwrap_or("")).await,
         "vectorize" => vectorize::serve(request, caller, binding, rest.unwrap_or("")).await,
         "browser" => browser::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "images" => images::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }

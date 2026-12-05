@@ -96,6 +96,7 @@ fn every_binding_kind_has_an_entrypoint() {
         "email",
         "vectorize",
         "browser",
+        "images",
     ] {
         assert!(
             CLOUDFLARE_JS.contains(&format!("export function {kind}(")),

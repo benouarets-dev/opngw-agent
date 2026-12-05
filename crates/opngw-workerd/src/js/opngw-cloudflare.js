@@ -363,3 +363,9 @@ export function vectorize(env) {
 export function browser(env) {
   return sdk.browser(env);
 }
+
+// Images (opngw ADR-0131): the SDK's binding has Cloudflare's chain (input, transform, draw,
+// output with response/image/contentType) and info over the bindings RPC.
+export function images(env) {
+  return sdk.images(env);
+}
