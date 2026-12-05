@@ -10,7 +10,8 @@ export * from __MAIN__;
 
 // What the runner found in the bundle's /opngw (opngw ADR-0122 §5): `assets` (binding,
 // run_worker_first, worker), `d1` (migrations per binding) and `workflow` (the exported
-// WorkflowEntrypoint class of a workflow component).
+// WorkflowEntrypoint class of a workflow component); and what the translation asked for:
+// `images`, `version` (version metadata), `ratelimits`, `secrets_store` and `analytics`.
 const OPNGW = __OPNGW__;
 
 const encoder = new TextEncoder();
@@ -38,7 +39,7 @@ function text(error) {
 // The main module's handler `name`: an object's method gets (…args, env, ctx), an entrypoint
 // class's method gets (…args) with env and ctx on the instance.
 function handler(name, env, ctx) {
-  env = withImages(env);
+  env = withRuntime(env, ctx);
   const target = main.default;
   if (typeof target === "function") {
     if (typeof target.prototype?.[name] !== "function") return null;
@@ -136,10 +137,115 @@ function imagesBinding() {
 
 const IMAGES = OPNGW.images ? imagesBinding() : null;
 
-// The Worker's env with the Images binding added (opngw ADR-0122 §9).
-function withImages(env) {
-  if (!IMAGES || env[OPNGW.images]) return env;
-  return Object.assign(Object.create(Object.getPrototypeOf(env)), env, { [OPNGW.images]: IMAGES });
+// Rate limiting (Cloudflare's `ratelimits` binding): `limit({ key })` → `{ success }`, a fixed
+// window of `period` seconds per namespace and key, counted in this isolate, as Cloudflare
+// counts per location (not exact, not global).
+const WINDOWS = new Map();
+function rateLimiter(config) {
+  const limit = Number(config.limit);
+  const period = Number(config.period) * 1000;
+  const namespace = String(config.namespace ?? "");
+  return {
+    async limit(options) {
+      const key = options?.key;
+      if (typeof key !== "string" || key === "") throw new TypeError("limit() needs { key: string }");
+      const now = Date.now();
+      const id = `${namespace}\n${key}`;
+      let w = WINDOWS.get(id);
+      if (!w || now >= w.start + period) {
+        w = { start: now - (now % period), count: 0 };
+        WINDOWS.set(id, w);
+        if (WINDOWS.size > 100000) {
+          for (const [k, v] of WINDOWS) if (now >= v.start + period) WINDOWS.delete(k);
+        }
+      }
+      w.count += 1;
+      return { success: w.count <= limit };
+    },
+  };
+}
+
+// Workers Analytics Engine: `writeDataPoint({ blobs, doubles, indexes })` appends a row to the
+// dataset's table in the application's SQLite database (Cloudflare's columns: timestamp,
+// index1, blob1…20, double1…20, _sample_interval), so the dataset is queried with SQL as
+// Cloudflare's SQL API queries it. The write runs after the response (ctx.waitUntil).
+const ANALYTICS_TABLES = new Set();
+function analyticsEngine(db, dataset, ctx) {
+  const table = `"${String(dataset).replaceAll('"', '""')}"`;
+  const blobs = Array.from({ length: 20 }, (_, i) => `blob${i + 1}`);
+  const doubles = Array.from({ length: 20 }, (_, i) => `double${i + 1}`);
+  const ready = async () => {
+    if (ANALYTICS_TABLES.has(table)) return;
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS ${table} (timestamp TEXT NOT NULL, index1 TEXT NOT NULL DEFAULT '', ${blobs.map((b) => `${b} TEXT`).join(", ")}, ${doubles.map((d) => `${d} REAL NOT NULL DEFAULT 0`).join(", ")}, _sample_interval INTEGER NOT NULL DEFAULT 1)`,
+      )
+      .run();
+    ANALYTICS_TABLES.add(table);
+  };
+  return {
+    writeDataPoint(point = {}) {
+      const p = point ?? {};
+      const b = Array.isArray(p.blobs) ? p.blobs : [];
+      const d = Array.isArray(p.doubles) ? p.doubles : [];
+      const x = Array.isArray(p.indexes) ? p.indexes : [];
+      if (b.length > 20 || d.length > 20 || x.length > 1) {
+        throw new RangeError("a data point has at most 20 blobs, 20 doubles and 1 index");
+      }
+      const blob = (v) => {
+        if (v === null || v === undefined) return null;
+        if (typeof v === "string") return v;
+        const bytes = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        return new TextDecoder().decode(bytes);
+      };
+      const row = [
+        new Date().toISOString(),
+        x.length ? blob(x[0]) ?? "" : "",
+        ...blobs.map((_, i) => blob(b[i])),
+        ...doubles.map((_, i) => Number(d[i] ?? 0)),
+      ];
+      const write = ready().then(() =>
+        db
+          .prepare(`INSERT INTO ${table} (timestamp, index1, ${blobs.join(", ")}, ${doubles.join(", ")}) VALUES (${row.map(() => "?").join(", ")})`)
+          .bind(...row)
+          .run(),
+      ).catch((error) => console.error(`analytics engine ${dataset}: ${text(error)}`));
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(write);
+    },
+  };
+}
+
+// The Worker's env with what the runtime adds (opngw ADR-0122 §9): Images, version metadata,
+// rate limiters, Secrets Store secrets and Analytics Engine datasets; the SQLite bindings
+// behind the datasets stay out of it.
+const BASE = new WeakMap();
+function withRuntime(env, ctx) {
+  if (!env || typeof env !== "object") return env;
+  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics);
+  if (!extra) return env;
+  let base = BASE.get(env);
+  if (!base) {
+    const added = {};
+    if (IMAGES && !env[OPNGW.images]) added[OPNGW.images] = IMAGES;
+    if (OPNGW.version) {
+      const { id, tag, timestamp } = OPNGW.version;
+      added[OPNGW.version.binding] = Object.freeze({ id, tag, timestamp });
+    }
+    for (const [name, config] of Object.entries(OPNGW.ratelimits ?? {})) added[name] = rateLimiter(config);
+    for (const name of OPNGW.secrets_store ?? []) {
+      const value = env[name];
+      if (typeof value === "string") added[name] = Object.freeze({ get: async () => value });
+    }
+    base = Object.assign(Object.create(Object.getPrototypeOf(env)), env, added);
+    for (const config of Object.values(OPNGW.analytics ?? {})) delete base[config.database];
+    BASE.set(env, base);
+  }
+  if (!OPNGW.analytics) return base;
+  const datasets = {};
+  for (const [name, config] of Object.entries(OPNGW.analytics)) {
+    datasets[name] = analyticsEngine(env[config.database], config.dataset, ctx);
+  }
+  return Object.assign(Object.create(base), datasets);
 }
 
 // The bytes of base64 text.
@@ -490,8 +596,73 @@ async function objectCall(request, url, env) {
   }
 }
 
+// Service bindings of other Workers (opngw ADR-0122 §9): the bindings proxy sets
+// `x-opngw-caller` (public requests never carry `x-opngw-` headers, the gateways drop them) and,
+// for a binding with an `entrypoint`, `x-opngw-entrypoint`. `POST /.opngw/v1/rpc` with
+// `x-opngw-rpc: 1` calls a method of the entrypoint (a WorkerEntrypoint class: the named export,
+// else the default export) with the tagged JSON values of Durable Object RPC; every other
+// request goes to the entrypoint's fetch.
+const RPC_RESERVED = new Set(["fetch", "connect", "constructor", "scheduled", "queue", "email", "tail", "trace", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "then", "dup"]);
+function entrypointOf(name) {
+  if (name === null || name === "") return main.default;
+  if (name === "default" || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) return undefined;
+  return main[name];
+}
+async function serviceCall(request, env, ctx) {
+  const name = request.headers.get("x-opngw-entrypoint");
+  const target = entrypointOf(name);
+  const url = new URL(request.url);
+  if (url.pathname === "/.opngw/v1/rpc" && request.method === "POST" && request.headers.get("x-opngw-rpc") === "1") {
+    const fail = (error) => Response.json({ exception: { name: error?.name ?? "Error", message: text(error) } });
+    let body;
+    try {
+      body = await request.json();
+    } catch (error) {
+      return problem(400, "invalid", text(error));
+    }
+    const method = body?.method;
+    try {
+      if (typeof method !== "string" || RPC_RESERVED.has(method) || method.startsWith("#")) {
+        throw new TypeError(`The RPC receiver does not implement the method "${method}".`);
+      }
+      if (typeof target !== "function") {
+        throw new TypeError(
+          name
+            ? `The entrypoint ${name} is not a WorkerEntrypoint class of this Worker.`
+            : "The RPC receiver does not implement the method: the default export is not a WorkerEntrypoint class.",
+        );
+      }
+      const instance = new target(ctx, withRuntime(env, ctx));
+      const member = instance[method];
+      if (member === undefined || Object.hasOwn(Object.prototype, method)) {
+        throw new TypeError(`The RPC receiver does not implement the method "${method}".`);
+      }
+      const args = Array.isArray(body.args) ? body.args.map(decodeValue) : [];
+      const result = typeof member === "function" ? await member.apply(instance, args) : await member;
+      return Response.json({ result: encodeValue(result) });
+    } catch (error) {
+      return fail(error);
+    }
+  }
+  if (name === null || name === "") return null;
+  const headers = new Headers(request.headers);
+  headers.delete("x-opngw-entrypoint");
+  const forwarded = new Request(request, { headers });
+  if (typeof target === "function" && typeof target.prototype?.fetch === "function") {
+    return new target(ctx, withRuntime(env, ctx)).fetch(forwarded);
+  }
+  if (target && typeof target === "object" && typeof target.fetch === "function") {
+    return target.fetch(forwarded, withRuntime(env, ctx), ctx);
+  }
+  return problem(501, "no_handler", `the entrypoint ${name} has no fetch handler`);
+}
+
 export default {
   async fetch(request, env, ctx) {
+    if (request.headers.has("x-opngw-caller")) {
+      const answer = await serviceCall(request, env, ctx);
+      if (answer) return answer;
+    }
     const token = env.OPNGW_INVOCATION_TOKEN;
     if (typeof token === "string" && token !== "") {
       const url = new URL(request.url);
@@ -598,7 +769,7 @@ function durationMs(duration) {
 function workflowClass(name, env, ctx) {
   const Class = main[name];
   if (typeof Class !== "function") return null;
-  return (body) => runWorkflow(new Class(ctx, env), body);
+  return (body) => runWorkflow(new Class(ctx, withRuntime(env, ctx)), body);
 }
 async function runWorkflow(workflow, body) {
   const instance = body.instance ?? {};

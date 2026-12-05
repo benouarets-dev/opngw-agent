@@ -610,11 +610,13 @@ impl Hosts {
             (Some(_), Some(first)) => described
                 .iter()
                 .map(|o| {
-                    workerd::unique_key(
-                        &first.workload.application,
-                        &first.workload.environment,
-                        &o.class_name,
-                    )
+                    o.unique_key.clone().unwrap_or_else(|| {
+                        workerd::unique_key(
+                            &first.workload.application,
+                            &first.workload.environment,
+                            &o.class_name,
+                        )
+                    })
                 })
                 .collect(),
             _ => Vec::new(),
@@ -636,7 +638,7 @@ impl Hosts {
                 }
             };
             let (modules, bundle, text, extras) = prepared;
-            let mut runtime = workerd::Runtime::from_env(&w.env);
+            let mut runtime = workerd::Runtime::from_env(&w.env).with_secrets(&text);
             match runtime_extras(&extras, &mut runtime, &format!("a/{}", w.id)) {
                 Ok(assets) => files.extend(assets),
                 Err(error) => {
@@ -684,11 +686,9 @@ impl Hosts {
                     .filter(|o| o.component == w.component)
                     .map(|o| workerd::Namespace {
                         class_name: o.class_name.clone(),
-                        unique_key: workerd::unique_key(
-                            &w.application,
-                            &w.environment,
-                            &o.class_name,
-                        ),
+                        unique_key: o.unique_key.clone().unwrap_or_else(|| {
+                            workerd::unique_key(&w.application, &w.environment, &o.class_name)
+                        }),
                     })
                     .collect(),
                 objects: Vec::new(),

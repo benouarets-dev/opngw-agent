@@ -821,8 +821,20 @@ fn durable_objects_are_described_apart_from_the_proxys_bindings() {
             name: "rooms".into(),
             class_name: "ChatRoom".into(),
             component: "chat".into(),
+            unique_key: None,
         }]
     );
+    // A renamed class keeps its storage: the control plane's key names the old class.
+    let renamed = BTreeMap::from([(
+        "OPNGW_BINDINGS".to_owned(),
+        r#"{"rooms":{"kind":"durable_object","class_name":"Room","component":"chat","unique_key":"app-1-production-ChatRoom"},"bad":{"kind":"durable_object","class_name":"Room","component":"chat","unique_key":"../x"}}"#
+            .to_owned(),
+    )]);
+    let keys: Vec<Option<String>> = described_objects(&renamed)
+        .into_iter()
+        .map(|o| o.unique_key)
+        .collect();
+    assert_eq!(keys, [None, Some("app-1-production-ChatRoom".to_owned())]);
     let (_, bindings) = Worker::environment(&env, BTreeMap::new());
     assert_eq!(
         bindings,
@@ -1332,6 +1344,264 @@ async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
     let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(answer["next"]["kind"], "complete", "{answer}");
     assert_eq!(answer["next"]["output"]["item"], "book");
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// opngw ADR-0122 addendum: what the runner provides itself — service binding RPC and named
+/// entrypoints of the target, the Cache API, version metadata, rate limiting and Secrets Store
+/// secrets — in a real workerd.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_runs_the_runtime_bindings_of_workers_projects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-runtime-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("w/api")).unwrap();
+    std::fs::write(
+        dir.join("w/api/index.js"),
+        r#"import { WorkerEntrypoint } from "cloudflare:workers";
+        export class Admin extends WorkerEntrypoint {
+            add(a, b) { return a + b; }
+            fail() { throw new RangeError("too far"); }
+            fetch() { return new Response("admin fetch"); }
+        }
+        export default class extends WorkerEntrypoint {
+            hello(name) { return { greeting: `hi ${name}`, at: new Date(0), bytes: new Uint8Array([1, 2]) }; }
+            async fetch(request) {
+                const url = new URL(request.url);
+                const env = this.env;
+                if (url.pathname === "/version") return Response.json(env.CF_VERSION_METADATA);
+                if (url.pathname === "/limit") return Response.json(await env.LIMITER.limit({ key: "k" }));
+                if (url.pathname === "/secret") return new Response(await env.API.get());
+                const key = new Request("https://api.example.com/item");
+                if (url.pathname === "/cache-put") {
+                    await caches.default.put(key, new Response("cached", { headers: { "cache-control": "max-age=60", etag: '"v1"' } }));
+                    await caches.default.put("https://api.example.com/private", new Response("p", { headers: { "cache-control": "private, max-age=60" } }));
+                    await (await caches.open("other")).put(key, new Response("other", { headers: { "cache-control": "max-age=60" } }));
+                    return new Response("ok");
+                }
+                if (url.pathname === "/cache-match") {
+                    const hit = await caches.default.match(key);
+                    const ranged = await caches.default.match(new Request(key, { headers: { range: "bytes=0-2" } }));
+                    const named = await (await caches.open("other")).match(key);
+                    const missing = await caches.default.match("https://api.example.com/private");
+                    return Response.json({
+                        hit: hit ? [await hit.text(), hit.headers.get("cf-cache-status")] : null,
+                        range: ranged ? [ranged.status, await ranged.text()] : null,
+                        named: named ? await named.text() : null,
+                        private: missing === undefined,
+                    });
+                }
+                if (url.pathname === "/cache-delete") {
+                    return Response.json([await caches.default.delete(key), await caches.default.delete(key)]);
+                }
+                return new Response("default fetch");
+            }
+        }"#,
+    )
+    .unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, api) = (free(), free());
+    let runtime = Runtime::from_env(&BTreeMap::from([
+        (
+            "OPNGW_VERSION_METADATA".to_owned(),
+            "CF_VERSION_METADATA".to_owned(),
+        ),
+        (
+            "OPNGW_VERSION_ID".to_owned(),
+            "0193a5b8-0000-7000-8000-000000000001".to_owned(),
+        ),
+        (
+            "OPNGW_VERSION_TIMESTAMP".to_owned(),
+            "2026-12-05T10:00:00Z".to_owned(),
+        ),
+        (
+            "OPNGW_RATELIMITS".to_owned(),
+            r#"{"LIMITER":{"limit":2,"period":60,"namespace":"1001"}}"#.to_owned(),
+        ),
+        ("OPNGW_SECRETS_STORE".to_owned(), "API".to_owned()),
+    ]));
+    let worker = Worker {
+        name: "api".into(),
+        port: api,
+        dir: "w/api".into(),
+        modules: modules(&dir.join("w/api"), "index.js").unwrap(),
+        isolate: Isolate {
+            main: "index.js".into(),
+            compatibility_date: "2025-06-01".into(),
+            compatibility_flags: Vec::new(),
+            asleep: false,
+        },
+        text: BTreeMap::from([("API".to_owned(), "s3cr3t".to_owned())]),
+        bindings: BTreeMap::new(),
+        network: "app-prod".into(),
+        socket: "app-prod.sock".into(),
+        namespaces: Vec::new(),
+        objects: Vec::new(),
+        runtime,
+    };
+    let config = render(&Host {
+        workers: vec![worker],
+        objects: false,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy())
+    .replace(&quote(WORKERD_DATE), &quote("2025-06-01"));
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let send = |method: &'static str,
+                path: &'static str,
+                extra: &'static str,
+                body: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", api))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.0\r\nhost: x\r\n{extra}content-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.ok()?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        let status: u16 = head.split(' ').nth(1)?.parse().ok()?;
+        Some((status, body.to_owned()))
+    };
+    let mut ready = false;
+    for _ in 0..100 {
+        if send("GET", "/", "", "").await.is_some() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "workerd did not start");
+    let json = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+    let get = |path: &'static str| send("GET", path, "", "");
+    assert_eq!(
+        json(&get("/version").await.unwrap().1),
+        serde_json::json!({ "id": "0193a5b8-0000-7000-8000-000000000001", "tag": "", "timestamp": "2026-12-05T10:00:00Z" })
+    );
+    let limits: Vec<bool> = [
+        get("/limit").await.unwrap().1,
+        get("/limit").await.unwrap().1,
+        get("/limit").await.unwrap().1,
+    ]
+    .iter()
+    .map(|b| json(b)["success"].as_bool().unwrap())
+    .collect();
+    assert_eq!(limits, [true, true, false]);
+    assert_eq!(get("/secret").await.unwrap().1, "s3cr3t");
+    // The Cache API: stored, ranged, named caches apart, private never stored, delete once.
+    assert_eq!(
+        get("/cache-match").await.unwrap().1,
+        r#"{"hit":null,"range":null,"named":null,"private":true}"#
+    );
+    assert_eq!(get("/cache-put").await.unwrap().1, "ok");
+    assert_eq!(
+        json(&get("/cache-match").await.unwrap().1),
+        serde_json::json!({ "hit": ["cached", "HIT"], "range": [206, "cac"], "named": "other", "private": true })
+    );
+    assert_eq!(get("/cache-delete").await.unwrap().1, "[true,false]");
+    // Service binding calls (the proxy sets x-opngw-caller and, for a named entrypoint,
+    // x-opngw-entrypoint): RPC to the default export and to Admin, Admin's fetch.
+    let rpc =
+        "x-opngw-caller: app-1/production\r\nx-opngw-rpc: 1\r\ncontent-type: application/json\r\n";
+    let (status, body) = send(
+        "POST",
+        "/.opngw/v1/rpc",
+        rpc,
+        r#"{"method":"hello","args":["ann"]}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({ "result": { "greeting": "hi ann", "at": { "$opngw": "date", "v": 0 }, "bytes": { "$opngw": "bytes", "v": "AQI=" } } })
+    );
+    let admin =
+        "x-opngw-caller: app-1/production\r\nx-opngw-rpc: 1\r\nx-opngw-entrypoint: Admin\r\n";
+    let (_, body) = send(
+        "POST",
+        "/.opngw/v1/rpc",
+        admin,
+        r#"{"method":"add","args":[2,3]}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(json(&body), serde_json::json!({ "result": 5 }));
+    let (_, body) = send(
+        "POST",
+        "/.opngw/v1/rpc",
+        admin,
+        r#"{"method":"fail","args":[]}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        json(&body)["exception"],
+        serde_json::json!({ "name": "RangeError", "message": "too far" })
+    );
+    let (_, body) = send(
+        "POST",
+        "/.opngw/v1/rpc",
+        admin,
+        r#"{"method":"fetch","args":[]}"#,
+    )
+    .await
+    .unwrap();
+    assert!(
+        json(&body)["exception"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not implement")
+    );
+    let (_, body) = send(
+        "GET",
+        "/",
+        "x-opngw-caller: app-1/production\r\nx-opngw-entrypoint: Admin\r\n",
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(body, "admin fetch");
+    // Without the proxy's caller header the path is the Worker's own.
+    let (_, body) = send(
+        "POST",
+        "/.opngw/v1/rpc",
+        "x-opngw-rpc: 1\r\n",
+        r#"{"method":"hello"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(body, "default fetch");
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

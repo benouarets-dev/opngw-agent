@@ -93,6 +93,10 @@ pub struct Binding {
     pub runtime: String,
     #[prost(string, tag = "17")]
     pub unique_key: String,
+    /// Service (opngw ADR-0122): the target's named entrypoint (a `WorkerEntrypoint` class),
+    /// sent as `x-opngw-entrypoint`; empty for its default export.
+    #[prost(string, tag = "18")]
+    pub entrypoint: String,
 }
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
@@ -326,6 +330,7 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
                         class_name: b.class_name.clone(),
                         runtime: b.runtime.clone(),
                         unique_key: b.unique_key.clone(),
+                        entrypoint: b.entrypoint.clone(),
                     })
                     .collect(),
                 object_hosts: crate::classhosts::ADDRESSES

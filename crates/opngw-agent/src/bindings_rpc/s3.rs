@@ -25,6 +25,9 @@
 //! version if it is a delete marker. `GET …/versions?prefix=&cursor=&limit=` lists versions and
 //! delete markers by key, newest first per key; `limit` counts keys and a page ends at a key
 //! boundary (the storage node's `ListObjectVersions`).
+//!
+//! Multipart uploads (R2's `createMultipartUpload`, opngw ADR-0122 §9): `…/uploads/{key}`, see
+//! [`uploads`].
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -45,6 +48,8 @@ use serde_json::json;
 
 use super::{Body, Caller, Failure, empty, full, json_response, read_limited, send, upstream};
 use crate::bindings::Binding;
+
+mod uploads;
 
 /// Largest object (as S3 and the storage node).
 const MAX_OBJECT: u64 = 5 << 30;
@@ -97,13 +102,19 @@ pub(super) async fn serve(
         }
         return list_versions(caller, binding, request.uri().query().unwrap_or("")).await;
     }
-    let Some(raw) = rest.strip_prefix("objects/") else {
-        return Err(super::unknown());
+    // Multipart uploads (opngw ADR-0122 §9, see `uploads`).
+    let (raw, upload) = match (rest.strip_prefix("objects/"), rest.strip_prefix("uploads/")) {
+        (Some(raw), _) => (raw, false),
+        (None, Some(raw)) => (raw, true),
+        (None, None) => return Err(super::unknown()),
     };
     let key = String::from_utf8(sigv4::percent_decode(raw))
         .map_err(|_| Failure::invalid("the key is not UTF-8"))?;
     if key.is_empty() || key.len() > MAX_KEY {
         return Err(Failure::invalid("a key has 1 to 1024 bytes"));
+    }
+    if upload {
+        return uploads::serve(request, caller, binding, &key).await;
     }
     match *request.method() {
         Method::GET | Method::HEAD => {

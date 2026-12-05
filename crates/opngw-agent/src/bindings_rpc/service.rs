@@ -6,7 +6,9 @@
 //! the connection) and the bindings RPC (`ANY /v1/service/{name}/{rest}`, also from isolates). The
 //! request goes on as it came (method, path, query, headers, the body streamed both ways) with
 //! `host: <component>` and `x-opngw-caller: <application id>/<environment>` set and hop-by-hop
-//! headers dropped. Each request gets its own connection through the gateways.
+//! headers dropped. A binding with a named entrypoint (opngw ADR-0122) sets
+//! `x-opngw-entrypoint: <class>`; the caller's own is dropped. Each request gets its own
+//! connection through the gateways.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -23,6 +25,9 @@ use crate::bindings::Binding;
 
 /// Header that names the calling environment to the target.
 const CALLER: &str = "x-opngw-caller";
+/// Header that names the target's entrypoint (opngw ADR-0122: a service binding's `entrypoint`,
+/// a `WorkerEntrypoint` class of an isolate); set from the binding, never from the caller.
+const ENTRYPOINT: &str = "x-opngw-entrypoint";
 /// Headers of one connection, never passed on (RFC 9110 section 7.6.1).
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -127,6 +132,12 @@ pub(super) async fn forward(
     strip(&mut parts.headers);
     parts.headers.insert(HOST, host);
     parts.headers.insert(CALLER, from);
+    parts.headers.remove(ENTRYPOINT);
+    if !binding.entrypoint.is_empty() {
+        let entrypoint = HeaderValue::from_str(&binding.entrypoint)
+            .map_err(|_| unavailable("the service binding's entrypoint is invalid"))?;
+        parts.headers.insert(ENTRYPOINT, entrypoint);
+    }
     let request = Request::from_parts(parts, body.map_err(BoxError::from).boxed());
     let tls = crate::bindings::connect(&caller.gateway, &caller.env, &binding.name)
         .await
@@ -201,6 +212,7 @@ mod tests {
                         )
                         .header("x-seen-host", seen("host"))
                         .header("x-seen-caller", seen("x-opngw-caller"))
+                        .header("x-seen-entrypoint", seen("x-opngw-entrypoint"))
                         .header("x-seen-custom", seen("x-custom"))
                         .header("x-seen-drop", seen("x-drop"))
                         .header("x-seen-keep-alive", seen("keep-alive"))
@@ -224,7 +236,14 @@ mod tests {
     async fn caller() -> Arc<Caller> {
         let target = target().await;
         let pki = crate::testing::pki();
-        let gateway = crate::testing::gateway(&pki, vec![("payments.binding.opngw", target)]).await;
+        let gateway = crate::testing::gateway(
+            &pki,
+            vec![
+                ("payments.binding.opngw", target),
+                ("admin.binding.opngw", target),
+            ],
+        )
+        .await;
         let service = |name: &str, component: &str| Binding {
             name: name.into(),
             kind: "service".into(),
@@ -250,6 +269,10 @@ mod tests {
                 socket: String::new(),
                 bindings: vec![
                     service("payments", "api"),
+                    Binding {
+                        entrypoint: "Admin".into(),
+                        ..service("admin", "api")
+                    },
                     service("down", "api"),
                     service("broken", ""),
                     Binding {
@@ -381,6 +404,7 @@ mod tests {
                 .header("host", "opngw-bindings")
                 .header("x-custom", "kept")
                 .header("x-opngw-caller", "forged/production")
+                .header("x-opngw-entrypoint", "Forged")
                 .body(body("{\"amount\":5}"))
                 .unwrap_or_else(|e| fail(e));
             let answer = call(rpc, request, http2).await;
@@ -392,11 +416,23 @@ mod tests {
             );
             assert_eq!(answer.header("x-seen-host"), "api");
             assert_eq!(answer.header("x-seen-caller"), "app1/production");
+            assert_eq!(answer.header("x-seen-entrypoint"), "-");
             assert_eq!(answer.header("x-seen-custom"), "kept");
             // The target's hop-by-hop headers stay on its connection.
             assert_eq!(answer.header("keep-alive"), "");
             assert_eq!(answer.body, "{\"amount\":5}");
         }
+        // A named entrypoint comes from the binding.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/service/admin/.opngw/v1/rpc")
+            .header("host", "opngw-bindings")
+            .header("x-opngw-entrypoint", "Forged")
+            .body(body("{}"))
+            .unwrap_or_else(|e| fail(e));
+        let answer = call(rpc, request, false).await;
+        assert_eq!(answer.header("x-seen-entrypoint"), "Admin");
+        assert_eq!(answer.header("x-seen-target"), "/.opngw/v1/rpc");
         // Without a rest: the component's root.
         let request = Request::builder()
             .uri("/v1/service/payments")

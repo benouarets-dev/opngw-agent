@@ -138,6 +138,9 @@ pub struct Binding {
     pub runtime: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unique_key: String,
+    /// Service (opngw ADR-0122): the target's named entrypoint, sent as `x-opngw-entrypoint`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entrypoint: String,
 }
 
 /// An environment ready to serve.

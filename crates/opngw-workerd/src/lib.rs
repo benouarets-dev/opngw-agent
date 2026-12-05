@@ -80,6 +80,22 @@ pub struct Runtime {
     /// `OPNGW_IMAGES_BINDING`: the name of the Images pass-through binding the entry module
     /// gives the Worker's handlers (no transformations, opngw ADR-0122 §9).
     pub images: Option<String>,
+    /// `OPNGW_VERSION_METADATA` (the binding's name) with the control plane's
+    /// `OPNGW_VERSION_ID` and `OPNGW_VERSION_TIMESTAMP`: `{binding, id, tag, timestamp}`.
+    pub version_metadata: Option<Value>,
+    /// `OPNGW_RATELIMITS`: `{"<binding>": {"limit", "period", "namespace"}}` (Cloudflare's rate
+    /// limiting binding, counted in the isolate).
+    pub ratelimits: Option<Value>,
+    /// `OPNGW_SECRETS_STORE`: bindings whose text (an application secret) the Worker reads as a
+    /// Secrets Store secret (`await env.X.get()`).
+    pub secrets_store: Vec<String>,
+    /// `OPNGW_ANALYTICS`: `{"<binding>": {"database": "<sqlite binding>", "dataset"}}`: Workers
+    /// Analytics Engine datasets written to SQLite tables.
+    pub analytics: Option<Value>,
+    /// `OPNGW_MTLS`: bindings that fetch with a client certificate, each with its PEM
+    /// certificate chain and private key (the secrets `OPNGW_MTLS_<BINDING>_CERT` and `_KEY`,
+    /// see [`Runtime::with_secrets`]).
+    pub mtls: BTreeMap<String, (String, String)>,
 }
 
 impl Runtime {
@@ -95,15 +111,66 @@ impl Runtime {
                 .get("OPNGW_WORKFLOW_CLASS")
                 .filter(|c| class_name(c))
                 .cloned(),
-            json_vars: env.get("OPNGW_JSON_VARS").map_or_else(Vec::new, |v| {
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|n| variable(n))
-                    .map(str::to_owned)
-                    .collect()
-            }),
+            json_vars: names(env.get("OPNGW_JSON_VARS")),
+            version_metadata: env
+                .get("OPNGW_VERSION_METADATA")
+                .filter(|b| variable(b))
+                .map(|binding| {
+                    serde_json::json!({
+                        "binding": binding,
+                        "id": env.get("OPNGW_VERSION_ID").cloned().unwrap_or_default(),
+                        "tag": "",
+                        "timestamp": env.get("OPNGW_VERSION_TIMESTAMP").cloned().unwrap_or_default(),
+                    })
+                }),
+            ratelimits: env
+                .get("OPNGW_RATELIMITS")
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(|v| {
+                    v.as_object()
+                        .is_some_and(|m| m.keys().all(|k| variable(k)))
+                }),
+            secrets_store: names(env.get("OPNGW_SECRETS_STORE")),
+            analytics: env
+                .get("OPNGW_ANALYTICS")
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(|v| {
+                    v.as_object().is_some_and(|m| {
+                        m.iter().all(|(k, a)| {
+                            variable(k)
+                                && a.get("database")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(variable)
+                                && a.get("dataset").and_then(Value::as_str).is_some()
+                        })
+                    })
+                }),
+            mtls: names(env.get("OPNGW_MTLS"))
+                .into_iter()
+                .map(|b| (b, (String::new(), String::new())))
+                .collect(),
             ..Self::default()
         }
+    }
+
+    /// The certificates and keys of the `mtls` bindings from the workload's secret values
+    /// (`OPNGW_MTLS_<BINDING>_CERT`, `OPNGW_MTLS_<BINDING>_KEY`, PEM); a binding without both
+    /// is left out (its fetches then fail as an unbound name would).
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: &BTreeMap<String, String>) -> Self {
+        self.mtls = std::mem::take(&mut self.mtls)
+            .into_keys()
+            .filter_map(|binding| {
+                let secret = |part: &str| {
+                    secrets
+                        .get(&format!("OPNGW_MTLS_{binding}_{part}"))
+                        .filter(|v| v.contains("-----BEGIN"))
+                        .cloned()
+                };
+                Some((binding.clone(), (secret("CERT")?, secret("KEY")?)))
+            })
+            .collect();
+        self
     }
 
     /// The binding name of the assets worker.
@@ -134,6 +201,10 @@ impl Runtime {
             "d1": self.d1,
             "workflow": self.workflow,
             "images": self.images,
+            "version": self.version_metadata,
+            "ratelimits": self.ratelimits,
+            "secrets_store": self.secrets_store,
+            "analytics": self.analytics,
         })
         .to_string()
     }
@@ -386,6 +457,10 @@ pub struct DescribedObject {
     pub class_name: String,
     /// The isolate component that exports the class.
     pub component: String,
+    /// The control plane's unique key, when it sent one: it follows the class's storage across
+    /// a rename (Wrangler's `renamed_classes`, opngw ADR-0122), so it can differ from
+    /// [`unique_key`] of the class's current name.
+    pub unique_key: Option<String>,
 }
 
 /// The Durable Object namespaces of a workload's environment whose classes run in workerd, from
@@ -406,6 +481,7 @@ pub fn described_objects(env: &BTreeMap<String, String>) -> Vec<DescribedObject>
                 component: field("component")?,
                 // The name in `env` (opngw ADR-0122).
                 name: field("binding").unwrap_or(name),
+                unique_key: field("unique_key").filter(|k| unique_key_text(k)),
             };
             (variable(&object.name) && class_name(&object.class_name)).then_some(object)
         })
@@ -419,6 +495,17 @@ pub const OBJECT_KIND: &str = "durable_object";
 #[must_use]
 pub fn unique_key(application: &str, environment: &str, class_name: &str) -> String {
     format!("{application}-{environment}-{class_name}")
+}
+
+/// Whether `key` can be a namespace's unique key (one path component).
+fn unique_key_text(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 255
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'$' || b == b'.')
 }
 
 /// Whether `name` can be a JavaScript class name.
@@ -514,6 +601,17 @@ fn password_variable(name: &str) -> String {
 /// socket as plain TCP (the proxy recognises PostgreSQL there, opngw ADR-0121 §11).
 fn postgres_service(network: &str) -> String {
     format!("opngw-postgres-{network}")
+}
+
+/// The binding names of a comma-separated list.
+fn names(list: Option<&String>) -> Vec<String> {
+    list.map_or_else(Vec::new, |v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|n| variable(n))
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// Whether `name` can be a JavaScript property and binding name.
@@ -633,11 +731,10 @@ fn bindings_service(network: &str) -> String {
 const TAIL_WORKER: &str = "export default { tail(events, env, ctx) { const worker = ctx.props?.worker ?? null; for (const e of events) { for (const l of e.logs ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: l.level, message: l.message })); for (const x of e.exceptions ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: \"error\", message: `${x.name}: ${x.message}` })) } } }";
 /// Name of the tail service.
 pub const TAIL_SERVICE: &str = "opngw-tail";
-/// The Cache API of every isolate (`caches.default`, `caches.open`, opngw ADR-0122 §9): a cache
-/// that keeps nothing. Every `match` misses (504 is workerd's miss), `put` and `delete` succeed, so
-/// code that caches (Qwik City, `OpenNext`) runs as on a cold Cloudflare cache instead of throwing
-/// "No Cache was configured".
-const CACHE_WORKER: &str = "export default { fetch(request) { if (request.method === \"PUT\") return new Response(null, { status: 204 }); if (request.method === \"PURGE\") return new Response(null, { status: 404 }); return new Response(null, { status: 504 }); } }";
+/// The Cache API of every isolate (`caches.default`, `caches.open`, opngw ADR-0122 §9): one
+/// cache per environment in the host's memory, with Cloudflare's (Miniflare's) rules for what is
+/// stored and for how long, ranges and conditional matches; see the module.
+const CACHE_WORKER: &str = include_str!("js/opngw-cache.js");
 /// Name of the cache service.
 pub const CACHE_SERVICE: &str = "opngw-cache";
 
@@ -677,6 +774,30 @@ fn assets_services(worker: &Worker, layout: &Layout) -> Vec<String> {
     ]
 }
 
+/// The network services of an isolate's mTLS certificate bindings (opngw ADR-0122): the
+/// internet as the worker reaches it, presenting the binding's client certificate.
+fn mtls_services(worker: &Worker, layout: &Layout) -> Vec<String> {
+    let allow: Vec<String> = layout.outbound.iter().map(|a| quote(a)).collect();
+    worker
+        .runtime
+        .mtls
+        .iter()
+        .map(|(binding, (cert, key))| {
+            format!(
+                "(name = {}, network = (allow = [{}], tlsOptions = (keypair = (privateKey = {}, certificateChain = {}), trustBrowserCas = true)))",
+                quote(&mtls_service(&worker.name, binding)),
+                allow.join(", "),
+                quote(key),
+                quote(cert)
+            )
+        })
+        .collect()
+}
+
+fn mtls_service(worker: &str, binding: &str) -> String {
+    format!("opngw-mtls-{worker}-{binding}")
+}
+
 fn assets_service(worker: &str) -> String {
     format!("opngw-assets-{worker}")
 }
@@ -712,6 +833,7 @@ fn worker_modules(worker: &Worker) -> Vec<String> {
 
 /// A worker's service in the host's config: its modules, text and bindings, its Durable Object
 /// namespaces on the host's disk (`objects`: an object host), its outbound and tail.
+#[allow(clippy::too_many_lines)] // one binding kind after the other
 fn worker_service(worker: &Worker, objects: bool) -> String {
     let modules = worker_modules(worker);
     let mut bindings: Vec<String> = worker
@@ -731,6 +853,13 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
             "(name = {}, service = {})",
             quote(&binding),
             quote(&assets_service(&worker.name))
+        ));
+    }
+    for binding in worker.runtime.mtls.keys() {
+        bindings.push(format!(
+            "(name = {}, service = {})",
+            quote(binding),
+            quote(&mtls_service(&worker.name, binding))
         ));
     }
     for (name, described) in &worker.bindings {
@@ -808,13 +937,14 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         )
     };
     format!(
-        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", cacheApiOutbound = {}{objects}, tails = [(name = {}, props = (json = {}))]))",
+        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", cacheApiOutbound = (name = {}, props = (json = {})){objects}, tails = [(name = {}, props = (json = {}))]))",
         quote(&worker.name),
         modules.join(", "),
         quote(worker.isolate.date()),
         flags.join(", "),
         bindings.join(", "),
         quote(CACHE_SERVICE),
+        quote(&serde_json::json!({ "partition": worker.network }).to_string()),
         quote(TAIL_SERVICE),
         quote(&serde_json::json!({ "worker": worker.name }).to_string())
     )
@@ -901,6 +1031,7 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
         .collect();
     for worker in &host.workers {
         services.extend(assets_services(worker, layout));
+        services.extend(mtls_services(worker, layout));
         services.push(worker_service(worker, host.objects));
         sockets.push(format!(
             "(name = {}, address = {}, http = (), service = {})",

@@ -10,7 +10,8 @@ function unsupported(what) {
 }
 
 // D1: sessions (read replication) are one primary on opngw, so a session is the database itself
-// with a bookmark of null; dump() has no equivalent.
+// with a bookmark of null. dump() fails as it does on Cloudflare, where only the retired alpha
+// databases had it (workerd's d1-api: "dump() is no longer callable").
 export function sqlite(env) {
   const db = sdk.sqlite(env);
   if (typeof db.withSession !== "function") {
@@ -22,7 +23,7 @@ export function sqlite(env) {
   }
   if (typeof db.dump !== "function") {
     db.dump = async () => {
-      throw unsupported("D1 dump()");
+      throw new Error("D1_DUMP_ERROR: dump() is not available for D1 databases (it applied only to the deprecated alpha databases)");
     };
   }
   return db;
@@ -49,31 +50,210 @@ export function kv(env) {
   return namespace;
 }
 
-// R2: multipart uploads are not in the bindings RPC yet.
+// The answer of a bindings RPC call as JSON, or its failure as an Error with the code.
+async function answered(response, what) {
+  const text = await response.text();
+  let value;
+  try {
+    value = text === "" ? {} : JSON.parse(text);
+  } catch {
+    value = { message: text };
+  }
+  if (!response.ok) {
+    const error = new Error(`${what}: ${value.message ?? value.error?.message ?? `HTTP ${response.status}`}`);
+    error.code = value.error?.code ?? value.error ?? response.headers.get("x-opngw-error");
+    throw error;
+  }
+  return value;
+}
+
+// R2's httpMetadata and customMetadata as the headers of an upload.
+function uploadHeaders(options) {
+  const headers = new Headers();
+  const http = options?.httpMetadata;
+  if (http instanceof Headers) {
+    for (const name of ["content-type", "content-language", "content-disposition", "content-encoding", "cache-control"]) {
+      const value = http.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+  } else if (http && typeof http === "object") {
+    const fields = { contentType: "content-type", contentLanguage: "content-language", contentDisposition: "content-disposition", contentEncoding: "content-encoding", cacheControl: "cache-control" };
+    for (const [field, name] of Object.entries(fields)) {
+      if (typeof http[field] === "string") headers.set(name, http[field]);
+    }
+  }
+  for (const [name, value] of Object.entries(options?.customMetadata ?? {})) {
+    headers.set(`x-opngw-meta-${name}`, String(value));
+  }
+  return headers;
+}
+
+// R2 multipart uploads (opngw ADR-0122 §9): `…/uploads/{key}` of the bindings RPC, the storage
+// node's S3 multipart upload.
+function multipartUpload(env, b, key, uploadId) {
+  const url = (query) =>
+    `http://opngw-bindings/v1/buckets/${encodeURIComponent(env.name)}/uploads/${encodeURIComponent(key)}${query}`;
+  const id = `?upload_id=${encodeURIComponent(uploadId)}`;
+  return {
+    key,
+    uploadId,
+    async uploadPart(partNumber, value) {
+      if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+        throw new RangeError("uploadPart: the part number is 1 to 10000");
+      }
+      const body =
+        value instanceof ReadableStream
+          ? value
+          : typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value)
+            ? value
+            : await new Response(value).arrayBuffer();
+      const response = await env.rpc.fetch(url(`${id}&part=${partNumber}`), {
+        method: "PUT",
+        body,
+        ...(body instanceof ReadableStream ? { duplex: "half" } : {}),
+      });
+      const part = await answered(response, "uploadPart");
+      return { partNumber, etag: part.etag };
+    },
+    async abort() {
+      const response = await env.rpc.fetch(url(id), { method: "DELETE" });
+      await answered(response, "abort");
+    },
+    async complete(uploadedParts) {
+      const parts = (uploadedParts ?? []).map((p) => ({ part: p.partNumber, etag: p.etag }));
+      const response = await env.rpc.fetch(url(id), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parts }),
+      });
+      await answered(response, "complete");
+      return b.head(key);
+    },
+  };
+}
+
 export function bucket(env) {
   const b = sdk.bucket(env);
   if (typeof b.createMultipartUpload !== "function") {
-    b.createMultipartUpload = async () => {
-      throw unsupported("R2 createMultipartUpload()");
+    b.createMultipartUpload = async (key, options) => {
+      const response = await env.rpc.fetch(
+        `http://opngw-bindings/v1/buckets/${encodeURIComponent(env.name)}/uploads/${encodeURIComponent(key)}`,
+        { method: "POST", headers: uploadHeaders(options) },
+      );
+      const created = await answered(response, "createMultipartUpload");
+      return multipartUpload(env, b, key, created.upload_id);
     };
   }
   if (typeof b.resumeMultipartUpload !== "function") {
-    b.resumeMultipartUpload = () => {
-      throw unsupported("R2 resumeMultipartUpload()");
-    };
+    b.resumeMultipartUpload = (key, uploadId) => multipartUpload(env, b, key, uploadId);
   }
   return b;
 }
 
-// Service bindings reach the target's fetch; RPC methods of a WorkerEntrypoint are not carried.
+// Tagged JSON values of RPC (the entry module's, opngw ADR-0121 §4).
+function bytes64(text) {
+  const raw = atob(text);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function encodeValue(value) {
+  if (value === undefined) return { $opngw: "undefined" };
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("unsupported_value: a number that is not finite");
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) return { $opngw: "bigint", v: BigInt(value).toString() };
+    return value;
+  }
+  if (typeof value === "bigint") return { $opngw: "bigint", v: value.toString() };
+  if (value instanceof Date) return { $opngw: "date", v: value.getTime() };
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    const u8 = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    let raw = "";
+    for (const b of u8) raw += String.fromCharCode(b);
+    return { $opngw: "bytes", v: btoa(raw) };
+  }
+  if (value instanceof Map) return { $opngw: "map", v: [...value].map(([k, v]) => [encodeValue(k), encodeValue(v)]) };
+  if (value instanceof Set) return { $opngw: "set", v: [...value].map(encodeValue) };
+  if (value instanceof Error) return { $opngw: "error", name: String(value.name), message: String(value.message) };
+  if (Array.isArray(value)) return value.map(encodeValue);
+  if (typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = encodeValue(v);
+    return Object.hasOwn(value, "$opngw") ? { $opngw: "object", v: out } : out;
+  }
+  throw new TypeError(`unsupported_value: ${typeof value} cannot leave the isolate (opngw carries RPC values as JSON)`);
+}
+function decodeValue(value) {
+  if (Array.isArray(value)) return value.map(decodeValue);
+  if (value === null || typeof value !== "object") return value;
+  if (typeof value.$opngw === "string") {
+    switch (value.$opngw) {
+      case "undefined": return undefined;
+      case "bigint": return BigInt(value.v);
+      case "date": return new Date(Number(value.v));
+      case "bytes": return bytes64(value.v);
+      case "map": return new Map(value.v.map(([k, v]) => [decodeValue(k), decodeValue(v)]));
+      case "set": return new Set(value.v.map(decodeValue));
+      case "error": {
+        const error = new Error(String(value.message ?? ""));
+        error.name = String(value.name ?? "Error");
+        return error;
+      }
+      case "object": {
+        const out = {};
+        for (const [k, v] of Object.entries(value.v ?? {})) out[k] = decodeValue(v);
+        return out;
+      }
+      default: throw new TypeError(`unsupported_value: ${value.$opngw}`);
+    }
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = decodeValue(v);
+  return out;
+}
+
+// Service bindings (opngw ADR-0122 §9): fetch reaches the target's entrypoint (the binding's
+// `entrypoint` class, else its default export); any other member is an RPC call of that
+// WorkerEntrypoint, `POST /.opngw/v1/rpc` through the bindings proxy with the arguments and the
+// result as tagged JSON. Values are those of structured clone that JSON can carry (no functions,
+// RpcTarget stubs or streams); an exception comes back with its name and message.
 export function service(env) {
   const s = sdk.service(env);
+  const call = async (method, args) => {
+    const response = await s.fetch("http://service/.opngw/v1/rpc", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-opngw-rpc": "1" },
+      body: JSON.stringify({ method, args: args.map(encodeValue) }),
+    });
+    const text = await response.text();
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      value = null;
+    }
+    if (!value || typeof value !== "object" || (!("result" in value) && !value.exception)) {
+      throw new Error(`service binding RPC ${method}(): the target answered ${response.status} without an RPC result (is it a Worker on opngw?)`);
+    }
+    if (value.exception) {
+      const error = new Error(String(value.exception.message ?? ""));
+      error.name = String(value.exception.name ?? "Error");
+      throw error;
+    }
+    return decodeValue(value.result);
+  };
   return new Proxy(s, {
     get(target, property, receiver) {
       if (property in target || typeof property === "symbol" || property === "then") {
         return Reflect.get(target, property, receiver);
       }
-      return () => Promise.reject(unsupported(`service binding RPC (${String(property)}())`));
+      if (property === "connect") {
+        return () => {
+          throw unsupported("service binding connect()");
+        };
+      }
+      return (...args) => call(String(property), args);
     },
   });
 }
