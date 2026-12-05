@@ -38,6 +38,7 @@ function text(error) {
 // The main module's handler `name`: an object's method gets (…args, env, ctx), an entrypoint
 // class's method gets (…args) with env and ctx on the instance.
 function handler(name, env, ctx) {
+  env = withImages(env);
   const target = main.default;
   if (typeof target === "function") {
     if (typeof target.prototype?.[name] !== "function") return null;
@@ -48,6 +49,97 @@ function handler(name, env, ctx) {
     return (...args) => target[name](...args, env, ctx);
   }
   return null;
+}
+
+// Images (opngw ADR-0122 §9): a pass-through binding without transformations. `info()` reads
+// the format and size from the image's header; `input().transform().output()` answers the image
+// as it came in, so frameworks' image optimization serves the originals.
+function imageInfo(bytes) {
+  const u8 = new Uint8Array(bytes);
+  const be16 = (i) => (u8[i] << 8) | u8[i + 1];
+  const be32 = (i) => ((u8[i] << 24) | (u8[i + 1] << 16) | (u8[i + 2] << 8) | u8[i + 3]) >>> 0;
+  const le16 = (i) => u8[i] | (u8[i + 1] << 8);
+  const le24 = (i) => u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16);
+  const fileSize = u8.length;
+  if (u8[0] === 0x89 && u8[1] === 0x50) {
+    return { format: "image/png", fileSize, width: be32(16), height: be32(20) };
+  }
+  if (u8[0] === 0x47 && u8[1] === 0x49) {
+    return { format: "image/gif", fileSize, width: le16(6), height: le16(8) };
+  }
+  if (u8[0] === 0xff && u8[1] === 0xd8) {
+    for (let i = 2; i + 9 < u8.length; ) {
+      if (u8[i] !== 0xff) break;
+      const marker = u8[i + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return { format: "image/jpeg", fileSize, width: be16(i + 7), height: be16(i + 5) };
+      }
+      i += 2 + be16(i + 2);
+    }
+    return { format: "image/jpeg", fileSize };
+  }
+  if (u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+    const kind = String.fromCharCode(u8[12], u8[13], u8[14], u8[15]);
+    if (kind === "VP8X") {
+      return { format: "image/webp", fileSize, width: 1 + le24(24), height: 1 + le24(27) };
+    }
+    if (kind === "VP8L") {
+      const b = u8.subarray(21, 25);
+      return {
+        format: "image/webp",
+        fileSize,
+        width: 1 + (((b[1] & 0x3f) << 8) | b[0]),
+        height: 1 + (((b[3] & 0xf) << 10) | (b[2] << 2) | ((b[1] & 0xc0) >> 6)),
+      };
+    }
+    return { format: "image/webp", fileSize, width: le16(26) & 0x3fff, height: le16(28) & 0x3fff };
+  }
+  if (/^\s*<(\?xml|svg)/.test(new TextDecoder().decode(u8.subarray(0, 64)))) {
+    return { format: "image/svg+xml" };
+  }
+  return { format: "application/octet-stream", fileSize };
+}
+
+async function imageBytes(stream) {
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function imagesBinding() {
+  const input = (stream) => {
+    const read = imageBytes(stream);
+    const transformer = {
+      transform() {
+        return transformer;
+      },
+      draw() {
+        return transformer;
+      },
+      async output() {
+        const bytes = await read;
+        const type = imageInfo(bytes).format;
+        return {
+          response: () => new Response(bytes, { headers: { "content-type": type } }),
+          contentType: () => type,
+          image: () => new Response(bytes).body,
+        };
+      },
+    };
+    return transformer;
+  };
+  return {
+    async info(stream) {
+      return imageInfo(await imageBytes(stream));
+    },
+    input,
+  };
+}
+
+const IMAGES = OPNGW.images ? imagesBinding() : null;
+
+// The Worker's env with the Images binding added (opngw ADR-0122 §9).
+function withImages(env) {
+  if (!IMAGES || env[OPNGW.images]) return env;
+  return Object.assign(Object.create(Object.getPrototypeOf(env)), env, { [OPNGW.images]: IMAGES });
 }
 
 // The bytes of base64 text.

@@ -1125,6 +1125,11 @@ async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
             async fetch(request, env) {
                 const url = new URL(request.url);
                 if (url.pathname === "/via-binding") return env.ASSETS.fetch(new Request(new URL("/about", url)));
+                if (url.pathname === "/img") {
+                    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 2, 0, 0, 0, 3]);
+                    const out = await (await env.IMAGES.input(new Response(png).body).transform({ width: 1 }).output({ format: "image/avif" })).response().arrayBuffer();
+                    return Response.json({ ...(await env.IMAGES.info(new Response(png).body)), same: out.byteLength === png.length });
+                }
                 return new Response(`worker ${url.pathname} ${env.LIMITS.max}`);
             },
         };"#,
@@ -1164,6 +1169,7 @@ async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
     let mut runtime = Runtime::from_env(&BTreeMap::from([
         ("OPNGW_JSON_VARS".to_owned(), "LIMITS".to_owned()),
         ("OPNGW_WORKFLOW_CLASS".to_owned(), "Checkout".to_owned()),
+        ("OPNGW_IMAGES_BINDING".to_owned(), "IMAGES".to_owned()),
     ]));
     runtime.assets = Some(assets);
     let worker = Worker {
@@ -1291,6 +1297,13 @@ async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
     assert_eq!(
         send("POST", "/about", "", "x").await.unwrap().2,
         "worker /about 3"
+    );
+    // No asset matches /img: the Worker answers with the Images pass-through binding.
+    let (_, _, body) = get("/img").await.unwrap();
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        info,
+        serde_json::json!({ "format": "image/png", "fileSize": 24, "width": 2, "height": 3, "same": true })
     );
     // The workflow class: the first call runs the step and sleeps, the replay completes.
     let (status, _, body) = send(

@@ -74,6 +74,9 @@ pub struct Runtime {
     pub workflow: Option<String>,
     /// `OPNGW_JSON_VARS`: variables whose text is a JSON value (`json` bindings).
     pub json_vars: Vec<String>,
+    /// `OPNGW_IMAGES_BINDING`: the name of the Images pass-through binding the entry module
+    /// gives the Worker's handlers (no transformations, opngw ADR-0122 §9).
+    pub images: Option<String>,
 }
 
 impl Runtime {
@@ -81,6 +84,10 @@ impl Runtime {
     #[must_use]
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
         Self {
+            images: env
+                .get("OPNGW_IMAGES_BINDING")
+                .filter(|b| variable(b))
+                .cloned(),
             workflow: env
                 .get("OPNGW_WORKFLOW_CLASS")
                 .filter(|c| class_name(c))
@@ -119,8 +126,13 @@ impl Runtime {
                 "worker": a.get("worker").and_then(Value::as_bool).unwrap_or(true),
             })
         });
-        serde_json::json!({ "assets": assets, "d1": self.d1, "workflow": self.workflow })
-            .to_string()
+        serde_json::json!({
+            "assets": assets,
+            "d1": self.d1,
+            "workflow": self.workflow,
+            "images": self.images,
+        })
+        .to_string()
     }
 }
 
