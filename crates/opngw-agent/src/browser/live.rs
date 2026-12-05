@@ -6,7 +6,7 @@
 //! The runner's opngw-proto predates these calls, so their messages are declared here
 //! (`opngw.runner.v1`, field numbers as in runner.proto) and called by path.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -85,6 +85,9 @@ pub struct BrowserTarget {
     pub url: String,
     #[prost(string, tag = "4")]
     pub title: String,
+    /// Unix milliseconds the runner first saw it; targets are listed by it.
+    #[prost(uint64, tag = "5")]
+    pub open_time: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -230,7 +233,7 @@ pub(super) async fn url(
         }
     }
     if !request.target_id.is_empty()
-        && !targets(session.address)
+        && !targets(session)
             .await
             .iter()
             .any(|t| t.target_id == request.target_id)
@@ -258,14 +261,18 @@ pub(super) async fn url(
     ))
 }
 
-/// A session's page targets from Chromium's `/json/list`.
-async fn targets(address: SocketAddr) -> Vec<BrowserTarget> {
-    let Ok(Ok(list)) =
-        tokio::time::timeout(Duration::from_secs(2), get_json(address, "/json/list")).await
+/// A session's page targets from Chromium's `/json/list`, in the order they were opened.
+async fn targets(session: &Session) -> Vec<BrowserTarget> {
+    let Ok(Ok(list)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        get_json(session.address, "/json/list"),
+    )
+    .await
     else {
         return Vec::new();
     };
-    list.as_array()
+    let mut targets: Vec<BrowserTarget> = list
+        .as_array()
         .into_iter()
         .flatten()
         .filter(|t| t["type"] == "page")
@@ -274,8 +281,40 @@ async fn targets(address: SocketAddr) -> Vec<BrowserTarget> {
             r#type: "page".into(),
             url: t["url"].as_str().unwrap_or_default().to_owned(),
             title: t["title"].as_str().unwrap_or_default().to_owned(),
+            open_time: 0,
         })
-        .collect()
+        .collect();
+    let ids: Vec<&str> = targets.iter().map(|t| t.target_id.as_str()).collect();
+    let times = session.opened_at(&ids);
+    for (target, time) in targets.iter_mut().zip(times) {
+        target.open_time = time;
+    }
+    targets.sort_by_key(|t| t.open_time);
+    targets
+}
+
+impl Session {
+    /// When each of `ids` (as Chromium lists them) was opened, in Unix milliseconds.
+    fn opened_at(&self, ids: &[&str]) -> Vec<u64> {
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        stamp(&mut opened, ids, super::now_ms())
+    }
+}
+
+/// Stamps the targets `ids` not seen before and answers every one's stamp. Chromium keeps no
+/// creation time and lists the most recently active target first, so a target is stamped when
+/// the runner first sees it; the ones new in one look are stamped from the end of the list
+/// (oldest first), each later than every stamp before. Targets no longer listed are forgotten.
+fn stamp(opened: &mut HashMap<String, u64>, ids: &[&str], now: u64) -> Vec<u64> {
+    opened.retain(|id, _| ids.contains(&id.as_str()));
+    let mut next = opened.values().max().map_or(now, |last| now.max(last + 1));
+    for id in ids.iter().rev() {
+        if !opened.contains_key(*id) {
+            opened.insert((*id).to_owned(), next);
+            next += 1;
+        }
+    }
+    ids.iter().map(|id| opened[*id]).collect()
 }
 
 async fn get_json(address: SocketAddr, path: &str) -> Result<Value, String> {
@@ -339,7 +378,7 @@ impl Pool {
                 connection_id,
                 connection_start_time,
                 viewers,
-                targets: targets(session.address).await,
+                targets: targets(&session).await,
             });
         }
         report.sessions.sort_by_key(|s| s.start_time);
@@ -583,6 +622,7 @@ type Ended = (u32, String);
 struct View<'a> {
     cdp: Cdp,
     events: broadcast::Receiver<Value>,
+    session: &'a Session,
     out: &'a Out,
     mode_interactive: bool,
     target: String,
@@ -600,7 +640,7 @@ struct View<'a> {
 
 impl<'a> View<'a> {
     async fn open(
-        session: &Session,
+        session: &'a Session,
         command: &BrowserCommand,
         out: &'a Out,
     ) -> Result<Self, Ended> {
@@ -620,6 +660,7 @@ impl<'a> View<'a> {
         let mut view = Self {
             cdp,
             events,
+            session,
             out,
             mode_interactive: command.mode == "interactive",
             target: String::new(),
@@ -673,7 +714,7 @@ impl<'a> View<'a> {
         self.targets.iter().any(|t| t["targetId"] == id)
     }
 
-    /// Page targets as L3 lists them.
+    /// Page targets as L3 lists them, in the order they were opened.
     async fn refresh_targets(&mut self) {
         let Ok(list) = self
             .cdp
@@ -682,12 +723,26 @@ impl<'a> View<'a> {
         else {
             return;
         };
-        self.targets = list["targetInfos"]
+        let pages: Vec<&Value> = list["targetInfos"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|t| t["type"] == "page")
-            .map(|t| {
+            .collect();
+        let ids: Vec<&str> = pages
+            .iter()
+            .map(|t| t["targetId"].as_str().unwrap_or_default())
+            .collect();
+        let mut pages: Vec<(u64, &Value)> = self
+            .session
+            .opened_at(&ids)
+            .into_iter()
+            .zip(pages)
+            .collect();
+        pages.sort_by_key(|(time, _)| *time);
+        self.targets = pages
+            .into_iter()
+            .map(|(_, t)| {
                 json!({
                     "targetId": t["targetId"],
                     "type": "page",
@@ -1224,6 +1279,24 @@ fn web_url(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targets_are_stamped_in_the_order_they_were_opened() {
+        let mut opened = HashMap::new();
+        // Chromium lists the most recently active first: b was opened after a.
+        assert_eq!(stamp(&mut opened, &["b", "a"], 1000), vec![1001, 1000]);
+        // c is new; a became active and moved to the front: stamps stay.
+        assert_eq!(
+            stamp(&mut opened, &["a", "c", "b"], 1000),
+            vec![1000, 1002, 1001]
+        );
+        // b closed and is forgotten; d is opened later.
+        assert_eq!(
+            stamp(&mut opened, &["d", "a", "c"], 5000),
+            vec![5000, 1000, 1002]
+        );
+        assert!(!opened.contains_key("b"));
+    }
 
     #[test]
     fn only_web_urls_are_navigated_to() {

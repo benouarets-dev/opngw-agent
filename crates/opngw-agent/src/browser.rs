@@ -106,6 +106,9 @@ pub(crate) struct Session {
     start_time: u64,
     keep_alive: Duration,
     state: Mutex<Activity>,
+    /// When each page target was opened, in Unix milliseconds (ADR-0130 L1: targets are listed
+    /// in the order they were opened; Chromium keeps no creation time).
+    opened: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug)]
@@ -639,6 +642,7 @@ impl Pool {
                 viewers: 0,
                 reason: None,
             }),
+            opened: Mutex::new(HashMap::new()),
         }))
     }
 
