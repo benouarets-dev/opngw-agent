@@ -6,7 +6,11 @@
 //! suppression list and the limits; its answer (status, JSON body, `x-opngw-error`,
 //! `Retry-After`, `Idempotent-Replayed`) comes back unchanged.
 //!
-//! - `POST /v1/email/{name}/messages` with a message (`from`, `to`, `subject`, `text`, `html`,
+//! - `POST /v1/email/{name}/send` with Cloudflare's builder message (`from`, `to`, `subject`,
+//!   `text`, `html`, `attachments`, …) and `POST /v1/email/{name}/send_raw` with
+//!   `{from, recipients, mime_message}` (opngw ADR-0117), optional `Idempotency-Key` → `200`
+//!   with `{message_id, queued, suppressed_recipients}`; errors carry Cloudflare's `E_…` codes
+//! - deprecated (removed in opngw 0.3.0): `POST /v1/email/{name}/messages` with a message (`from`, `to`, `subject`, `text`, `html`,
 //!   …) or a raw one (`from`, `to`, `raw` as base64), optional `Idempotency-Key` → `202` (`200`
 //!   on a replay) with the message
 //! - `GET /v1/email/{name}/messages/{id}` → the message and its delivery events
@@ -20,8 +24,8 @@ use hyper::{Method, Request, Response};
 use super::{Body, Caller, ERROR_HEADER, Failure, Read, full, read_limited};
 use crate::bindings::Binding;
 
-/// Largest request: a message of 5 MiB, base64 in JSON.
-const MAX_REQUEST: usize = 10 << 20;
+/// Largest request: a message of 25 MiB (Cloudflare's limit), base64 in JSON.
+const MAX_REQUEST: usize = 50 << 20;
 /// Largest answer (a message view with its events).
 const MAX_RESPONSE: usize = 256 << 10;
 /// Time for the control plane's answer.
@@ -39,8 +43,10 @@ fn method_not_allowed(allowed: &'static str) -> Failure {
 /// The method a call needs, after checking the path below the binding.
 fn call(rest: &str) -> Result<Method, Failure> {
     let mut parts = rest.split('/');
-    if parts.next() != Some("messages") {
-        return Err(unknown());
+    match parts.next() {
+        Some("send" | "send_raw") if parts.next().is_none() => return Ok(Method::POST),
+        Some("messages") => {}
+        _ => return Err(unknown()),
     }
     match (parts.next(), parts.next()) {
         (None, _) => Ok(Method::POST),
@@ -83,7 +89,7 @@ pub(super) async fn serve(
     let body = read_limited(request.into_body(), MAX_REQUEST)
         .await
         .map_err(|e| match e {
-            Read::TooLarge => Failure::new(413, "too_large", "the request is larger than 10 MiB"),
+            Read::TooLarge => Failure::new(413, "too_large", "the request is larger than 50 MiB"),
             Read::Failed(e) => Failure::invalid(format!("cannot read the request: {e}")),
         })?;
     let path = format!(
@@ -132,15 +138,32 @@ mod tests {
     #[test]
     fn calls_and_their_methods() {
         assert_eq!(call("messages").unwrap(), Method::POST);
+        assert_eq!(call("send").unwrap(), Method::POST);
+        assert_eq!(call("send_raw").unwrap(), Method::POST);
         assert_eq!(
             call("messages/0194f2c1-7b6e-7a1d-9f00-1c2d3e4f5a6b").unwrap(),
             Method::GET
         );
-        for unknown in ["", "message", "messages/a/b", "other"] {
+        for unknown in [
+            "",
+            "message",
+            "messages/a/b",
+            "other",
+            "send/x",
+            "send_raw/",
+            "sendraw",
+        ] {
             assert_eq!(call(unknown).unwrap_err().code, "unknown_call", "{unknown}");
         }
         for bad in ["messages/..", "messages/a%2Fb", "messages/xyz"] {
             assert_eq!(call(bad).unwrap_err().code, "message_not_found", "{bad}");
         }
+    }
+
+    #[test]
+    fn a_message_of_25_mib_fits_base64_encoded() {
+        let message = 25usize << 20;
+        let base64 = message.div_ceil(3) * 4;
+        assert!(base64 + (1 << 20) <= MAX_REQUEST);
     }
 }
