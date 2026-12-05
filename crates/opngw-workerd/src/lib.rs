@@ -633,6 +633,13 @@ fn bindings_service(network: &str) -> String {
 const TAIL_WORKER: &str = "export default { tail(events, env, ctx) { const worker = ctx.props?.worker ?? null; for (const e of events) { for (const l of e.logs ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: l.level, message: l.message })); for (const x of e.exceptions ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: \"error\", message: `${x.name}: ${x.message}` })) } } }";
 /// Name of the tail service.
 pub const TAIL_SERVICE: &str = "opngw-tail";
+/// The Cache API of every isolate (`caches.default`, `caches.open`, opngw ADR-0122 §9): a cache
+/// that keeps nothing. Every `match` misses (504 is workerd's miss), `put` and `delete` succeed, so
+/// code that caches (Qwik City, `OpenNext`) runs as on a cold Cloudflare cache instead of throwing
+/// "No Cache was configured".
+const CACHE_WORKER: &str = "export default { fetch(request) { if (request.method === \"PUT\") return new Response(null, { status: 204 }); if (request.method === \"PURGE\") return new Response(null, { status: 404 }); return new Response(null, { status: 504 }); } }";
+/// Name of the cache service.
+pub const CACHE_SERVICE: &str = "opngw-cache";
 
 /// The entry module of an isolate whose main module is `main` (a checked module path).
 #[must_use]
@@ -801,12 +808,13 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         )
     };
     format!(
-        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\"{objects}, tails = [(name = {}, props = (json = {}))]))",
+        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", cacheApiOutbound = {}{objects}, tails = [(name = {}, props = (json = {}))]))",
         quote(&worker.name),
         modules.join(", "),
         quote(worker.isolate.date()),
         flags.join(", "),
         bindings.join(", "),
+        quote(CACHE_SERVICE),
         quote(TAIL_SERVICE),
         quote(&serde_json::json!({ "worker": worker.name }).to_string())
     )
@@ -843,6 +851,12 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
             quote(WORKERD_DATE)
         ),
     );
+    services.push(format!(
+        "(name = {}, worker = (modules = [(name = \"cache.js\", esModule = {})], compatibilityDate = {}))",
+        quote(CACHE_SERVICE),
+        quote(CACHE_WORKER),
+        quote(OLDEST_DATE)
+    ));
     let mut networks: Vec<(&str, &str)> = host
         .workers
         .iter()
