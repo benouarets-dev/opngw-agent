@@ -336,7 +336,7 @@ async fn watch_state(
     loop {
         let request = WatchRequest {
             known_version: known,
-            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            software_version: crate::VERSION.to_owned(),
             replication_url: advertise_url.clone(),
         };
         let result = match authorized(request, &token.read().await) {

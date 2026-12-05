@@ -32,8 +32,16 @@ mod testing;
 mod volumes;
 mod workerd;
 
+/// Version the agent reports to the control plane: `OPNGW_BUILD_VERSION` at build time when set
+/// (a lab build such as `0.2.0-dev.202612051504`, built with the control plane of that version),
+/// else the crate version. The control plane enables features by this version.
+const VERSION: &str = match option_env!("OPNGW_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -456,7 +464,7 @@ async fn enroll(
     let mut client = SyncClient::new(channel);
     let mut request = tonic::Request::new(JoinRequest {
         name: host_name,
-        software_version: env!("CARGO_PKG_VERSION").to_owned(),
+        software_version: VERSION.to_owned(),
     });
     request.metadata_mut().insert(
         "authorization",

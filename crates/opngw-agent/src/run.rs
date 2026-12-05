@@ -443,7 +443,7 @@ async fn watch_assignments(
         let mut client = RunnerClient::new(channel.clone());
         let request = WatchRequest {
             known_version: known,
-            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            software_version: crate::VERSION.to_owned(),
         };
         let result = match authorized(request, &token.read().await) {
             Ok(request) => client.watch(request).await,

@@ -139,7 +139,7 @@ async fn watch_state(channel: Channel, token: Arc<RwLock<String>>, storage: Arc<
         let mut client = StorageClient::new(channel.clone());
         let request = WatchRequest {
             known_version: known,
-            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            software_version: crate::VERSION.to_owned(),
         };
         let result = match authorized(request, &token.read().await) {
             Ok(request) => client.watch(request).await,
