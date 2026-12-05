@@ -271,11 +271,11 @@ export function postgres(env) {
   return sdk.postgres(env);
 }
 
-// Email (opngw ADR-0108 §8): Cloudflare's `send_email` binding — `send(EmailMessage)` with `from`,
+// Email (opngw ADR-0117): Cloudflare's `send_email` binding — `send(EmailMessage)` with `from`,
 // `to` and the raw MIME message — and the structured `send({ from, to, subject, text, html, … })`
-// of its Email Service, over the bindings RPC (`POST /v1/email/{name}/messages`).
-function base64(text) {
-  const bytes = new TextEncoder().encode(text);
+// of its Email Service, over the bindings RPC (`POST /v1/email/{name}/send` and `…/send_raw`),
+// answering `{ messageId }` and throwing errors with Cloudflare's `E_*` code.
+function base64(bytes) {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -283,17 +283,36 @@ function base64(text) {
   return btoa(binary);
 }
 
+function bytesOf(value) {
+  if (typeof value === "string") return new TextEncoder().encode(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
+}
+
+// An `EmailAddress` (`{ email, name }`) becomes the RPC's `{ address, name }`.
 function address(value) {
   if (value && typeof value === "object" && "email" in value) {
-    return value.name ? `${value.name} <${value.email}>` : value.email;
+    return { address: value.email, name: value.name ?? "" };
   }
   return value;
 }
 
+function attachment(value) {
+  const out = {
+    // Cloudflare's: string content is base64 already.
+    content: typeof value.content === "string" ? value.content : base64(bytesOf(value.content)),
+    filename: value.filename,
+    type: value.type ?? value.contentType ?? "application/octet-stream",
+    disposition: value.disposition ?? "attachment",
+  };
+  if (value.contentId !== undefined) out.content_id = value.contentId;
+  return out;
+}
+
 export function email(env) {
-  const post = async (body) => {
+  const post = async (call, body) => {
     const response = await env.rpc.fetch(
-      `http://opngw-bindings/v1/email/${encodeURIComponent(env.name)}/messages`,
+      `http://opngw-bindings/v1/email/${encodeURIComponent(env.name)}/${call}`,
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
     );
     const text = await response.text();
@@ -301,25 +320,33 @@ export function email(env) {
     try {
       value = JSON.parse(text);
     } catch {
-      value = { message: text };
+      value = {};
     }
     if (!response.ok) {
-      const error = new Error(value.message ?? `email: HTTP ${response.status}`);
-      error.code = value.error;
+      const error = new Error(value.error?.message ?? (text || `email: HTTP ${response.status}`));
+      error.code = value.error?.code;
       throw error;
     }
-    return value;
+    return { messageId: value.message_id };
   };
-  const list = (to) => (Array.isArray(to) ? to : [to]).map(address);
+  const list = (value) => (Array.isArray(value) ? value.map(address) : address(value));
   return {
     async send(message) {
       if (message && message.raw !== undefined && message.subject === undefined) {
         const raw = typeof message.raw === "string" ? message.raw : await new Response(message.raw).text();
-        const view = await post({ from: address(message.from), to: list(message.to), raw: base64(raw) });
-        return { messageId: view.id };
+        const recipients = Array.isArray(message.to) ? message.to : [message.to];
+        return post("send_raw", { from: message.from, recipients, mime_message: raw });
       }
-      const view = await post({ ...message, from: address(message.from), to: list(message.to) });
-      return { messageId: view.id };
+      const body = { from: address(message.from), subject: message.subject };
+      for (const field of ["to", "cc", "bcc"]) {
+        if (message[field] !== undefined) body[field] = list(message[field]);
+      }
+      if (message.replyTo !== undefined) body.reply_to = address(message.replyTo);
+      for (const field of ["text", "html", "headers", "unsubscribe"]) {
+        if (message[field] !== undefined) body[field] = message[field];
+      }
+      if (message.attachments !== undefined) body.attachments = message.attachments.map(attachment);
+      return post("send", body);
     },
   };
 }
