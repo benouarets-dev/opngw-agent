@@ -383,6 +383,42 @@ impl Docker {
         }
     }
 
+    /// Connects a container to a network at a fixed IPv4 address (opngw ADR-0118: the internal
+    /// DNS resolver); a container that is attached already keeps its endpoint.
+    pub async fn connect_at(
+        &self,
+        network: &str,
+        container: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<(), String> {
+        let body = json!({
+            "Container": container,
+            "EndpointConfig": { "IPAMConfig": { "IPv4Address": address.to_string() } },
+        });
+        let (status, bytes) = self
+            .call(
+                Method::POST,
+                &format!("/networks/{}/connect", encode(network)),
+                Some(&body),
+                &[],
+                CALL,
+            )
+            .await?;
+        if status.is_success() || String::from_utf8_lossy(&bytes).contains("already exists") {
+            Ok(())
+        } else {
+            Err(engine_error(status, &bytes))
+        }
+    }
+
+    /// A network as the engine describes it (`IPAM`, `Containers`).
+    pub async fn network(&self, name: &str) -> Result<Value, String> {
+        let bytes = self
+            .expect(Method::GET, &format!("/networks/{}", encode(name)), None)
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
     /// Disconnects a container from a network (no-op if it is not attached).
     pub async fn disconnect(&self, network: &str, container: &str) -> Result<(), String> {
         let body = json!({ "Container": container, "Force": true });

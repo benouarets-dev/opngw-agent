@@ -72,6 +72,8 @@ pub struct Options {
     pub class_host_idle: Duration,
     /// Image of the browser sessions (opngw ADR-0130).
     pub browser_image: String,
+    /// The internal DNS resolver of this host (opngw ADR-0118).
+    pub dns: Option<crate::internal_dns::Settings>,
 }
 
 /// Isolate settings by workload id.
@@ -105,7 +107,8 @@ impl Verifier {
         UnparsedPublicKey::new(&ED25519, &self.key)
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
-        let (bytes, retired) = crate::volumes::split_retired(bytes)?;
+        let bytes = crate::internal_dns::split_zone(bytes)?;
+        let (bytes, retired) = crate::volumes::split_retired(&bytes)?;
         let (bytes, asleep) = crate::classhosts::split_asleep(&bytes)?;
         let (rest, isolates) = crate::workerd::split_assignment(&bytes)?;
         Ok((
@@ -241,6 +244,9 @@ pub async fn run(options: Options) -> Result<(), String> {
         (isolates_tx, retired_tx, asleep_tx),
     ));
     spawn_side_tasks(&channel, &token, &options, &auth)?;
+    if let Some(dns) = options.dns.clone() {
+        crate::internal_dns::start(dns, Docker::new(&options.docker_socket));
+    }
     tokio::spawn(crate::pgbackup::run(
         channel.clone(),
         Arc::clone(&token),
@@ -1133,7 +1139,13 @@ impl Runner {
             &self.state_dir,
         )
         .await?;
-        let config = reconcile::container_config(workload, replica, &self.publish, &secrets);
+        let mut config = reconcile::container_config(workload, replica, &self.publish, &secrets);
+        crate::internal_dns::configure(
+            &self.docker,
+            &reconcile::network_name(workload),
+            &mut config,
+        )
+        .await;
         let id = self.docker.create(&name, &config).await?;
         self.docker.start(&id).await?;
         tracing::info!(workload = workload.id, replica, "container started");

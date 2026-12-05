@@ -15,6 +15,8 @@ bytes.workspace = true
 clap.workspace = true
 containerd-client.workspace = true
 futures-util.workspace = true
+# Wire format of the internal DNS resolver (opngw ADR-0118).
+hickory-proto.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

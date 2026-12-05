@@ -14,7 +14,9 @@ mod browser;
 mod build;
 mod classhosts;
 mod database;
+mod dns_server;
 mod docker;
+mod internal_dns;
 mod invocations;
 mod isolates;
 mod objects_backup;
@@ -89,6 +91,24 @@ enum Command {
         /// PostgreSQL listener.
         #[arg(long, env = "OPNGW_BINDINGS_POSTGRES", default_value = "0.0.0.0:5432")]
         postgres: String,
+        /// Log in a human-readable format instead of JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// The internal DNS resolver of a runner host (opngw ADR-0118); the runner attaches it to the
+    /// environment networks and writes its file.
+    Dns {
+        /// File the runner writes.
+        #[arg(
+            long,
+            env = "OPNGW_DNS_FILE",
+            default_value = "/var/lib/opngw-dns/dns.json"
+        )]
+        file: PathBuf,
+        /// Listener with the platform view (node names), e.g. the container's address in the
+        /// platform network with port 53; none without it.
+        #[arg(long, env = "OPNGW_DNS_PLATFORM_LISTEN")]
+        platform_listen: Option<std::net::SocketAddr>,
         /// Log in a human-readable format instead of JSON.
         #[arg(long)]
         pretty: bool,
@@ -269,6 +289,13 @@ struct RunArgs {
     /// `DevTools` on port 9222 (opngw ADR-0130).
     #[arg(long, env = "OPNGW_BROWSER_IMAGE", default_value = browser::DEFAULT_IMAGE)]
     browser_image: String,
+    /// Container of this host's internal DNS resolver (`opngw-agent dns`, opngw ADR-0118); the
+    /// runner attaches it to the environment networks. Without it there is no internal DNS.
+    #[arg(long, env = "OPNGW_DNS_CONTAINER")]
+    dns_container: Option<String>,
+    /// Directory shared with the resolver, where the runner writes `dns.json`.
+    #[arg(long, env = "OPNGW_DNS_DIR", default_value = "/var/lib/opngw-dns")]
+    dns_dir: PathBuf,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -734,6 +761,8 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         isolate_host_idle,
         class_host_idle,
         browser_image,
+        dns_container,
+        dns_dir,
         pretty,
     } = options;
     init_logging(pretty);
@@ -781,6 +810,10 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         }),
         class_host_idle,
         browser_image,
+        dns: given(dns_container).map(|container| internal_dns::Settings {
+            container,
+            dir: dns_dir,
+        }),
     })
     .await
 }
@@ -863,6 +896,18 @@ async fn main() -> ExitCode {
         Command::Run(options) => run_command(*options).await,
         Command::Storage(options) => storage_command(*options).await,
         Command::Database(options) => database_command(*options).await,
+        Command::Dns {
+            file,
+            platform_listen,
+            pretty,
+        } => {
+            init_logging(pretty);
+            dns_server::run(dns_server::Options {
+                file,
+                platform_listen,
+            })
+            .await
+        }
         Command::Bindings {
             config,
             http,
