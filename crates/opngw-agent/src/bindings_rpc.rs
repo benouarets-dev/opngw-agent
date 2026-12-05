@@ -343,12 +343,23 @@ fn connection_string(host: &str, database: &str, user: &str, password: &str) -> 
 }
 
 /// `POST /v1/sqlite/{name}/query`: passed to the database node's query API (ADR-0064) with the
-/// environment's token; integers beyond 2^53 - 1 come back as strings.
+/// environment's token and the session of `x-opngw-session` (read replicas, opngw ADR-0125);
+/// integers beyond 2^53 - 1 come back as strings.
 async fn sqlite(
     request: Request<Incoming>,
     caller: &Caller,
     binding: &Binding,
 ) -> Result<Response<Body>, Failure> {
+    let session = request
+        .headers()
+        .get(opngw_database::replica::SESSION_HEADER)
+        .map(|v| {
+            v.to_str()
+                .map(str::to_owned)
+                .map_err(|_| Failure::invalid("x-opngw-session is not text"))
+        })
+        .transpose()?;
+    opngw_database::Session::parse(session.as_deref()).map_err(Failure::invalid)?;
     let body = read_limited(request.into_body(), SQLITE_REQUEST)
         .await
         .map_err(|e| match e {
@@ -360,10 +371,16 @@ async fn sqlite(
             "the body is {\"sql\", \"params\"} or {\"batch\": […]}",
         ));
     }
-    let upstream_request = Request::post(format!("/v1/databases/{}/query", binding.database_id))
-        .header(HOST, &binding.name)
-        .header(AUTHORIZATION, format!("Bearer {}", binding.token))
-        .header(CONTENT_TYPE, "application/json")
+    let mut upstream_request =
+        Request::post(format!("/v1/databases/{}/query", binding.database_id))
+            .header(HOST, &binding.name)
+            .header(AUTHORIZATION, format!("Bearer {}", binding.token))
+            .header(CONTENT_TYPE, "application/json");
+    if let Some(session) = &session {
+        upstream_request =
+            upstream_request.header(opngw_database::replica::SESSION_HEADER, session.as_str());
+    }
+    let upstream_request = upstream_request
         .body(full(body))
         .map_err(|e| Failure::invalid(e.to_string()))?;
     let mut sender = upstream(caller, &binding.name).await?;

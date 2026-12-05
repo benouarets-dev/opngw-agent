@@ -118,6 +118,8 @@ async fn setup_at(address: &str) -> Setup {
                 token_hashes: vec![opngw_database::token_hash("test-token")],
                 max_bytes,
                 restore: None,
+                role: opngw_database::Role::default(),
+                replication_token_hash: None,
             })
             .collect(),
         )
