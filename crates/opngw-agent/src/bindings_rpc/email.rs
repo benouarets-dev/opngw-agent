@@ -45,7 +45,9 @@ fn call(rest: &str) -> Result<Method, Failure> {
     match (parts.next(), parts.next()) {
         (None, _) => Ok(Method::POST),
         (Some(id), None)
-            if !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+            if !id.is_empty()
+                && id.len() <= 64
+                && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
         {
             Ok(Method::GET)
         }

@@ -1864,12 +1864,18 @@ async fn email_bindings_reach_the_control_plane() {
     assert_eq!(busy.headers["retry-after"], "7");
     for (method, path, status, code) in [
         ("POST", "mail/messages", 403, "from_not_allowed"),
-        ("GET", "mail/messages/0194f2c1-7b6e-7a1d-9f00-1c2d3e4f5a6b", 404, "message_not_found"),
+        (
+            "GET",
+            "mail/messages/0194f2c1-7b6e-7a1d-9f00-1c2d3e4f5a6b",
+            404,
+            "message_not_found",
+        ),
         ("GET", "mail/messages", 405, "method_not_allowed"),
         ("POST", "mail/other", 404, "unknown_call"),
         ("POST", "checkout/messages", 409, "wrong_kind"),
     ] {
-        let payload = (method == "POST").then(|| json!({ "from": "x@elsewhere.example", "to": "a@b.example" }));
+        let payload = (method == "POST")
+            .then(|| json!({ "from": "x@elsewhere.example", "to": "a@b.example" }));
         let answer = rpc(method, path, payload, None).await;
         assert_eq!(answer.status, status, "{method} {path}");
         assert_eq!(answer.headers["x-opngw-error"], code, "{method} {path}");
