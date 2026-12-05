@@ -79,3 +79,25 @@ fn the_vendored_modules_are_embedded() {
     assert!(CLOUDFLARE_JS.contains("export"));
     assert!(entry_module("index.js", &Runtime::default()).contains("\"./index.js\""));
 }
+
+/// Every binding kind of `OPNGW_BINDINGS` is a wrapped binding whose entrypoint the Cloudflare
+/// module exports; a missing one stops the whole host ("Entrypoint is not a function").
+#[test]
+fn every_binding_kind_has_an_entrypoint() {
+    for kind in [
+        "sqlite",
+        "bucket",
+        "service",
+        "kv",
+        "queue",
+        "workflow",
+        "durable_object",
+        "postgres",
+        "email",
+    ] {
+        assert!(
+            CLOUDFLARE_JS.contains(&format!("export function {kind}(")),
+            "{kind}"
+        );
+    }
+}

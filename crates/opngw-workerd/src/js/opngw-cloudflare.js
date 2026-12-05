@@ -90,3 +90,56 @@ export function durable_object(env) {
 export function postgres(env) {
   return sdk.postgres(env);
 }
+
+// Email (opngw ADR-0108 §8): Cloudflare's `send_email` binding — `send(EmailMessage)` with `from`,
+// `to` and the raw MIME message — and the structured `send({ from, to, subject, text, html, … })`
+// of its Email Service, over the bindings RPC (`POST /v1/email/{name}/messages`).
+function base64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function address(value) {
+  if (value && typeof value === "object" && "email" in value) {
+    return value.name ? `${value.name} <${value.email}>` : value.email;
+  }
+  return value;
+}
+
+export function email(env) {
+  const post = async (body) => {
+    const response = await env.rpc.fetch(
+      `http://opngw-bindings/v1/email/${encodeURIComponent(env.name)}/messages`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+    );
+    const text = await response.text();
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      value = { message: text };
+    }
+    if (!response.ok) {
+      const error = new Error(value.message ?? `email: HTTP ${response.status}`);
+      error.code = value.error;
+      throw error;
+    }
+    return value;
+  };
+  const list = (to) => (Array.isArray(to) ? to : [to]).map(address);
+  return {
+    async send(message) {
+      if (message && message.raw !== undefined && message.subject === undefined) {
+        const raw = typeof message.raw === "string" ? message.raw : await new Response(message.raw).text();
+        const view = await post({ from: address(message.from), to: list(message.to), raw: base64(raw) });
+        return { messageId: view.id };
+      }
+      const view = await post({ ...message, from: address(message.from), to: list(message.to) });
+      return { messageId: view.id };
+    },
+  };
+}
