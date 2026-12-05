@@ -221,6 +221,47 @@ async fn one(state: &State, invocation: Invocation) -> InvocationAnswer {
     }
 }
 
+/// What a tail consumer sees as the trace event of an invocation (opngw ADR-0134): Cloudflare's
+/// `ScheduledEventInfo`, `QueueEventInfo` or `EmailEventInfo`, `{}` for a workflow call; sent as
+/// `x-opngw-event` (JSON), which the isolate's tail takes out of the request's headers.
+fn trace_event(path: &str, body: &[u8]) -> String {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let event = match path {
+        "/.opngw/v1/scheduled" => serde_json::json!({
+            "cron": text("cron"),
+            "scheduledTime": body.get("scheduled_time").and_then(serde_json::Value::as_f64),
+        }),
+        "/.opngw/v1/queue" => serde_json::json!({
+            "queue": text("queue"),
+            "batchSize": body.get("messages").and_then(serde_json::Value::as_array).map_or(0, Vec::len),
+        }),
+        "/.opngw/v1/email" => serde_json::json!({
+            "mailFrom": text("from"),
+            "rcptTo": text("to"),
+            "rawSize": body.get("raw_size").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+        }),
+        _ => serde_json::json!({}),
+    };
+    // ASCII only, so it is a header value whatever the addresses hold.
+    let mut out = String::new();
+    for c in event.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// `POST <path>` to `address` with the token; the status and at most [`MAX_BODY`] of the body.
 async fn call(address: &str, invocation: &Invocation) -> Result<(u32, Vec<u8>), String> {
     if !invocation.path.starts_with("/.opngw/") || invocation.path.contains(['?', '#', ' ']) {
@@ -236,6 +277,10 @@ async fn call(address: &str, invocation: &Invocation) -> Result<(u32, Vec<u8>), 
         .header("user-agent", "opngw-runner")
         .header("authorization", format!("Bearer {}", invocation.token))
         .header("content-type", "application/json")
+        .header(
+            "x-opngw-event",
+            trace_event(&invocation.path, &invocation.body),
+        )
         .body(Full::new(Bytes::from(invocation.body.clone())))
         .map_err(|e| format!("invalid request: {e}"))?;
     let limit = if invocation.timeout_ms == 0 {
@@ -279,6 +324,34 @@ async fn call(address: &str, invocation: &Invocation) -> Result<(u32, Vec<u8>), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invocations_name_their_trace_event() {
+        let event = |path: &str, body: &str| -> serde_json::Value {
+            serde_json::from_str(&super::trace_event(path, body.as_bytes())).unwrap()
+        };
+        assert_eq!(
+            event(
+                "/.opngw/v1/scheduled",
+                r#"{"cron":"*/5 * * * *","scheduled_time":1700000000000}"#
+            ),
+            serde_json::json!({ "cron": "*/5 * * * *", "scheduledTime": 1_700_000_000_000.0 })
+        );
+        assert_eq!(
+            event("/.opngw/v1/queue", r#"{"queue":"jobs","messages":[{},{}]}"#),
+            serde_json::json!({ "queue": "jobs", "batchSize": 2 })
+        );
+        let email = super::trace_event(
+            "/.opngw/v1/email",
+            r#"{"from":"j\u00f6rg@example.com","to":"a@b.c","raw_size":9}"#.as_bytes(),
+        );
+        assert!(email.is_ascii(), "{email}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&email).unwrap(),
+            serde_json::json!({ "mailFrom": "j\u{f6}rg@example.com", "rcptTo": "a@b.c", "rawSize": 9 })
+        );
+        assert_eq!(event("/.opngw/v1/workflow", "{}"), serde_json::json!({}));
+    }
+
     use super::*;
     use opngw_core::workload::Workload;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

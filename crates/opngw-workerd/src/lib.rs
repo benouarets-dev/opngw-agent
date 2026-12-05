@@ -96,6 +96,12 @@ pub struct Runtime {
     /// certificate chain and private key (the secrets `OPNGW_MTLS_<BINDING>_CERT` and `_KEY`,
     /// see [`Runtime::with_secrets`]).
     pub mtls: BTreeMap<String, (String, String)>,
+    /// `OPNGW_TAIL_CONSUMERS`: service bindings of the Worker's tail consumers (Wrangler's
+    /// `tail_consumers`, opngw ADR-0134), kept out of `env`; the isolate's tail sends them its
+    /// trace events.
+    pub tails: Vec<String>,
+    /// `OPNGW_SCRIPT_NAME`: the Worker's name, the `scriptName` of its trace events.
+    pub script: Option<String>,
 }
 
 impl Runtime {
@@ -149,6 +155,11 @@ impl Runtime {
                 .into_iter()
                 .map(|b| (b, (String::new(), String::new())))
                 .collect(),
+            tails: names(env.get("OPNGW_TAIL_CONSUMERS")),
+            script: env
+                .get("OPNGW_SCRIPT_NAME")
+                .filter(|n| !n.is_empty() && n.len() <= 128)
+                .cloned(),
             ..Self::default()
         }
     }
@@ -731,6 +742,59 @@ fn bindings_service(network: &str) -> String {
 const TAIL_WORKER: &str = "export default { tail(events, env, ctx) { const worker = ctx.props?.worker ?? null; for (const e of events) { for (const l of e.logs ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: l.level, message: l.message })); for (const x of e.exceptions ?? []) console.log(JSON.stringify({ opngw_worker: worker, level: \"error\", message: `${x.name}: ${x.message}` })) } } }";
 /// Name of the tail service.
 pub const TAIL_SERVICE: &str = "opngw-tail";
+/// The tail of an isolate with tail consumers (opngw ADR-0134): sends its trace events to the
+/// consumers' `tail()` handlers through their service bindings.
+const TAILS_WORKER: &str = include_str!("js/opngw-tails.js");
+
+/// The service of a worker's tail consumers.
+fn tails_service(worker: &str) -> String {
+    format!("opngw-tails-{worker}")
+}
+
+/// A worker's tail consumers that are service bindings of its environment, with their resources
+/// (opngw ADR-0134).
+fn tail_consumers(worker: &Worker) -> Vec<(&str, &str)> {
+    worker
+        .runtime
+        .tails
+        .iter()
+        .filter_map(|name| {
+            let (name, described) = worker.bindings.get_key_value(name)?;
+            let (kind, resource) = described
+                .split_once('\n')
+                .unwrap_or((described.as_str(), name.as_str()));
+            (kind == "service").then_some((name.as_str(), resource))
+        })
+        .collect()
+}
+
+/// The service that passes a worker's trace events on to its tail consumers; none without.
+fn tails_services(worker: &Worker) -> Vec<String> {
+    let consumers = tail_consumers(worker);
+    if consumers.is_empty() {
+        return Vec::new();
+    }
+    let bindings: Vec<String> = consumers
+        .iter()
+        .map(|(name, resource)| {
+            format!(
+                "(name = {}, wrapped = (moduleName = {}, entrypoint = \"service\", innerBindings = [(name = \"rpc\", service = {}), (name = \"name\", text = {})]))",
+                quote(name),
+                quote(CLOUDFLARE_MODULE),
+                quote(&bindings_service(&worker.network)),
+                quote(resource)
+            )
+        })
+        .collect();
+    vec![format!(
+        "(name = {}, worker = (modules = [(name = \"tails.js\", esModule = {})], compatibilityDate = {}, bindings = [{}]))",
+        quote(&tails_service(&worker.name)),
+        quote(TAILS_WORKER),
+        quote(WORKERD_DATE),
+        bindings.join(", ")
+    )]
+}
+
 /// The Cache API of every isolate (`caches.default`, `caches.open`, opngw ADR-0122 §9): one
 /// cache per environment in the host's memory, with Cloudflare's (Miniflare's) rules for what is
 /// stored and for how long, ranges and conditional matches; see the module.
@@ -863,6 +927,10 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         ));
     }
     for (name, described) in &worker.bindings {
+        // Tail consumers are not in `env` (opngw ADR-0134).
+        if worker.runtime.tails.contains(name) {
+            continue;
+        }
         // The resource's name follows a newline when `env` calls it otherwise (opngw ADR-0122).
         let (described, resource) = described
             .split_once('\n')
@@ -936,8 +1004,25 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
             quote(OBJECTS_SERVICE)
         )
     };
+    // The runner's log tail, then the tail consumers' (opngw ADR-0134).
+    let consumers = tail_consumers(worker);
+    let tails = if consumers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", (name = {}, props = (json = {}))",
+            quote(&tails_service(&worker.name)),
+            quote(
+                &serde_json::json!({
+                    "consumers": consumers.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                    "script": worker.runtime.script,
+                })
+                .to_string()
+            )
+        )
+    };
     format!(
-        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", cacheApiOutbound = (name = {}, props = (json = {})){objects}, tails = [(name = {}, props = (json = {}))]))",
+        "(name = {}, worker = (modules = [{}], compatibilityDate = {}, compatibilityFlags = [{}], bindings = [{}], globalOutbound = \"internet\", cacheApiOutbound = (name = {}, props = (json = {})){objects}, tails = [(name = {}, props = (json = {})){tails}]))",
         quote(&worker.name),
         modules.join(", "),
         quote(worker.isolate.date()),
@@ -1032,6 +1117,7 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
     for worker in &host.workers {
         services.extend(assets_services(worker, layout));
         services.extend(mtls_services(worker, layout));
+        services.extend(tails_services(worker));
         services.push(worker_service(worker, host.objects));
         sockets.push(format!(
             "(name = {}, address = {}, http = (), service = {})",

@@ -1605,3 +1605,296 @@ async fn workerd_runs_the_runtime_bindings_of_workers_projects() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tail_consumers_get_their_own_tail_service_and_stay_out_of_env() {
+    let mut shop = worker(
+        "shop",
+        8100,
+        "app-prod",
+        &[("tail-sink", "service"), ("cache", "sqlite")],
+    );
+    shop.runtime = Runtime::from_env(&BTreeMap::from([
+        (
+            "OPNGW_TAIL_CONSUMERS".to_owned(),
+            "tail-sink,missing".to_owned(),
+        ),
+        ("OPNGW_SCRIPT_NAME".to_owned(), "shop".to_owned()),
+    ]));
+    let config = render(&Host {
+        workers: vec![shop, worker("plain", 8101, "app-prod", &[])],
+        objects: false,
+        heap_mib: None,
+    });
+    let service = |name: &str| {
+        config
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with(&format!("(name = \"{name}\", worker"))
+            })
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!service("shop").contains("(name = \"tail-sink\", wrapped"));
+    assert!(service("shop").contains("(name = \"cache\", wrapped"));
+    assert!(service("opngw-tails-shop").contains("(name = \"tail-sink\", wrapped"));
+    assert!(config.contains("(name = \"opngw-tails-shop\", worker = "));
+    assert!(config.contains(
+        "(name = \"opngw-tails-shop\", props = (json = \"{\\\"consumers\\\":[\\\"tail-sink\\\"],\\\"script\\\":\\\"shop\\\"}\"))"
+    ), "{config}");
+    assert!(!config.contains("opngw-tails-plain"));
+}
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): a Worker's trace events reach its
+/// tail consumer's `tail()` through the consumer's service binding (opngw ADR-0134); the test's
+/// bindings proxy relays `/v1/service/tail-sink/…` to the consumer as the gateways would.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_feeds_tail_consumers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-tails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, code) in [
+        (
+            "shop",
+            r#"export default {
+                async fetch(request, env) {
+                    console.log("hello", 1);
+                    if (new URL(request.url).pathname === "/throw") throw new TypeError("boom");
+                    return Response.json({ tail: "tail-sink" in env });
+                },
+                async scheduled(controller) { console.log("tick", controller.cron); },
+            }"#,
+        ),
+        (
+            "sink",
+            r"const seen = [];
+            export default {
+                async tail(events) { seen.push(...events); },
+                fetch() { return Response.json(seen); },
+            }",
+        ),
+    ] {
+        std::fs::create_dir_all(dir.join(format!("w/{name}"))).unwrap();
+        std::fs::write(dir.join(format!("w/{name}/index.js")), code).unwrap();
+    }
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
+    std::fs::write(dir.join(BINDINGS_FILE), BINDINGS_JS).unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, shop_port, sink_port) = (free(), free(), free());
+    // The bindings proxy: `/v1/service/tail-sink/<path>` goes to the sink with x-opngw-caller.
+    let socket = dir.join("app-prod.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let relayed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths = relayed.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen_paths = seen_paths.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (head, mut body) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&data[..at]).into_owned(),
+                            data[at + 4..].to_vec(),
+                        );
+                    }
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while body.len() < length {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buffer[..n]);
+                }
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                seen_paths.lock().unwrap().push(path.clone());
+                let target = path.strip_prefix("/v1/service/tail-sink").unwrap_or("/");
+                let mut sink = tokio::net::TcpStream::connect(("127.0.0.1", sink_port))
+                    .await
+                    .unwrap();
+                sink.write_all(
+                    format!(
+                        "POST {target} HTTP/1.0\r\nhost: sink\r\nx-opngw-caller: app-1/production\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                sink.write_all(&body).await.unwrap();
+                let mut answer = Vec::new();
+                sink.read_to_end(&mut answer).await.unwrap();
+                let status = String::from_utf8_lossy(&answer)
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("502")
+                    .to_owned();
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let mut shop = worker("shop", shop_port, "app-prod", &[("tail-sink", "service")]);
+    shop.runtime = Runtime::from_env(&BTreeMap::from([
+        ("OPNGW_TAIL_CONSUMERS".to_owned(), "tail-sink".to_owned()),
+        ("OPNGW_SCRIPT_NAME".to_owned(), "shop".to_owned()),
+    ]));
+    shop.text
+        .insert("OPNGW_INVOCATION_TOKEN".into(), "t0ken".into());
+    shop.isolate.compatibility_flags.clear();
+    let mut sink = worker("sink", sink_port, "app-sink", &[]);
+    sink.isolate.compatibility_flags.clear();
+    let config = render(&Host {
+        workers: vec![shop, sink],
+        objects: false,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy());
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--external-addr=opngw-bindings-app-prod=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let send = |port: u16, method: &'static str, path: &'static str, extra: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        let body = if method == "POST" {
+            r#"{"cron":"* * * * *","scheduled_time":1}"#
+        } else {
+            ""
+        };
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.0\r\nhost: shop.example.com\r\n{extra}content-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())
+    };
+    let mut ready = false;
+    for _ in 0..100 {
+        if send(sink_port, "GET", "/", "").await.is_some() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "workerd did not start");
+    assert_eq!(
+        send(
+            shop_port,
+            "GET",
+            "/",
+            "authorization: Bearer user-secret\r\n"
+        )
+        .await
+        .as_deref(),
+        Some(r#"{"tail":false}"#)
+    );
+    let _ = send(shop_port, "GET", "/throw", "").await;
+    let _ = send(
+        shop_port,
+        "POST",
+        "/.opngw/v1/scheduled",
+        "authorization: Bearer t0ken\r\ncontent-type: application/json\r\nx-opngw-event: {\"cron\":\"* * * * *\",\"scheduledTime\":1}\r\n",
+    )
+    .await;
+    let mut events = serde_json::Value::Null;
+    for _ in 0..100 {
+        events = serde_json::from_str(&send(sink_port, "GET", "/", "").await.unwrap()).unwrap();
+        if events.as_array().is_some_and(|e| e.len() >= 3) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let events = events.as_array().unwrap().clone();
+    assert_eq!(events.len(), 3, "{events:?}");
+    let fetched = events
+        .iter()
+        .find(|e| e["outcome"] == "ok" && e["event"].get("request").is_some())
+        .unwrap();
+    assert_eq!(fetched["scriptName"], "shop");
+    assert_eq!(
+        fetched["logs"][0]["message"],
+        serde_json::json!(["hello", 1])
+    );
+    assert_eq!(fetched["event"]["request"]["method"], "GET");
+    assert_eq!(
+        fetched["event"]["request"]["headers"]["authorization"],
+        "REDACTED"
+    );
+    assert_eq!(fetched["event"]["response"]["status"], 200);
+    let failed = events.iter().find(|e| e["outcome"] == "exception").unwrap();
+    assert_eq!(failed["exceptions"][0]["name"], "TypeError");
+    assert_eq!(failed["exceptions"][0]["message"], "boom");
+    let scheduled = events
+        .iter()
+        .find(|e| e["event"].get("cron").is_some())
+        .unwrap();
+    assert_eq!(
+        scheduled["event"],
+        serde_json::json!({ "cron": "* * * * *", "scheduledTime": 1 })
+    );
+    assert_eq!(
+        scheduled["logs"][0]["message"],
+        serde_json::json!(["tick", "* * * * *"])
+    );
+    assert!(!serde_json::to_string(&events).unwrap().contains("t0ken"));
+    assert!(
+        relayed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p == "/v1/service/tail-sink/.opngw/v1/tail")
+    );
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

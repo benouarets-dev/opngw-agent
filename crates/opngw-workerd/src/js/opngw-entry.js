@@ -596,6 +596,27 @@ async function objectCall(request, url, env) {
   }
 }
 
+// Tail Workers (opngw ADR-0134): a producer's tail sends its trace events through a service
+// binding as `POST /.opngw/v1/tail` (a JSON array of Cloudflare's TraceItem objects); they reach
+// the default export's tail(events, env, ctx).
+async function tailCall(request, env, ctx) {
+  let events;
+  try {
+    events = await request.json();
+  } catch (error) {
+    return problem(400, "invalid", text(error));
+  }
+  if (!Array.isArray(events)) return problem(400, "invalid", "the trace events are not a JSON array");
+  const call = handler("tail", env, ctx);
+  if (!call) return problem(501, "no_handler", "the main module exports no tail handler");
+  try {
+    await call(events);
+  } catch (error) {
+    return problem(500, "failed", text(error));
+  }
+  return new Response(null, { status: 204 });
+}
+
 // Service bindings of other Workers (opngw ADR-0122 §9): the bindings proxy sets
 // `x-opngw-caller` (public requests never carry `x-opngw-` headers, the gateways drop them) and,
 // for a binding with an `entrypoint`, `x-opngw-entrypoint`. `POST /.opngw/v1/rpc` with
@@ -612,6 +633,7 @@ async function serviceCall(request, env, ctx) {
   const name = request.headers.get("x-opngw-entrypoint");
   const target = entrypointOf(name);
   const url = new URL(request.url);
+  if (url.pathname === "/.opngw/v1/tail" && request.method === "POST") return tailCall(request, env, ctx);
   if (url.pathname === "/.opngw/v1/rpc" && request.method === "POST" && request.headers.get("x-opngw-rpc") === "1") {
     const fail = (error) => Response.json({ exception: { name: error?.name ?? "Error", message: text(error) } });
     let body;
