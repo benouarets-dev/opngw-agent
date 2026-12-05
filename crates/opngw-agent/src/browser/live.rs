@@ -480,6 +480,7 @@ async fn tunnel(pool: Arc<Pool>, control: Control, command: BrowserCommand) {
     let out = Out { tx, tunnel: id };
     let Ok(session) = pool.session(&command.tenant, &command.session_id) else {
         out.close(4404, "the session is gone").await;
+        finish(out, incoming).await;
         return;
     };
     let interactive = command.mode == "interactive";
@@ -499,6 +500,7 @@ async fn tunnel(pool: Arc<Pool>, control: Control, command: BrowserCommand) {
         out.error("rate_limited", "at most 4 viewers per session")
             .await;
         out.close(1008, "viewer limit reached").await;
+        finish(out, incoming).await;
         return;
     }
     pool.changed.notify_one();
@@ -516,6 +518,18 @@ async fn tunnel(pool: Arc<Pool>, control: Control, command: BrowserCommand) {
     }
     pool.changed.notify_one();
     out.close(code, &reason).await;
+    finish(out, incoming).await;
+}
+
+/// Ends the request stream and waits until the control plane ends its answer, so the last
+/// messages (`closed`, the close code) are sent before the call is dropped: dropping the answer
+/// first resets the HTTP/2 stream and loses them.
+async fn finish(out: Out, mut incoming: tonic::Streaming<LiveViewMessage>) {
+    drop(out);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = incoming.message().await {}
+    })
+    .await;
 }
 
 /// The tunnel's way to the control plane.
