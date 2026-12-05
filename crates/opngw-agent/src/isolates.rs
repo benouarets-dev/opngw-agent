@@ -217,6 +217,8 @@ struct Health {
 #[derive(Debug, Clone)]
 struct Plan {
     spec: String,
+    /// workerd runs with `--experimental` (Worker Loaders, opngw ADR-0135 §1).
+    experimental: bool,
     archive: Vec<u8>,
     serves: BTreeMap<String, u16>,
     fingerprints: BTreeMap<String, String>,
@@ -723,6 +725,7 @@ impl Hosts {
             heap_mib: Some(heap.max(16)),
         };
         let config = workerd::render(&host);
+        let experimental = host.experimental();
         let mut writer = crate::tar::Writer::new(Vec::new());
         writer.directory("opngw-workerd/")?;
         writer.bytes("opngw-workerd/config.capnp", config.as_bytes())?;
@@ -789,6 +792,7 @@ impl Hosts {
             .to_owned();
         Ok(Some(Plan {
             spec,
+            experimental,
             archive,
             serves,
             fingerprints,
@@ -1296,7 +1300,11 @@ fn host_config(
     json!({
         "Image": image,
         "Entrypoint": ["/usr/local/bin/workerd"],
-        "Cmd": ["serve", format!("{}/config.capnp", workerd::CONFIG_DIR)],
+        "Cmd": if plan.experimental {
+            json!(["serve", "--experimental", format!("{}/config.capnp", workerd::CONFIG_DIR)])
+        } else {
+            json!(["serve", format!("{}/config.capnp", workerd::CONFIG_DIR)])
+        },
         "User": "65534:65534",
         "WorkingDir": "/",
         "Labels": {

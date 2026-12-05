@@ -3,6 +3,7 @@ use super::*;
 fn plan(sockets: Option<&str>) -> Plan {
     Plan {
         spec: "0123456789abcdef".into(),
+        experimental: false,
         archive: Vec::new(),
         serves: BTreeMap::from([
             ("shop-edge".to_owned(), 8100),
@@ -158,6 +159,14 @@ fn object_hosts_mount_their_environments_objects() {
     );
     let mounts = config["HostConfig"]["Mounts"].as_array().unwrap();
     assert_eq!(mounts.len(), 2);
+    assert_eq!(config["Cmd"][0], "serve");
+    assert_eq!(config["Cmd"].as_array().unwrap().len(), 2);
+    let loaders = Plan {
+        experimental: true,
+        ..plan(None)
+    };
+    let config = host_config("loaders", &loaders, "img", "10.0.0.5", (None, None));
+    assert_eq!(config["Cmd"][1], "--experimental");
     assert_eq!(mounts[0]["VolumeOptions"]["Subpath"], "sockets/t1");
     assert_eq!(mounts[1]["Source"], "opngw_objects");
     assert_eq!(mounts[1]["Target"], workerd::OBJECTS_DIR);

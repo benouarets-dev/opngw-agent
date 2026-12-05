@@ -102,6 +102,9 @@ pub struct Runtime {
     pub tails: Vec<String>,
     /// `OPNGW_SCRIPT_NAME`: the Worker's name, the `scriptName` of its trace events.
     pub script: Option<String>,
+    /// `OPNGW_WORKER_LOADERS`: Worker Loader bindings (Wrangler's `worker_loaders`, opngw
+    /// ADR-0135 §1), each with its own cache of loaded Workers.
+    pub loaders: Vec<String>,
 }
 
 impl Runtime {
@@ -156,6 +159,7 @@ impl Runtime {
                 .map(|b| (b, (String::new(), String::new())))
                 .collect(),
             tails: names(env.get("OPNGW_TAIL_CONSUMERS")),
+            loaders: names(env.get("OPNGW_WORKER_LOADERS")),
             script: env
                 .get("OPNGW_SCRIPT_NAME")
                 .filter(|n| !n.is_empty() && n.len() <= 128)
@@ -644,6 +648,15 @@ pub struct Host {
     pub heap_mib: Option<u64>,
 }
 
+impl Host {
+    /// Whether workerd has to run with `--experimental`: workerd 1.20261113.1 gates Worker Loader
+    /// bindings behind it (opngw ADR-0135 §1). Other hosts run without.
+    #[must_use]
+    pub fn experimental(&self) -> bool {
+        self.workers.iter().any(|w| !w.runtime.loaders.is_empty())
+    }
+}
+
 /// Where a host's files, sockets and storage are, and what its isolates may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -968,6 +981,12 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
             quote(kind),
             inner.join(", ")
         ));
+    }
+    // Worker Loaders (opngw ADR-0135 §1): no `id`, so each binding keeps its own Workers.
+    for loader in &worker.runtime.loaders {
+        if !worker.bindings.contains_key(loader) && !worker.text.contains_key(loader) {
+            bindings.push(format!("(name = {}, workerLoader = ())", quote(loader)));
+        }
     }
     for object in &worker.objects {
         bindings.push(format!(

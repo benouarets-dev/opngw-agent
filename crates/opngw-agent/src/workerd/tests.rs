@@ -1898,3 +1898,114 @@ async fn workerd_feeds_tail_consumers() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): Worker Loaders (opngw ADR-0135
+/// §1) load Workers from code at run time; a loaded Worker gets only the `env` it is given, and
+/// without its own `globalOutbound` it reaches what its parent reaches (public addresses only).
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_runs_worker_loaders() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-loaders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("w/edge")).unwrap();
+    std::fs::write(
+        dir.join("w/edge/index.js"),
+        r#"const code = (version) => ({
+            compatibilityDate: "2025-06-01",
+            mainModule: "main.js",
+            modules: {
+                "main.js": `import { add } from "./lib.js";
+                export default { async fetch(request, env) {
+                    const url = new URL(request.url);
+                    if (url.pathname === "/private") {
+                        try { await fetch("http://127.0.0.1:9/"); return new Response("reached"); }
+                        catch { return new Response("refused"); }
+                    }
+                    return Response.json({ version: ${version}, sum: add(2, 3), env: Object.keys(env), greeting: env.GREETING ?? null });
+                } }`,
+                "lib.js": "export function add(a, b) { return a + b }",
+            },
+            env: { GREETING: "hi" },
+        });
+        export default {
+            async fetch(request, env) {
+                const url = new URL(request.url);
+                const version = Number(url.searchParams.get("v") ?? 1);
+                const worker = env.LOADER.get(`app-${version}`, () => code(version));
+                const path = url.pathname === "/private" ? "/private" : "/";
+                return worker.getEntrypoint().fetch(new Request(`http://loaded${path}`));
+            },
+        }"#,
+    )
+    .unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, edge) = (free(), free());
+    let mut worker = worker("edge", edge, "app-prod", &[]);
+    worker.isolate.compatibility_flags.clear();
+    worker.runtime = Runtime::from_env(&BTreeMap::from([(
+        "OPNGW_WORKER_LOADERS".to_owned(),
+        "LOADER".to_owned(),
+    )]));
+    let host = Host {
+        workers: vec![worker],
+        objects: false,
+        heap_mib: None,
+    };
+    assert!(host.experimental());
+    let config = render(&host)
+        .replace("*:", "127.0.0.1:")
+        .replace(CONFIG_DIR, &dir.to_string_lossy());
+    assert!(config.contains("(name = \"LOADER\", workerLoader = ())"));
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg("--experimental")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let get = |path: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", edge))
+            .await
+            .ok()?;
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nhost: x\r\n\r\n").as_bytes())
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
+    };
+    let mut body = None;
+    for _ in 0..100 {
+        body = get("/?v=1").await;
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        body.as_deref(),
+        Some(r#"{"version":1,"sum":5,"env":["GREETING"],"greeting":"hi"}"#)
+    );
+    assert_eq!(
+        get("/?v=2").await.as_deref(),
+        Some(r#"{"version":2,"sum":5,"env":["GREETING"],"greeting":"hi"}"#)
+    );
+    assert_eq!(get("/private").await.as_deref(), Some("refused"));
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
