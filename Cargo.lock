@@ -1452,8 +1452,8 @@ dependencies = [
 
 [[package]]
 name = "opngw-database"
-version = "0.1.0"
-source = "git+https://github.com/benouarets-dev/opngw-database?tag=v0.1.0#2b79105ff98d181c6006d1692b5c60de731d1ddd"
+version = "0.1.1"
+source = "git+https://github.com/benouarets-dev/opngw-database?tag=v0.1.1#e56580d1be04bec2fa04c921b5588893034dc074"
 dependencies = [
  "async-trait",
  "axum",
