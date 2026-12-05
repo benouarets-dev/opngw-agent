@@ -25,6 +25,9 @@ const MAX_RESPONSE: usize = 128 << 20;
 /// Time for the control plane's answer (a transformation may take 30 s).
 const TIMEOUT: Duration = Duration::from_secs(45);
 
+// A full-size (100 MB) image must fit both limits.
+const _: () = assert!(MAX_REQUEST > 100_000_000 && MAX_RESPONSE > 100_000_000);
+
 fn unknown() -> Failure {
     Failure::new(404, "unknown_call", "no such call in bindings RPC v1")
 }
@@ -98,9 +101,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_size_image_fits_the_request_limit() {
-        assert!(MAX_REQUEST > 100_000_000);
-        assert!(MAX_RESPONSE > 100_000_000);
+    fn unknown_calls_have_their_code() {
         assert_eq!(unknown().code, "unknown_call");
     }
 }
