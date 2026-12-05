@@ -7,12 +7,19 @@ use std::path::Path;
 
 const BLOCK: usize = 512;
 
-fn header(name: &str, size: u64, directory: bool) -> Result<[u8; BLOCK], String> {
-    if name.len() > 100 {
-        return Err(format!("tar entry name too long: {name}"));
-    }
+/// Longest name a GNU long-name entry carries (Docker's Go reader has no smaller limit).
+const MAX_NAME: usize = 4096;
+
+fn header(name: &str, size: u64, directory: bool) -> [u8; BLOCK] {
+    header_of(name, size, if directory { b'5' } else { b'0' })
+}
+
+fn header_of(name: &str, size: u64, kind: u8) -> [u8; BLOCK] {
+    let directory = kind == b'5';
+    // A longer name is in the GNU long-name entry before this header (see `Writer::name`).
+    let short = &name.as_bytes()[..name.len().min(100)];
     let mut h = [0u8; BLOCK];
-    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[..short.len()].copy_from_slice(short);
     let octal = |h: &mut [u8; BLOCK], at: usize, width: usize, value: u64| {
         let text = format!("{value:0width$o}\0", width = width - 1);
         h[at..at + width].copy_from_slice(text.as_bytes());
@@ -28,7 +35,7 @@ fn header(name: &str, size: u64, directory: bool) -> Result<[u8; BLOCK], String>
         h[128..136].copy_from_slice(&size.to_be_bytes());
     }
     octal(&mut h, 136, 12, 0);
-    h[156] = if directory { b'5' } else { b'0' };
+    h[156] = kind;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
     // The checksum is computed with its own field as spaces.
@@ -36,7 +43,7 @@ fn header(name: &str, size: u64, directory: bool) -> Result<[u8; BLOCK], String>
     let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
     let text = format!("{sum:06o}\0 ");
     h[148..156].copy_from_slice(text.as_bytes());
-    Ok(h)
+    h
 }
 
 /// Writes a tar archive: directories (names ending in `/`), then files from disk or memory.
@@ -49,13 +56,32 @@ impl<W: Write> Writer<W> {
         Self { out }
     }
 
+    /// A GNU long-name entry (`././@LongLink`, type `L`) for a name longer than 100 bytes; the
+    /// reader below and Docker's understand it.
+    fn name(&mut self, name: &str) -> Result<(), String> {
+        if name.len() <= 100 {
+            return Ok(());
+        }
+        if name.len() > MAX_NAME {
+            return Err(format!("tar entry name too long: {name}"));
+        }
+        let mut data = name.as_bytes().to_vec();
+        data.push(0);
+        let h = header_of("././@LongLink", data.len() as u64, b'L');
+        self.out.write_all(&h).map_err(|e| e.to_string())?;
+        self.out.write_all(&data).map_err(|e| e.to_string())?;
+        self.pad(data.len() as u64)
+    }
+
     pub fn directory(&mut self, name: &str) -> Result<(), String> {
-        let h = header(name, 0, true)?;
+        self.name(name)?;
+        let h = header(name, 0, true);
         self.out.write_all(&h).map_err(|e| e.to_string())
     }
 
     pub fn bytes(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
-        let h = header(name, data.len() as u64, false)?;
+        self.name(name)?;
+        let h = header(name, data.len() as u64, false);
         self.out.write_all(&h).map_err(|e| e.to_string())?;
         self.out.write_all(data).map_err(|e| e.to_string())?;
         self.pad(data.len() as u64)
@@ -64,7 +90,8 @@ impl<W: Write> Writer<W> {
     pub fn file(&mut self, name: &str, path: &Path) -> Result<(), String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
-        let h = header(name, size, false)?;
+        self.name(name)?;
+        let h = header(name, size, false);
         self.out.write_all(&h).map_err(|e| e.to_string())?;
         let copied =
             std::io::copy(&mut (&mut file).take(size), &mut self.out).map_err(|e| e.to_string())?;
@@ -244,6 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn long_names_get_a_gnu_long_name_entry() {
+        let long = format!(
+            "opngw-workerd/a/{}/assets/index-0123456789.js",
+            "w".repeat(90)
+        );
+        let mut writer = Writer::new(Vec::new());
+        writer
+            .directory(&format!("{}/", &long[..long.len() - 22]))
+            .unwrap();
+        writer.bytes(&long, b"js").unwrap();
+        writer.bytes("opngw-workerd/short.js", b"s").unwrap();
+        let archive = writer.finish().unwrap();
+        let found = files(&archive, 10, 1 << 20).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                (long["opngw-workerd/".len()..].to_owned(), b"js".to_vec()),
+                ("short.js".to_owned(), b"s".to_vec()),
+            ]
+        );
+        let mut writer = Writer::new(Vec::new());
+        assert!(writer.bytes(&"x".repeat(MAX_NAME + 1), b"").is_err());
+    }
+
+    #[test]
     fn pax_paths_name_the_next_entry() {
         let record = "path=worker/a/very/long/name.js\n";
         let line = format!("{} {record}", record.len() + 3);
@@ -255,7 +307,7 @@ mod tests {
 
     #[test]
     fn large_sizes_use_base_256() {
-        let h = header("big", 9 << 30, false).unwrap_or_else(|e| panic!("{e}"));
+        let h = header("big", 9 << 30, false);
         assert_eq!(h[124], 0x80);
         assert_eq!(h[125..128], [0, 0, 0]);
         assert_eq!(
