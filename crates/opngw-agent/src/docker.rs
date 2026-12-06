@@ -1115,6 +1115,17 @@ impl Docker {
             .collect())
     }
 
+    /// Sends a signal (its number) to a container's main process.
+    pub async fn signal(&self, id: &str, signal: u8) -> Result<(), String> {
+        self.expect(
+            Method::POST,
+            &format!("/containers/{}/kill?signal={signal}", encode(id)),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Removes a container at once (SIGKILL), e.g. a process that no longer answers.
     pub async fn kill_remove(&self, id: &str) -> Result<(), String> {
         let (status, bytes) = self
@@ -1134,7 +1145,6 @@ impl Docker {
     }
 
     /// A container's configuration and state (`GET /containers/{id}/json`).
-    #[cfg(test)]
     pub async fn inspect(&self, id: &str) -> Result<Value, String> {
         let bytes = self
             .expect(

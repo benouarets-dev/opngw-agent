@@ -8,6 +8,7 @@
 //! protocols.
 
 pub(crate) mod browser;
+pub(crate) mod containers;
 #[cfg(test)]
 mod e2e;
 mod email;
@@ -201,6 +202,10 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         return Ok(json_response(200, &discovery(&caller.env.bindings)));
     }
     let (kind, rest) = rest.split_once('/').ok_or_else(unknown)?;
+    // `ctx.container` of Durable Objects with a container (ADR-0136 §2): no binding of its own.
+    if kind == "containers" {
+        return containers::serve(request, caller, rest).await;
+    }
     let wanted = match kind {
         "sqlite" => "sqlite",
         "buckets" => "bucket",

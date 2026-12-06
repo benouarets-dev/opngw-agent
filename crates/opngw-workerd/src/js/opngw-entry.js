@@ -12,7 +12,8 @@ export * from __MAIN__;
 // run_worker_first, worker), `d1` (migrations per binding) and `workflow` (the exported
 // WorkflowEntrypoint class of a workflow component); and what the translation asked for:
 // `images`, `version` (version metadata), `ratelimits`, `secrets_store`, `analytics` and
-// `dispatch` (dispatch namespaces, opngw ADR-0135 §2) and `pipelines` (opngw ADR-0136 §1).
+// `dispatch` (dispatch namespaces, opngw ADR-0135 §2), `pipelines` (opngw ADR-0136 §1) and
+// `containers` (Durable Object classes with a container, ADR-0136 §2).
 const OPNGW = __OPNGW__;
 
 const encoder = new TextEncoder();
@@ -492,6 +493,134 @@ async function pipelineSink(config, body, env) {
     console.error(`pipeline ${config.pipeline}: ${text(error)}`);
     return { ack: [], retry: ids.map((id) => ({ id })), error: text(error) };
   }
+}
+
+// Containers (opngw ADR-0136 §2): the objects of a class in `OPNGW.containers` get
+// `ctx.container` (workerd's API: running, start, monitor, destroy, signal, getTcpPort), which
+// asks the runner, through the bindings proxy, to run one container of the class's image per
+// object in the environment's network; `getTcpPort(port).fetch()` reaches its port. The class
+// is exported as a subclass (see `entry_module`), so `@cloudflare/containers` works unchanged.
+const CONTAINER_ERROR = "x-opngw-container-error";
+const CONTAINER_SETTINGS = "x-opngw-container-settings";
+const CONTAINER_STATES = new Map();
+const CONTAINER_ENVS = new WeakMap();
+function containerClass(Base, name) {
+  if (typeof Base !== "function") return Base;
+  const config = OPNGW.containers?.[name] ?? {};
+  const Wrapped = class extends Base {
+    constructor(ctx, env, ...rest) {
+      containerContext(ctx, env, name, config);
+      super(ctx, containerEnv(env), ...rest);
+    }
+  };
+  Object.defineProperty(Wrapped, "name", { value: name });
+  return Wrapped;
+}
+function containerEnv(env) {
+  if (!env || typeof env !== "object" || !("OPNGW_CONTAINERS_RPC" in env)) return env;
+  let clean = CONTAINER_ENVS.get(env);
+  if (!clean) {
+    clean = Object.assign(Object.create(Object.getPrototypeOf(env)), env);
+    delete clean.OPNGW_CONTAINERS_RPC;
+    CONTAINER_ENVS.set(env, clean);
+  }
+  return clean;
+}
+function containerContext(ctx, env, name, config) {
+  const rpc = env?.OPNGW_CONTAINERS_RPC;
+  if (!rpc || !ctx || ctx.container !== undefined) return ctx;
+  const id = ctx.id.toString();
+  const base = `http://opngw-bindings/v1/containers/${encodeURIComponent(name)}/${encodeURIComponent(id)}`;
+  const settings = JSON.stringify(config);
+  const key = `${name}/${id}`;
+  const state = CONTAINER_STATES.get(key) ?? { running: false, starting: null };
+  CONTAINER_STATES.set(key, state);
+  const call = async (op, body) => {
+    const response = await rpc.fetch(`${base}/${op}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [CONTAINER_SETTINGS]: settings },
+      body: JSON.stringify(body ?? {}),
+    });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value?.error?.message ?? `container ${op}: HTTP ${response.status}`);
+    return value;
+  };
+  const unsupported = (what) => () => {
+    throw new Error(`${what} is not supported on opngw (ADR-0136 §2)`);
+  };
+  const container = Object.freeze({
+    get running() {
+      return state.running;
+    },
+    start(options = {}) {
+      if (state.running) throw new Error("start() cannot be called on a container that is already running.");
+      state.running = true;
+      const starting = call("start", {
+        env: options?.env ?? {},
+        entrypoint: Array.isArray(options?.entrypoint) ? options.entrypoint : null,
+        enableInternet: options?.enableInternet !== false,
+      });
+      state.starting = starting;
+      starting.catch(() => {
+        if (state.starting === starting) {
+          state.running = false;
+          state.starting = null;
+        }
+      });
+    },
+    async monitor() {
+      if (state.starting) await state.starting;
+      for (;;) {
+        const answer = await call("monitor");
+        if (answer.running) continue;
+        state.running = false;
+        state.starting = null;
+        const code = answer.exit_code;
+        if (code !== null && code !== undefined && code !== 0) {
+          throw new Error(`container exited with unexpected exit code: ${code}`);
+        }
+        return;
+      }
+    },
+    async destroy(reason) {
+      state.running = false;
+      state.starting = null;
+      await call("destroy", { reason: reason === undefined ? null : String(reason) });
+    },
+    signal(signo) {
+      call("signal", { signal: Number(signo) }).catch(() => {});
+    },
+    getTcpPort(port) {
+      const p = Number(port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) throw new RangeError("a port is 1 to 65535");
+      return Object.freeze({
+        async fetch(input, init) {
+          if (state.starting) await state.starting;
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          const headers = new Headers(request.headers);
+          headers.set(CONTAINER_SETTINGS, settings);
+          const answer = await rpc.fetch(`${base}/ports/${p}${url.pathname}${url.search}`, {
+            method: request.method,
+            headers,
+            body: request.method === "GET" || request.method === "HEAD" ? null : request.body,
+            redirect: "manual",
+          });
+          if (answer.headers.has(CONTAINER_ERROR)) {
+            throw new Error(`the container is not listening on port ${p}: ${await answer.text()}`);
+          }
+          return answer;
+        },
+        connect: unsupported("connect() to a container port"),
+      });
+    },
+    interceptOutboundHttp: unsupported("interceptOutboundHttp()"),
+    interceptOutboundHttps: unsupported("interceptOutboundHttps()"),
+    interceptAllOutboundHttp: unsupported("interceptAllOutboundHttp()"),
+  });
+  // workerd's DurableObject takes only its own state object: the container is set on it.
+  Object.defineProperty(ctx, "container", { value: container, configurable: true });
+  return ctx;
 }
 
 // The Worker's env with what the runtime adds (opngw ADR-0122 §9): Images, version metadata,

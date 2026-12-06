@@ -2727,3 +2727,240 @@ async fn workerd_writes_pipeline_batches_into_the_bucket() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): a Durable Object class with a
+/// container (opngw ADR-0136 §2) gets `ctx.container`, whose calls reach the bindings proxy as
+/// `/v1/containers/{class}/{id}/…` with the class's settings; `getTcpPort(port).fetch()` goes to
+/// the container's port, a port that does not answer throws; the proxy's binding stays out of
+/// the object's `env`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_gives_container_classes_ctx_container() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-containers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let objects = dir.join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(dir.join("w/box")).unwrap();
+    std::fs::write(
+        dir.join("w/box/index.js"),
+        r#"import { DurableObject } from "cloudflare:workers";
+        export class Box extends DurableObject {
+          async fetch(request) {
+            const c = this.ctx.container;
+            const steps = [c.running];
+            c.start({ env: { A: "1" }, entrypoint: ["serve", "--port", "8080"] });
+            steps.push(c.running);
+            const answer = await (await c.getTcpPort(8080).fetch("http://container/x?y=1")).text();
+            let refused;
+            try { await c.getTcpPort(9).fetch("http://container/"); } catch (e) { refused = e.message; }
+            const monitored = c.monitor();
+            await c.destroy();
+            let exit;
+            try { await monitored; exit = "ok"; } catch (e) { exit = e.message; }
+            let connect;
+            try { c.getTcpPort(8080).connect(); } catch (e) { connect = e.message; }
+            this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS t (v)");
+            return Response.json({ steps, answer, refused, exit, connect, running: c.running, env: Object.keys(this.env).sort(), id: this.ctx.id.toString().length });
+          }
+        }
+        export default { fetch(request, env) { return env.BOX.getByName("one").fetch(request); } };"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
+    std::fs::write(dir.join(BINDINGS_FILE), BINDINGS_JS).unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, port) = (free(), free());
+    // The bindings proxy, as the runner's containers would answer.
+    let socket = dir.join("app-prod.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let seen = calls.clone();
+    tokio::spawn(async move {
+        let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (seen, destroyed) = (seen.clone(), destroyed.clone());
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (head, mut body) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&data[..at]).into_owned(),
+                            data[at + 4..].to_vec(),
+                        );
+                    }
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while body.len() < length {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buffer[..n]);
+                }
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let settings = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("x-opngw-container-settings")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                let rest = path.strip_prefix("/v1/containers/Box/").unwrap_or_default();
+                let op = rest.split_once('/').map_or("", |(_, op)| op).to_owned();
+                seen.lock().unwrap().push((
+                    op.clone(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                    settings.clone(),
+                ));
+                let (status, extra, answer) = match op.as_str() {
+                    "start" => (200, "", r#"{"running":true}"#.to_owned()),
+                    "monitor" => {
+                        if destroyed.load(std::sync::atomic::Ordering::SeqCst) {
+                            (200, "", r#"{"running":false,"exit_code":0}"#.to_owned())
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            (200, "", r#"{"running":true,"exit_code":null}"#.to_owned())
+                        }
+                    }
+                    "destroy" => {
+                        destroyed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        (200, "", "{}".to_owned())
+                    }
+                    "ports/8080/x?y=1" => (
+                        200,
+                        "",
+                        format!("port 8080 {}", settings.contains("example/app:1")),
+                    ),
+                    _ => (
+                        502,
+                        "x-opngw-container-error: not_listening\r\n",
+                        "refused".to_owned(),
+                    ),
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let boxes = ObjectBinding {
+        name: "BOX".into(),
+        class_name: "Box".into(),
+        service: "box".into(),
+    };
+    let mut w = worker("box", port, "app-prod", &[]);
+    w.isolate.compatibility_flags.clear();
+    w.namespaces = vec![Namespace {
+        class_name: "Box".into(),
+        unique_key: unique_key("app-1", "production", "Box"),
+    }];
+    w.objects = vec![boxes];
+    w.runtime = Runtime::from_env(&BTreeMap::from([(
+        "OPNGW_CONTAINERS".to_owned(),
+        r#"{"Box":{"image":"example/app:1","instance_type":"lite","memory_mib":256,"cpu_millis":62,"max_instances":2}}"#.to_owned(),
+    )]));
+    assert!(w.runtime.containers.is_some());
+    let entry = entry_module("index.js", &w.runtime);
+    assert!(entry.contains("export const Box = containerClass(main[\"Box\"], \"Box\");"));
+    let config = render(&Host {
+        workers: vec![w],
+        objects: true,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy());
+    assert!(config.contains("(name = \"OPNGW_CONTAINERS_RPC\", service = "));
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--directory-path={OBJECTS_SERVICE}={}",
+            objects.display()
+        ))
+        .arg(format!(
+            "--external-addr=opngw-bindings-app-prod=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let get = || async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(b"GET / HTTP/1.0\r\nhost: box\r\n\r\n")
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())
+    };
+    let mut body = None;
+    for _ in 0..100 {
+        body = get().await;
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let answer: serde_json::Value = serde_json::from_str(body.as_deref().unwrap_or("null"))
+        .unwrap_or_else(|_| panic!("{body:?}"));
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "steps": [false, true],
+            "answer": "port 8080 true",
+            "refused": "the container is not listening on port 9: refused",
+            "exit": "ok",
+            "connect": "connect() to a container port is not supported on opngw (ADR-0136 §2)",
+            "running": false,
+            "env": ["BOX", "NAME"],
+            "id": 64,
+        })
+    );
+    let calls = calls.lock().unwrap().clone();
+    let start = calls.iter().find(|(op, _, _)| op == "start").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&start.1).unwrap(),
+        serde_json::json!({ "env": { "A": "1" }, "entrypoint": ["serve", "--port", "8080"], "enableInternet": true })
+    );
+    assert!(start.2.contains("\"max_instances\":2"));
+    assert!(calls.iter().any(|(op, _, _)| op == "destroy"));
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

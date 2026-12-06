@@ -173,7 +173,7 @@ impl Failure {
         }
     }
 
-    fn response(self) -> Response<Body> {
+    pub(crate) fn response(self) -> Response<Body> {
         let mut builder = Response::builder()
             .status(self.status)
             .header(CONTENT_TYPE, "application/json")

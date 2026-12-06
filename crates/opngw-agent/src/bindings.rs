@@ -204,6 +204,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     crate::queue_signal::set_dir(&base);
     crate::classhosts::set_dir(&base);
     crate::bindings_rpc::browser::set_dir(&base);
+    crate::bindings_rpc::containers::set_dir(&base);
     tokio::spawn(sockets(base, Arc::clone(&state)));
     tokio::spawn(accept(http, Arc::clone(&state), Kind::Http));
     accept(postgres, state, Kind::Postgres).await;

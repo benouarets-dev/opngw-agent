@@ -280,6 +280,11 @@ pub async fn run(options: Options) -> Result<(), String> {
                 token: Arc::clone(&token),
             }),
         ));
+        // Containers of Durable Objects (ADR-0136 §2).
+        tokio::spawn(crate::containers::run(
+            proxy.dir.clone(),
+            Docker::new(&options.docker_socket),
+        ));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),

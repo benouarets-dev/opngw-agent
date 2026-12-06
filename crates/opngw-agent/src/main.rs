@@ -14,6 +14,7 @@ mod browser;
 mod build;
 mod classhosts;
 mod container_jobs;
+mod containers;
 mod database;
 mod dns_server;
 mod docker;

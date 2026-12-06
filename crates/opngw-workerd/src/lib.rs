@@ -115,7 +115,15 @@ pub struct Runtime {
     /// and its resource, the pipeline's name (the files' first path segment) and the hidden
     /// bucket binding that receives the files.
     pub pipelines: Option<Value>,
+    /// `OPNGW_CONTAINERS`: Durable Object classes with a container (Wrangler's `containers`,
+    /// opngw ADR-0136 §2), `{"<class>": {"image", "instance_type", "memory_mib", "cpu_millis",
+    /// "max_instances"}}`: the entry module gives their objects `ctx.container`.
+    pub containers: Option<Value>,
 }
+
+/// The isolate's binding of its environment's bindings proxy for `ctx.container` (opngw
+/// ADR-0136 §2); not in `env`.
+pub const CONTAINERS_RPC: &str = "OPNGW_CONTAINERS_RPC";
 
 /// The Worker Loader of an isolate with dispatch namespaces (opngw ADR-0135 §2); not in `env`.
 pub const DISPATCH_LOADER: &str = "OPNGW_DISPATCH_LOADER";
@@ -124,6 +132,23 @@ pub const DISPATCH_LOADER: &str = "OPNGW_DISPATCH_LOADER";
 pub const DISPATCH_OUTBOUND: &str = "OPNGW_DISPATCH_OUTBOUND";
 /// The entry module's export that counts and forwards user Workers' subrequests.
 const DISPATCH_ENTRYPOINT: &str = "OpngwDispatchOutbound";
+
+/// Whether `value` is a valid `OPNGW_CONTAINERS`.
+fn containers_config(value: &Value) -> bool {
+    value.as_object().is_some_and(|m| {
+        !m.is_empty()
+            && m.iter().all(|(class, c)| {
+                let number = |key: &str| c.get(key).and_then(Value::as_u64).is_some_and(|n| n > 0);
+                class_name(class)
+                    && c.get("image")
+                        .and_then(Value::as_str)
+                        .is_some_and(|i| !i.is_empty() && i.len() <= 255)
+                    && number("memory_mib")
+                    && number("cpu_millis")
+                    && number("max_instances")
+            })
+    })
+}
 
 /// Whether `value` is a valid `OPNGW_PIPELINES`.
 fn pipelines_config(value: &Value) -> bool {
@@ -226,6 +251,10 @@ impl Runtime {
                 .get("OPNGW_PIPELINES")
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 .filter(pipelines_config),
+            containers: env
+                .get("OPNGW_CONTAINERS")
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(containers_config),
             script: env
                 .get("OPNGW_SCRIPT_NAME")
                 .filter(|n| !n.is_empty() && n.len() <= 128)
@@ -288,6 +317,7 @@ impl Runtime {
             "analytics": self.analytics,
             "dispatch": self.dispatch,
             "pipelines": self.pipelines,
+            "containers": self.containers,
         })
         .to_string()
     }
@@ -890,9 +920,26 @@ pub const CACHE_SERVICE: &str = "opngw-cache";
 #[must_use]
 pub fn entry_module(main: &str, runtime: &Runtime) -> String {
     let specifier = serde_json::to_string(&format!("./{main}")).unwrap_or_default();
-    ENTRY_JS
+    let mut module = ENTRY_JS
         .replace("__MAIN__", &specifier)
-        .replace("__OPNGW__", &runtime.entry_json())
+        .replace("__OPNGW__", &runtime.entry_json());
+    // Classes with a container (opngw ADR-0136 §2) are exported as subclasses whose objects get
+    // `ctx.container`; the explicit export wins over the main module's `export *`.
+    for class in runtime
+        .containers
+        .as_ref()
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|c| class_name(c))
+    {
+        let _ = writeln!(
+            module,
+            "export const {class} = containerClass(main[{name}], {name});",
+            name = serde_json::to_string(class).unwrap_or_default()
+        );
+    }
+    module
 }
 
 /// The assets worker of an isolate, with the build's manifest.
@@ -1061,6 +1108,14 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
     }
     // Dispatch namespaces (opngw ADR-0135 §2): a loader of their own and the isolate's outbound
     // entrypoint, a real service stub the loaded user Workers get as `globalOutbound`.
+    // Containers (opngw ADR-0136 §2): the bindings proxy, for `ctx.container`.
+    if worker.runtime.containers.is_some() {
+        bindings.push(format!(
+            "(name = {}, service = {})",
+            quote(CONTAINERS_RPC),
+            quote(&bindings_service(&worker.network))
+        ));
+    }
     if worker.runtime.dispatch.is_some() {
         bindings.push(format!(
             "(name = {}, workerLoader = ())",
@@ -1179,7 +1234,7 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
     let mut networks: Vec<(&str, &str)> = host
         .workers
         .iter()
-        .filter(|w| !w.bindings.is_empty())
+        .filter(|w| !w.bindings.is_empty() || w.runtime.containers.is_some())
         .map(|w| (w.network.as_str(), w.socket.as_str()))
         .collect();
     networks.sort_unstable();

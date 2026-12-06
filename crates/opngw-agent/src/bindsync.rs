@@ -259,6 +259,22 @@ fn aliases(env: &BindingEnvironment) -> Vec<String> {
 
 /// Connects and disconnects the proxy so that it is in exactly the networks of the set (that
 /// exist on this host yet) with the right aliases; returns the configuration for those.
+/// Where the containers of Durable Objects of each environment run (ADR-0136 §2).
+fn remember_networks(set: &BindingSet) {
+    *crate::containers::NETWORKS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = set
+        .environments
+        .iter()
+        .map(|env| {
+            (
+                format!("{}/{}", env.application, env.environment),
+                format!("opngw-{}", env.network),
+            )
+        })
+        .collect();
+}
+
 async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config, String> {
     let existing: BTreeSet<String> = docker.networks().await?.into_iter().collect();
     let wanted: BTreeMap<String, &BindingEnvironment> = set
@@ -267,6 +283,7 @@ async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config
         .map(|e| (format!("opngw-{}", e.network), e))
         .filter(|(network, _)| existing.contains(network))
         .collect();
+    remember_networks(set);
     let attached = docker.attachments(&proxy.container).await?;
     for (network, (_, current)) in &attached {
         let keep = wanted
