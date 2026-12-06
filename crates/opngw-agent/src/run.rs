@@ -371,6 +371,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     )
     .with_backups(channel.clone(), Arc::clone(&objects_lock), restores);
     let mut runner = Runner {
+        pulls: hosts.pulls.clone(),
         hosts,
         channel,
         state_dir: options.state_dir.clone(),
@@ -757,6 +758,8 @@ struct Probe {
 struct Runner {
     /// The isolate hosts (opngw ADR-0086).
     hosts: crate::isolates::Hosts,
+    /// Image pulls in the background, shared with `hosts`.
+    pulls: crate::pulls::Pulls,
     docker: Docker,
     publish: String,
     subnets: crate::docker::SubnetPool,
@@ -951,13 +954,20 @@ impl Runner {
         for action in reconcile::plan(&assignment.workloads, &frozen, &observed) {
             let result = match &action {
                 Action::Create { workload, replica } => {
-                    created = true;
                     let workload = &assignment.workloads[*workload];
-                    let result = self.create(workload, *replica).await;
-                    if let Err(error) = &result {
-                        failed.insert((workload.id.clone(), *replica), error.clone());
+                    match self.create(workload, *replica).await {
+                        // Created in a later pass, once the image is there.
+                        Err(error) if crate::pulls::is_pulling(&error) => continue,
+                        Err(error) => {
+                            created = true;
+                            failed.insert((workload.id.clone(), *replica), error.clone());
+                            Err(error)
+                        }
+                        Ok(()) => {
+                            created = true;
+                            Ok(())
+                        }
                     }
-                    result
                 }
                 Action::Start { id } => self.docker.start(id).await,
                 Action::Remove { id } => {
@@ -1145,8 +1155,9 @@ impl Runner {
                     "serveraddress": registry,
                 })
             });
-            tracing::info!(image = workload.image, "pulling");
-            self.docker.pull(&workload.image, auth.as_ref()).await?;
+            self.pulls
+                .ensure(&self.docker, &workload.image, auth, "container")
+                .await?;
         }
         let name = reconcile::container_name(workload, replica);
         let secrets = if workload.secrets.is_empty() {

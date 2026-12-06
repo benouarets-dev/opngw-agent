@@ -673,6 +673,7 @@ async fn sleeping_isolates_are_reported_ready_while_their_host_runs() {
             checked: now,
             ready_since: Some(now),
             last_ok: Some(now),
+            first_ok: Some(now),
             served: true,
             running: true,
         },
@@ -720,6 +721,7 @@ fn the_pass_after_starting_a_generation_comes_fast() {
         checked: now,
         ready_since: None,
         last_ok: None,
+        first_ok: None,
         served: false,
         running: true,
     };
@@ -728,4 +730,53 @@ fn the_pass_after_starting_a_generation_comes_fast() {
     waiting.served = true;
     health.insert("g".to_owned(), waiting);
     assert!(!starting(false, &health));
+}
+
+/// The previous generation is retired once its successor answered for `DRAIN`, and at the latest
+/// `MAX_DRAIN` after the successor's first answer even when its health flaps (a slow disk made
+/// probes time out on TST and the old host ran on for minutes).
+#[tokio::test]
+async fn previous_generations_drain_for_a_bounded_time() {
+    let mut hosts = hosts(Duration::from_secs(3600));
+    let old = host("old", "running");
+    let new = Generation {
+        id: "new".into(),
+        spec: "fedcba9876543210".into(),
+        ..host("new", "running")
+    };
+    let generations = [old.clone(), new.clone()];
+    let current = BTreeMap::from([("t1".to_owned(), new.spec.clone())]);
+    assert!(
+        !hosts.retire(&new, &generations, &current),
+        "the current one stays"
+    );
+    assert!(!hosts.retire(&old, &generations, &current), "no answer yet");
+    let now = Instant::now();
+    let health = |ready: Option<Instant>, first: Option<Instant>| Health {
+        checked: now,
+        ready_since: ready,
+        last_ok: first,
+        first_ok: first,
+        served: first.is_some(),
+        running: true,
+    };
+    hosts
+        .health
+        .insert("new".into(), health(Some(now), Some(now)));
+    assert!(!hosts.retire(&old, &generations, &current), "draining");
+    let earlier = now.checked_sub(DRAIN + Duration::from_secs(1)).unwrap();
+    hosts
+        .health
+        .insert("new".into(), health(Some(earlier), Some(earlier)));
+    assert!(hosts.retire(&old, &generations, &current), "drained");
+    // Flapping: not ready right now, but first answered MAX_DRAIN ago.
+    let long_ago = now.checked_sub(MAX_DRAIN + Duration::from_secs(1)).unwrap();
+    hosts
+        .health
+        .insert("new".into(), health(None, Some(earlier)));
+    assert!(!hosts.retire(&old, &generations, &current));
+    hosts
+        .health
+        .insert("new".into(), health(None, Some(long_ago)));
+    assert!(hosts.retire(&old, &generations, &current), "bounded");
 }

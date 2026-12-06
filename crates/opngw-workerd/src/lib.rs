@@ -385,7 +385,20 @@ impl Isolate {
     pub fn date(&self) -> &str {
         self.compatibility_date.as_str().min(WORKERD_DATE)
     }
+
+    /// The compatibility flags workerd gets: the setting without `nodejs_compat` from the date
+    /// it became the default on, which workerd otherwise warns about at every start.
+    pub fn flags(&self) -> impl Iterator<Item = &str> {
+        let implied = self.date() >= NODEJS_COMPAT_DEFAULT;
+        self.compatibility_flags
+            .iter()
+            .map(String::as_str)
+            .filter(move |f| !(implied && *f == "nodejs_compat"))
+    }
 }
+
+/// The compatibility date from which workerd enables `nodejs_compat` by default.
+const NODEJS_COMPAT_DEFAULT: &str = "2026-08-04";
 
 /// `YYYY-MM-DD` with digits in the right places (the calendar is workerd's concern).
 fn date(value: &str) -> bool {
@@ -1136,12 +1149,7 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
             quote(&object.service)
         ));
     }
-    let flags: Vec<String> = worker
-        .isolate
-        .compatibility_flags
-        .iter()
-        .map(|f| quote(f))
-        .collect();
+    let flags: Vec<String> = worker.isolate.flags().map(quote).collect();
     // Durable Object namespaces it defines, SQLite-backed, on the host's disk (ADR-0091).
     let objects = if worker.namespaces.is_empty() || !objects {
         String::new()

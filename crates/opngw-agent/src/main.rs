@@ -29,6 +29,7 @@ mod pgbackup;
 mod pgjobs;
 mod pgquery;
 mod policy;
+mod pulls;
 mod queue_signal;
 mod reconcile;
 mod run;
