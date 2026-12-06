@@ -9,6 +9,7 @@
 
 pub(crate) mod browser;
 pub(crate) mod containers;
+mod analytics_engine;
 #[cfg(test)]
 mod e2e;
 mod email;
@@ -222,6 +223,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "stream" => "stream",
         "media" => "media",
         "realtime" => "realtime",
+        "analytics_engine" => "analytics_engine",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -279,6 +281,9 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "stream" => stream::serve(request, caller, binding, rest.unwrap_or("")).await,
         "media" => media::serve(request, caller, binding, rest.unwrap_or("")).await,
         "realtime" => realtime::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "analytics_engine" => {
+            analytics_engine::serve(request, caller, binding, rest.unwrap_or("")).await
+        }
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }
@@ -307,6 +312,13 @@ fn discovery(bindings: &[Binding]) -> Value {
                     "kind": "vectorize",
                     "dimensions": settings.get("dimensions").cloned().unwrap_or(Value::Null),
                     "metric": settings.get("metric").cloned().unwrap_or_else(|| json!("cosine")),
+                })
+            } else if b.kind == "analytics_engine" {
+                // The dataset (opngw ADR-0140), as in OPNGW_BINDINGS.
+                let settings: Value = serde_json::from_str(&b.settings).unwrap_or_default();
+                json!({
+                    "kind": "analytics_engine",
+                    "dataset": settings.get("dataset").cloned().unwrap_or(Value::Null),
                 })
             } else {
                 json!({ "kind": b.kind })

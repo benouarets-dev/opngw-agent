@@ -167,7 +167,8 @@ function rateLimiter(config) {
   };
 }
 
-// Workers Analytics Engine: `writeDataPoint({ blobs, doubles, indexes })` appends a row to the
+// Workers Analytics Engine as translated before opngw ADR-0140 (deployments that still carry
+// OPNGW_ANALYTICS): `writeDataPoint({ blobs, doubles, indexes })` appends a row to the
 // dataset's table in the application's SQLite database (Cloudflare's columns: timestamp,
 // index1, blob1…20, double1…20, _sample_interval), so the dataset is queried with SQL as
 // Cloudflare's SQL API queries it. The write runs after the response (ctx.waitUntil).
@@ -628,9 +629,19 @@ function containerContext(ctx, env, name, config) {
 // pipelines; the SQLite bindings behind the datasets, the KV, service and loader bindings behind
 // the namespaces and the queue and bucket bindings behind the pipelines stay out of it.
 const BASE = new WeakMap();
+let DATASETS = null;
 function withRuntime(env, ctx) {
   if (!env || typeof env !== "object") return env;
-  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch || OPNGW.pipelines);
+  // Analytics Engine datasets (opngw ADR-0140): found once, bound to each invocation's ctx.
+  if (DATASETS === null) {
+    // The SDK marks its datasets; `=== true` keeps service stubs (any property is a method) out.
+    const mark = Symbol.for("opngw.analytics_engine");
+    DATASETS = Object.keys(env).filter((k) => {
+      const v = env[k];
+      return v !== null && typeof v === "object" && v[mark] === true;
+    });
+  }
+  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch || OPNGW.pipelines || DATASETS.length);
   if (!extra) return env;
   let base = BASE.get(env);
   if (!base) {
@@ -663,11 +674,12 @@ function withRuntime(env, ctx) {
     }
     BASE.set(env, base);
   }
-  if (!OPNGW.analytics) return base;
+  if (!OPNGW.analytics && !DATASETS.length) return base;
   const datasets = {};
-  for (const [name, config] of Object.entries(OPNGW.analytics)) {
+  for (const [name, config] of Object.entries(OPNGW.analytics ?? {})) {
     datasets[name] = analyticsEngine(env[config.database], config.dataset, ctx);
   }
+  for (const name of DATASETS) datasets[name] = env[name].withContext(ctx);
   return Object.assign(Object.create(base), datasets);
 }
 
