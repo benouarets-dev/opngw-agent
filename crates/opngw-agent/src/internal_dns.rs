@@ -326,13 +326,16 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn lookup(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
     let settings = SETTINGS.get()?;
     zone()?;
-    if settings.shared_address.is_none() || !SERVING.load(Ordering::Relaxed) {
+    let address = settings.shared_address?;
+    if !SERVING.load(Ordering::Relaxed) {
         return None;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(Ok(vec![ip]));
     }
-    let server = (settings.container.as_str(), crate::dns_server::SHARED_PORT);
+    // The shared address on port 53, as the workloads ask it: reachable from a runner in a
+    // container (through the published port) and from one on the host alike.
+    let server = SocketAddr::new(address, 53);
     Some(
         tokio::time::timeout(LOOKUP_TIMEOUT, resolve(server, host))
             .await
@@ -340,14 +343,9 @@ pub async fn lookup(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
     )
 }
 
-async fn resolve(server: (&str, u16), host: &str) -> Result<Vec<IpAddr>, String> {
+async fn resolve(server: SocketAddr, host: &str) -> Result<Vec<IpAddr>, String> {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RData, RecordType};
-    let server = tokio::net::lookup_host(server)
-        .await
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("the internal resolver has no address")?;
     let name =
         Name::from_ascii(format!("{}.", host.trim_end_matches('.'))).map_err(|e| e.to_string())?;
     let mut found = Vec::new();

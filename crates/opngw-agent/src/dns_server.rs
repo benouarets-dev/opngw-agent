@@ -24,10 +24,6 @@ use tokio::task::JoinHandle;
 
 use crate::internal_dns::{NetworkView, ResolverFile, in_subnet};
 
-/// Port of the shared listener inside the resolver container; compose publishes it on the
-/// runner's publish address as port 53.
-pub const SHARED_PORT: u16 = 5353;
-
 /// How long one upstream gets, per transport (UDP first, then TCP).
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How often the file is checked for changes.
