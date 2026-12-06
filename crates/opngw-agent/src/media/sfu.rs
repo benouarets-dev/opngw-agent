@@ -1,6 +1,7 @@
 //! The selective forwarding unit of a media node (opngw ADR-0155): one str0m `Rtc` per session on
 //! one UDP socket, the calls of Cloudflare's Realtime SFU API, forwarding of pushed tracks to the
-//! sessions that pull them, keyframe requests back to the pusher and simulcast layer choice.
+//! sessions that pull them, keyframe requests back to the pusher, simulcast layer choice and data
+//! channels: every message of a published channel goes to the channels that subscribe to it.
 //! Sans-I/O: the caller feeds datagrams and time and sends what `poll` returns.
 
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::{ChannelConfig, ChannelData, ChannelId, Reliability};
 use str0m::media::{Direction, KeyframeRequest, MediaData, Mid, Rid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
@@ -19,6 +21,16 @@ const MAX_SESSIONS: usize = 2000;
 const MAX_TRACKS: usize = 64;
 /// Keyframe requests per pushed track.
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
+/// Data channels per session (published and subscribed).
+const MAX_CHANNELS: usize = 256;
+/// Largest data channel message forwarded (the SCTP default of browsers' peers); larger ones
+/// are dropped and counted.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// First SCTP stream id the SFU hands out for negotiated channels, above the ids browsers give
+/// their own in-band channels.
+const FIRST_CHANNEL_ID: u16 = 512;
+/// Longest channel name.
+const MAX_CHANNEL_NAME: usize = 128;
 
 /// An answer to a call: HTTP status and body.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +48,28 @@ fn error(status: u16, code: &str, description: impl Into<String>) -> Answer {
 
 fn ok(body: Value) -> Answer {
     Answer { status: 200, body }
+}
+
+/// How a channel delivers: ordered or not, reliable or with a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delivery {
+    ordered: bool,
+    reliability: Reliability,
+}
+
+/// A channel the session publishes: its messages go to every subscriber.
+#[derive(Debug, Clone)]
+struct Published {
+    channel: ChannelId,
+    delivery: Delivery,
+}
+
+/// A channel the session subscribes to: it receives what `source`'s channel `name` publishes.
+#[derive(Debug, Clone)]
+struct Subscribed {
+    channel: ChannelId,
+    source: String,
+    name: String,
 }
 
 /// A pulled track: the session's own `mid` sends what `source`'s track `name` pushes.
@@ -64,6 +98,10 @@ struct Session {
     bytes_in: u64,
     bytes_out: u64,
     connected: bool,
+    /// Published data channels by name.
+    published: HashMap<String, Published>,
+    subscribed: Vec<Subscribed>,
+    next_channel_id: u16,
 }
 
 impl Session {
@@ -107,6 +145,10 @@ pub struct Usage {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub track_seconds: u64,
+    /// Data channel messages forwarded to subscribers.
+    pub channel_messages: u64,
+    /// Messages dropped: too large, or a subscriber's buffer was full.
+    pub channel_dropped: u64,
 }
 
 /// A session as reported to the control plane.
@@ -124,6 +166,8 @@ pub struct SessionInfo {
 enum Forward {
     Media(String, Box<MediaData>),
     Keyframe(String, KeyframeRequest),
+    Data(String, ChannelData),
+    ChannelClosed(String, ChannelId),
 }
 
 /// The SFU of one node.
@@ -230,11 +274,7 @@ impl Sfu {
                     error(404, "recording_not_found", "no such recording")
                 }
             }
-            "datachannels/new" => error(
-                501,
-                "not_implemented",
-                "data channels through the SFU are not available yet",
-            ),
+            "datachannels/new" => self.new_data_channels(session, body),
             _ => error(404, "not_found", format!("unknown call {op}")),
         }
     }
@@ -283,6 +323,9 @@ impl Sfu {
                 bytes_in: 0,
                 bytes_out: 0,
                 connected: false,
+                published: HashMap::new(),
+                subscribed: Vec::new(),
+                next_channel_id: FIRST_CHANNEL_ID,
             },
         );
         let usage = self.usage.entry(app.to_owned()).or_default();
@@ -423,6 +466,218 @@ impl Sfu {
             out["sessionDescription"] = description("answer", &answer.to_sdp_string());
         }
         ok(out)
+    }
+
+    /// `datachannels/new` (Cloudflare's shape): `{dataChannels: [{location: "local",
+    /// dataChannelName}]}` publishes a channel, `{location: "remote", sessionId, dataChannelName}`
+    /// subscribes to another session's; each answer carries the `id` the client opens its channel
+    /// with (`negotiated: true`). Optional `ordered`, `maxPacketLifeTime` and `maxRetransmits` of a
+    /// published channel also apply to its subscribers.
+    fn new_data_channels(&mut self, id: &str, body: &Value) -> Answer {
+        let Some(requested) = body.get("dataChannels").and_then(Value::as_array) else {
+            return error(400, "invalid_request", "dataChannels is required");
+        };
+        let open = self
+            .sessions
+            .get(id)
+            .map_or(0, |s| s.published.len() + s.subscribed.len());
+        if requested.is_empty() || open + requested.len() > MAX_CHANNELS {
+            return error(
+                400,
+                "invalid_request",
+                format!("1–{MAX_CHANNELS} data channels per session"),
+            );
+        }
+        let mut results = Vec::new();
+        for request in requested {
+            let name = request["dataChannelName"].as_str().unwrap_or_default();
+            let result = if name.is_empty() || name.len() > MAX_CHANNEL_NAME {
+                Err((
+                    "invalid_request",
+                    "dataChannelName must have 1–128 characters".to_owned(),
+                ))
+            } else {
+                match request["location"].as_str() {
+                    Some("local") => self.publish_channel(id, name, request),
+                    Some("remote") => {
+                        let source = request["sessionId"].as_str().unwrap_or_default();
+                        self.subscribe_channel(id, source, name)
+                    }
+                    _ => Err((
+                        "invalid_request",
+                        "location must be local or remote".to_owned(),
+                    )),
+                }
+            };
+            results.push(result.unwrap_or_else(|(code, description)| {
+                json!({
+                    "location": request["location"], "dataChannelName": name,
+                    "errorCode": code, "errorDescription": description,
+                })
+            }));
+        }
+        ok(json!({ "dataChannels": results }))
+    }
+
+    fn delivery(request: &Value) -> Delivery {
+        let reliability = if let Some(lifetime) = request["maxPacketLifeTime"].as_u64() {
+            Reliability::MaxPacketLifetime {
+                lifetime: u16::try_from(lifetime).unwrap_or(u16::MAX),
+            }
+        } else if let Some(retransmits) = request["maxRetransmits"].as_u64() {
+            Reliability::MaxRetransmits {
+                retransmits: u16::try_from(retransmits).unwrap_or(u16::MAX),
+            }
+        } else {
+            Reliability::Reliable
+        };
+        Delivery {
+            ordered: request["ordered"].as_bool().unwrap_or(true),
+            reliability,
+        }
+    }
+
+    /// Opens a negotiated channel on `session`; returns it and its SCTP stream id.
+    fn open_channel(session: &mut Session, name: &str, delivery: Delivery) -> (ChannelId, u16) {
+        let id = session.next_channel_id;
+        session.next_channel_id = session.next_channel_id.saturating_add(1);
+        let channel = session.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: name.to_owned(),
+            ordered: delivery.ordered,
+            reliability: delivery.reliability,
+            negotiated: Some(id),
+            protocol: String::new(),
+        });
+        (channel, id)
+    }
+
+    fn publish_channel(
+        &mut self,
+        id: &str,
+        name: &str,
+        request: &Value,
+    ) -> Result<Value, (&'static str, String)> {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return Err(("session_not_found", "no such session".to_owned()));
+        };
+        if session.published.contains_key(name) {
+            return Err(("channel_exists", format!("{name} is already published")));
+        }
+        let delivery = Self::delivery(request);
+        let (channel, channel_id) = Self::open_channel(session, name, delivery);
+        session
+            .published
+            .insert(name.to_owned(), Published { channel, delivery });
+        Ok(json!({ "location": "local", "dataChannelName": name, "id": channel_id }))
+    }
+
+    fn subscribe_channel(
+        &mut self,
+        id: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<Value, (&'static str, String)> {
+        let app = self.sessions.get(id).map(|s| s.app.clone());
+        let Some(delivery) = self
+            .sessions
+            .get(source)
+            .filter(|s| Some(&s.app) == app.as_ref())
+            .and_then(|s| s.published.get(name))
+            .map(|p| p.delivery)
+        else {
+            return Err((
+                "not_found",
+                format!("session {source} publishes no data channel {name}"),
+            ));
+        };
+        let Some(session) = self.sessions.get_mut(id) else {
+            return Err(("session_not_found", "no such session".to_owned()));
+        };
+        let (channel, channel_id) = Self::open_channel(session, name, delivery);
+        session.subscribed.push(Subscribed {
+            channel,
+            source: source.to_owned(),
+            name: name.to_owned(),
+        });
+        Ok(
+            json!({ "location": "remote", "sessionId": source, "dataChannelName": name,
+            "id": channel_id }),
+        )
+    }
+
+    /// One message of a published channel to every subscriber. A subscriber whose SCTP buffer is
+    /// full loses the message (never waits: the media path shares the loop).
+    fn forward_data(&mut self, source: &str, data: &ChannelData) {
+        let Some((name, app)) = self.sessions.get(source).and_then(|s| {
+            s.published
+                .iter()
+                .find(|(_, p)| p.channel == data.id)
+                .map(|(n, _)| (n.clone(), s.app.clone()))
+        }) else {
+            return;
+        };
+        let (mut sent, mut dropped) = (0, 0);
+        if data.data.len() > MAX_MESSAGE_BYTES {
+            dropped = 1;
+        } else {
+            for session in self.sessions.values_mut() {
+                let Session {
+                    rtc, subscribed, ..
+                } = session;
+                for sub in subscribed
+                    .iter()
+                    .filter(|s| s.source == source && s.name == name)
+                {
+                    let accepted = rtc
+                        .channel(sub.channel)
+                        .is_some_and(|mut c| c.write(data.binary, &data.data).unwrap_or(false));
+                    if accepted {
+                        sent += 1;
+                    } else {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+        let usage = self.usage.entry(app).or_default();
+        usage.channel_messages += sent;
+        usage.channel_dropped += dropped;
+    }
+
+    /// A channel of `source` closed: a published one ends its subscribers' channels; a subscribed
+    /// one is forgotten.
+    fn channel_closed(&mut self, source: &str, channel: ChannelId) {
+        let Some(session) = self.sessions.get_mut(source) else {
+            return;
+        };
+        session.subscribed.retain(|s| s.channel != channel);
+        let Some(name) = session
+            .published
+            .iter()
+            .find(|(_, p)| p.channel == channel)
+            .map(|(n, _)| n.clone())
+        else {
+            return;
+        };
+        session.published.remove(&name);
+        self.close_subscribers(source, &name);
+    }
+
+    fn close_subscribers(&mut self, source: &str, name: &str) {
+        for session in self.sessions.values_mut() {
+            let ended: Vec<ChannelId> = session
+                .subscribed
+                .iter()
+                .filter(|s| s.source == source && s.name == name)
+                .map(|s| s.channel)
+                .collect();
+            session
+                .subscribed
+                .retain(|s| !(s.source == source && s.name == name));
+            for channel in ended {
+                session.rtc.direct_api().close_data_channel(channel);
+            }
+        }
     }
 
     fn start_recording(&mut self, id: &str, body: &Value) -> Answer {
@@ -675,6 +930,9 @@ impl Sfu {
         if let Some(mut session) = self.sessions.remove(id) {
             session.rtc.disconnect();
             self.flush(&session);
+            for name in session.published.keys() {
+                self.close_subscribers(id, name);
+            }
         }
     }
 
@@ -754,6 +1012,12 @@ impl Sfu {
                             Event::KeyframeRequest(req) => {
                                 forwards.push(Forward::Keyframe(id.clone(), req));
                             }
+                            Event::ChannelData(data) => {
+                                forwards.push(Forward::Data(id.clone(), data));
+                            }
+                            Event::ChannelClose(channel) => {
+                                forwards.push(Forward::ChannelClosed(id.clone(), channel));
+                            }
                             _ => {}
                         },
                         Err(_) => {
@@ -775,6 +1039,10 @@ impl Sfu {
                         self.forward_media(now, &source, &data);
                     }
                     Forward::Keyframe(puller, req) => self.forward_keyframe(now, &puller, req),
+                    Forward::Data(source, data) => self.forward_data(&source, &data),
+                    Forward::ChannelClosed(source, channel) => {
+                        self.channel_closed(&source, channel);
+                    }
                 }
             }
         }

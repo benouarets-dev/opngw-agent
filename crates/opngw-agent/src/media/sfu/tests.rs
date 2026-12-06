@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::channel::ChannelConfig;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
@@ -19,6 +20,9 @@ struct Peer {
     rtc: Rtc,
     received: usize,
     connected: bool,
+    /// Data channel messages and closed channels.
+    messages: Vec<Vec<u8>>,
+    closed: usize,
 }
 
 impl Peer {
@@ -31,6 +35,8 @@ impl Peer {
             rtc,
             received: 0,
             connected: false,
+            messages: Vec::new(),
+            closed: 0,
         }
     }
 
@@ -44,6 +50,8 @@ impl Peer {
                 Output::Timeout(_) => break,
                 Output::Event(Event::Connected) => self.connected = true,
                 Output::Event(Event::MediaData(_)) => self.received += 1,
+                Output::Event(Event::ChannelData(d)) => self.messages.push(d.data),
+                Output::Event(Event::ChannelClose(_)) => self.closed += 1,
                 Output::Event(_) => {}
             }
         }
@@ -297,4 +305,131 @@ fn refuses_bad_calls() {
         .status,
         409
     );
+}
+
+/// A session with an SCTP association: the peer offers an in-band channel (as browsers do before
+/// they call `datachannels/new`) with `sessions/new`.
+fn connect_with_channels(sfu: &mut Sfu, peer: &mut Peer, now: Instant, session: &str) {
+    let mut change = peer.rtc.sdp_api();
+    change.add_channel("bootstrap".into());
+    let (local_offer, pending) = change.apply().unwrap();
+    let created = sfu.call(
+        now,
+        ("app1", "tenant1"),
+        "sessions/new",
+        session,
+        &json!({ "sessionDescription": offer(&local_offer) }),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let answer =
+        SdpAnswer::from_sdp_string(created.body["sessionDescription"]["sdp"].as_str().unwrap())
+            .unwrap();
+    peer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+}
+
+#[test]
+fn data_channels_fan_out_and_close_with_the_publisher() {
+    let mut now = Instant::now();
+    let mut sfu = Sfu::new(SFU.parse().unwrap(), now);
+    let app = ("app1", "tenant1");
+    let mut publisher = Peer::new("10.9.0.2:5000", now);
+    let mut subscriber = Peer::new("10.9.0.3:5000", now);
+    connect_with_channels(&mut sfu, &mut publisher, now, "s-pub");
+    connect_with_channels(&mut sfu, &mut subscriber, now, "s-sub");
+    run(
+        &mut sfu,
+        &mut [&mut publisher, &mut subscriber],
+        &mut now,
+        300,
+        |_, _| {},
+    );
+    assert!(publisher.connected && subscriber.connected);
+
+    // Publish "chat", subscribe to it: both sides open the channel with the SFU's id.
+    let published = sfu.call(
+        now,
+        app,
+        "datachannels/new",
+        "s-pub",
+        &json!({ "dataChannels": [{ "location": "local", "dataChannelName": "chat" }] }),
+    );
+    assert_eq!(published.status, 200, "{}", published.body);
+    let pub_id = u16::try_from(published.body["dataChannels"][0]["id"].as_u64().unwrap()).unwrap();
+    let subscribed = sfu.call(
+        now,
+        app,
+        "datachannels/new",
+        "s-sub",
+        &json!({ "dataChannels": [
+            { "location": "remote", "sessionId": "s-pub", "dataChannelName": "chat" },
+            { "location": "remote", "sessionId": "s-pub", "dataChannelName": "nope" },
+        ] }),
+    );
+    let channels = &subscribed.body["dataChannels"];
+    assert_eq!(channels[1]["errorCode"], "not_found");
+    let sub_id = u16::try_from(channels[0]["id"].as_u64().unwrap()).unwrap();
+    let negotiated = |id| ChannelConfig {
+        label: "chat".into(),
+        negotiated: Some(id),
+        ..ChannelConfig::default()
+    };
+    let out = publisher
+        .rtc
+        .direct_api()
+        .create_data_channel(negotiated(pub_id));
+    subscriber
+        .rtc
+        .direct_api()
+        .create_data_channel(negotiated(sub_id));
+    let mut sent = 0;
+    run(
+        &mut sfu,
+        &mut [&mut publisher, &mut subscriber],
+        &mut now,
+        500,
+        |peers, _| {
+            if sent < 3
+                && peers[0].rtc.channel(out).is_some_and(|mut c| {
+                    c.write(false, format!("hello {sent}").as_bytes())
+                        .unwrap_or(false)
+                })
+            {
+                sent += 1;
+            }
+        },
+    );
+    assert_eq!(
+        subscriber.messages,
+        [
+            b"hello 0".to_vec(),
+            b"hello 1".to_vec(),
+            b"hello 2".to_vec()
+        ],
+        "ordered by default"
+    );
+    let (_, usage) = sfu.report(now);
+    assert_eq!(usage["app1"].channel_messages, 3);
+
+    // The publisher's session ends: the subscriber's channel closes.
+    let closed_before = subscriber.closed;
+    assert_eq!(sfu.call(now, app, "close", "s-pub", &json!({})).status, 200);
+    run(
+        &mut sfu,
+        &mut [&mut publisher, &mut subscriber],
+        &mut now,
+        300,
+        |_, _| {},
+    );
+    assert!(
+        subscriber.closed > closed_before,
+        "the subscriber's channel closed"
+    );
+    let again = sfu.call(
+        now,
+        app,
+        "datachannels/new",
+        "s-sub",
+        &json!({ "dataChannels": [{ "location": "remote", "sessionId": "s-pub", "dataChannelName": "chat" }] }),
+    );
+    assert_eq!(again.body["dataChannels"][0]["errorCode"], "not_found");
 }
