@@ -22,6 +22,7 @@ mod docker;
 mod internal_dns;
 mod invocations;
 mod isolates;
+mod media;
 mod objects_backup;
 mod pgbackup;
 mod pgjobs;
@@ -78,6 +79,8 @@ enum Command {
     Storage(Box<ServiceArgs>),
     /// Serve SQLite databases as a database node (enroll with a `database` setup key first).
     Database(Box<ServiceArgs>),
+    /// Run the WebRTC SFU as a media node (opngw ADR-0155; enroll with a `media` setup key).
+    Media(Box<MediaArgs>),
     /// The shared bindings proxy of a runner host (opngw ADR-0083); the runner attaches it to the
     /// environment networks and writes its configuration.
     Bindings {
@@ -329,6 +332,19 @@ struct RunArgs {
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
+}
+
+/// Options of `opngw-agent media` (opngw ADR-0155).
+#[derive(Debug, clap::Args)]
+struct MediaArgs {
+    #[command(flatten)]
+    service: ServiceArgs,
+    /// UDP address of the SFU's media socket.
+    #[arg(long, env = "OPNGW_MEDIA_UDP", default_value = "0.0.0.0:3480")]
+    udp: std::net::SocketAddr,
+    /// The address clients reach the media socket at (this host's public address and port).
+    #[arg(long, env = "OPNGW_MEDIA_PUBLIC")]
+    public_address: std::net::SocketAddr,
 }
 
 /// Options of `opngw-agent storage` and `opngw-agent database`.
@@ -919,6 +935,20 @@ async fn storage_command(options: ServiceArgs) -> Result<(), String> {
     .await
 }
 
+async fn media_command(options: MediaArgs) -> Result<(), String> {
+    init_logging(options.service.pretty);
+    let (state_dir, _, _) = options.service.resolved("media", 0);
+    enroll_if_needed(&options.service, &state_dir).await?;
+    media::run(media::Options {
+        endpoint: options.service.endpoint,
+        ca: options.service.ca,
+        state_dir,
+        udp: options.udp,
+        public: options.public_address,
+    })
+    .await
+}
+
 /// An optional setting: Compose passes a variable it has no value for as an empty one
 /// (`OPNGW_WORKERD_IMAGE: ${OPNGW_WORKERD_IMAGE:-}`), which means "not set", not "".
 fn given(value: Option<String>) -> Option<String> {
@@ -955,6 +985,7 @@ async fn main() -> ExitCode {
         Command::Run(options) => run_command(*options).await,
         Command::Storage(options) => storage_command(*options).await,
         Command::Database(options) => database_command(*options).await,
+        Command::Media(options) => media_command(*options).await,
         Command::Dns {
             file,
             platform_listen,

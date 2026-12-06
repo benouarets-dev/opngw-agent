@@ -381,3 +381,9 @@ export function stream(env) {
 export function media(env) {
   return sdk.media(env);
 }
+
+// Realtime (opngw ADR-0156): TURN credentials, Cloudflare's SFU calls and meetings of the
+// environment over the bindings RPC.
+export function realtime(env) {
+  return sdk.realtime(env);
+}

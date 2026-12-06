@@ -17,6 +17,7 @@ mod kv;
 mod media;
 pub(crate) mod objects;
 mod queue;
+mod realtime;
 mod s3;
 mod service;
 mod stream;
@@ -220,6 +221,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "images" => "images",
         "stream" => "stream",
         "media" => "media",
+        "realtime" => "realtime",
         "objects" => OBJECT_KIND,
         _ => return Err(unknown()),
     };
@@ -276,6 +278,7 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
         "images" => images::serve(request, caller, binding, rest.unwrap_or("")).await,
         "stream" => stream::serve(request, caller, binding, rest.unwrap_or("")).await,
         "media" => media::serve(request, caller, binding, rest.unwrap_or("")).await,
+        "realtime" => realtime::serve(request, caller, binding, rest.unwrap_or("")).await,
         OBJECT_KIND => objects::serve(request, caller, binding, rest.unwrap_or("")).await,
         _ => s3::serve(request, caller, binding, rest.unwrap_or("")).await,
     }

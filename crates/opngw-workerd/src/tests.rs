@@ -84,7 +84,7 @@ fn the_vendored_modules_are_embedded() {
 /// must exist there (a stale vendored module fails at isolate start instead).
 #[test]
 fn the_vendored_bindings_module_has_every_entrypoint() {
-    for kind in ["images", "browser", "stream", "media"] {
+    for kind in ["images", "browser", "stream", "media", "realtime"] {
         assert!(BINDINGS_JS.contains(&format!("function {kind}(")), "{kind}");
     }
 }
@@ -108,6 +108,7 @@ fn every_binding_kind_has_an_entrypoint() {
         "images",
         "stream",
         "media",
+        "realtime",
     ] {
         assert!(
             CLOUDFLARE_JS.contains(&format!("export function {kind}(")),

@@ -1308,6 +1308,20 @@ var BindingsRpc = class {
    * `method /v1/stream/{name}/{path}`: the successful answer; a failure throws Cloudflare's
    * stream error for its code (see {@link streamError}).
    */
+  /** `{method} /v1/realtime/{name}/{path}` with the call's JSON; the answer's JSON (ADR-0156). */
+  async realtimeCall(name, method, path, body) {
+    const ctx = `realtime ${name}`;
+    const init = { method };
+    if (body !== void 0) {
+      init.body = JSON.stringify(body);
+      init.headers = { "content-type": "application/json" };
+    }
+    const res = await this.expectOk(
+      await this.call(`${this.baseUrl}/v1/realtime/${encodeURIComponent(name)}/${path}`, init, ctx),
+      ctx
+    );
+    return await res.json();
+  }
   async streamCall(name, method, path, body, contentType) {
     const ctx = `stream ${name}`;
     const init = { method };
@@ -2504,6 +2518,85 @@ var VectorizeIndex = class {
   }
 };
 
+// src/realtime.ts
+var seg = (s) => encodeURIComponent(s);
+var RealtimeBinding = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  kind = "realtime";
+  /** Short-lived TURN credentials (`ttl` in seconds, 1–172800, default 86400). */
+  async generateIceServers(options = {}) {
+    return await this.backend.call("POST", "turn/ice-servers", options);
+  }
+  /** Cloudflare's `sessions/new`; answers `{sessionId, sessionDescription?}`. */
+  async newSession(body = {}) {
+    return await this.backend.call("POST", "sfu/sessions/new", body);
+  }
+  /** Cloudflare's `tracks/new` (local tracks with an offer, remote tracks by session and name). */
+  async newTracks(sessionId, body) {
+    return await this.backend.call(
+      "POST",
+      `sfu/sessions/${seg(sessionId)}/tracks/new`,
+      body
+    );
+  }
+  /** Cloudflare's `renegotiate`: the client's answer (or offer). */
+  async renegotiate(sessionId, sessionDescription) {
+    return await this.backend.call("PUT", `sfu/sessions/${seg(sessionId)}/renegotiate`, {
+      sessionDescription
+    });
+  }
+  /** Cloudflare's `tracks/close`. */
+  async closeTracks(sessionId, body) {
+    return await this.backend.call(
+      "PUT",
+      `sfu/sessions/${seg(sessionId)}/tracks/close`,
+      body
+    );
+  }
+  /** `tracks/update`: the preferred simulcast layer of pulled tracks. */
+  async updateTracks(sessionId, body) {
+    return await this.backend.call(
+      "PUT",
+      `sfu/sessions/${seg(sessionId)}/tracks/update`,
+      body
+    );
+  }
+  /** Cloudflare's `GET sessions/{id}`: the session's tracks. */
+  async getSession(sessionId) {
+    return await this.backend.call("GET", `sfu/sessions/${seg(sessionId)}`);
+  }
+  /** A new meeting. */
+  async createMeeting(options = {}) {
+    return await this.backend.call("POST", "meetings", {
+      title: options.title,
+      record_on_start: options.recordOnStart
+    });
+  }
+  /** A meeting by id. */
+  async getMeeting(id) {
+    return await this.backend.call("GET", `meetings/${seg(id)}`);
+  }
+  /** Adds a participant; its `token` joins the meeting from a client kit. */
+  async addParticipant(meetingId, p) {
+    return await this.backend.call("POST", `meetings/${seg(meetingId)}/participants`, {
+      name: p.name,
+      preset_name: p.presetName ?? "group_call_participant",
+      custom_participant_id: p.customParticipantId,
+      picture: p.picture
+    });
+  }
+  /** A new token for a participant; older ones stop working. */
+  async refreshParticipantToken(meetingId, participantId) {
+    return await this.backend.call(
+      "POST",
+      `meetings/${seg(meetingId)}/participants/${seg(participantId)}/token`
+    );
+  }
+};
+
 // src/postgres.ts
 var PostgresBinding = class {
   constructor(name, resolver, initial) {
@@ -3224,6 +3317,12 @@ function media(env) {
     transform: (options, input) => rpc.mediaTransform(env.name, options, input)
   });
 }
+function realtime(env) {
+  const rpc = rpcOf(env);
+  return new RealtimeBinding(env.name, {
+    call: (method, path, body) => rpc.realtimeCall(env.name, method, path, body)
+  });
+}
 function queue(env) {
   const rpc = rpcOf(env);
   return new QueueBinding(env.name, {
@@ -3295,6 +3394,7 @@ export {
   media,
   postgres,
   queue,
+  realtime,
   service,
   sqlite,
   stream,
