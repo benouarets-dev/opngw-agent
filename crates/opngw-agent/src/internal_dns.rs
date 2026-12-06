@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -102,6 +103,9 @@ pub struct Settings {
 static ZONE: RwLock<Option<Arc<Zone>>> = RwLock::new(None);
 /// Set once [`run`] starts: new containers are pointed at the resolver only then.
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
+/// Set once the resolver's file has been written: until then the resolver binds no address, so
+/// pointing a container at it would leave the container without any name resolution.
+static SERVING: AtomicBool = AtomicBool::new(false);
 
 fn label(text: &str) -> bool {
     !text.is_empty()
@@ -236,11 +240,19 @@ fn environment_of<'a>(zone: &'a Zone, network: &str) -> Option<&'a ZoneEnvironme
 }
 
 /// Points a new container at the resolver of its network (`HostConfig.Dns`), attaching the
-/// resolver first; leaves the configuration unchanged without internal DNS or when that fails.
+/// resolver first; leaves the configuration unchanged without internal DNS, before the resolver's
+/// file is written, or when that fails.
 pub async fn configure(docker: &Docker, network: &str, config: &mut Value) {
     let (Some(settings), Some(zone)) = (SETTINGS.get(), zone()) else {
         return;
     };
+    if !SERVING.load(Ordering::Relaxed) {
+        tracing::warn!(
+            network,
+            "container without internal DNS: the resolver's file is not written yet"
+        );
+        return;
+    }
     if environment_of(&zone, network).is_none() {
         return;
     }
@@ -280,8 +292,15 @@ async fn run(settings: Settings, docker: Docker) {
                 warned = false;
                 if written.as_ref() != Some(&file) {
                     match write(&settings, &file) {
-                        Ok(()) => written = Some(file),
-                        Err(error) => tracing::error!(error, "cannot write the DNS file"),
+                        Ok(()) => {
+                            written = Some(file);
+                            SERVING.store(true, Ordering::Relaxed);
+                        }
+                        Err(error) => tracing::error!(
+                            error,
+                            dir = %settings.dir.display(),
+                            "cannot write the DNS file (the directory must be writable by the runner's user, 65532)"
+                        ),
                     }
                 }
             }
