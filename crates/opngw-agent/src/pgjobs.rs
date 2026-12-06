@@ -3,9 +3,8 @@
 //! PostgreSQL backup bucket to copy in first, and an object to store the script's output as. The
 //! scripts come from the control plane, so the runner stays generic.
 //!
-//! The messages are defined here until the opngw dependency is moved to a tag that has them in
-//! `opngw.runner.v1` (`PostgresJobs`, `PostgresJobResult`); the wire format is the same. A control
-//! plane without them answers `Unimplemented` and is asked again later.
+//! The calls go by path; a control plane without them answers `Unimplemented` and is asked again
+//! later.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,39 +27,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Asked again this often while the control plane does not offer jobs (an older version).
 const UNSUPPORTED_RETRY: Duration = Duration::from_mins(10);
 
-/// `opngw.runner.v1.PostgresJobsRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct PostgresJobsRequest {}
-
-/// `opngw.runner.v1.PostgresJob`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct PostgresJob {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub workload: String,
-    #[prost(string, tag = "3")]
-    pub input: String,
-    #[prost(string, tag = "4")]
-    pub output: String,
-    #[prost(string, tag = "5")]
-    pub script: String,
-}
-
-/// `opngw.runner.v1.PostgresJobReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct PostgresJobReport {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub error: String,
-    #[prost(uint64, tag = "3")]
-    pub output_bytes: u64,
-}
-
-/// `opngw.runner.v1.PostgresJobReportResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct PostgresJobReportResponse {}
+pub use opngw_proto::runner::{
+    PostgresJob, PostgresJobReport, PostgresJobReportResponse, PostgresJobsRequest,
+};
 
 const JOBS: &str = "/opngw.runner.v1.Runner/PostgresJobs";
 const RESULT: &str = "/opngw.runner.v1.Runner/PostgresJobResult";

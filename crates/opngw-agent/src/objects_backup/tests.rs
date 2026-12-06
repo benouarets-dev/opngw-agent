@@ -399,7 +399,7 @@ fn guarded_namespace_directories_keep_the_runner_from_creating_files() {
 
 #[test]
 fn restore_outcomes_name_their_environment() {
-    let applied = ObjectRestoreReport::new("t/app-1/production", "r1", Ok(3));
+    let applied = restore_report("t/app-1/production", "r1", Ok(3));
     assert_eq!(
         (
             applied.application.as_str(),
@@ -410,7 +410,7 @@ fn restore_outcomes_name_their_environment() {
         ),
         ("app-1", "production", "r1", "", 3)
     );
-    let failed = ObjectRestoreReport::new("t/app-1/production", "r2", Err("x".repeat(5000)));
+    let failed = restore_report("t/app-1/production", "r2", Err("x".repeat(5000)));
     assert_eq!(failed.error.len(), 1024);
     assert_eq!(failed.files, 0);
     // Applied restores are found from their markers until the control plane was told.
@@ -432,7 +432,7 @@ fn restore_outcomes_name_their_environment() {
     let found = applied_restores(&here, &dir, &BTreeSet::new(), &[]);
     assert_eq!(
         found,
-        vec![ObjectRestoreReport::new("t/app-1/production", "r1", Ok(0))]
+        vec![restore_report("t/app-1/production", "r1", Ok(0))]
     );
     let none: Vec<ObjectRestoreReport> = Vec::new();
     assert_eq!(

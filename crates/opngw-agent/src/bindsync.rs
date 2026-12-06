@@ -2,9 +2,8 @@
 //! environments from the control plane (`Bindings`), connects the proxy's container to every
 //! environment network with the bindings' names as aliases, and writes the file the proxy reads.
 //!
-//! The messages are defined here until the opngw dependency is moved to a tag that has them in
-//! `opngw.runner.v1`; the wire format is the same. A control plane without `Bindings` (an older
-//! version or no `[hosting.bindings]`) is asked again later.
+//! The calls go by path; a control plane without `Bindings` (an older version or no
+//! `[hosting.bindings]`) is asked again later.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -19,88 +18,7 @@ use crate::bindings::{Binding as ProxyBinding, Config, Environment, RPC_HOST};
 use crate::docker::Docker;
 use crate::run::authorized;
 
-/// `opngw.runner.v1.BindingsRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BindingsRequest {}
-
-/// `opngw.runner.v1.BindingSet`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BindingSet {
-    #[prost(string, tag = "1")]
-    pub gateway: String,
-    #[prost(string, tag = "2")]
-    pub ca_pem: String,
-    #[prost(message, repeated, tag = "3")]
-    pub environments: Vec<BindingEnvironment>,
-}
-
-/// `opngw.runner.v1.BindingEnvironment`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BindingEnvironment {
-    #[prost(string, tag = "1")]
-    pub tenant: String,
-    #[prost(string, tag = "2")]
-    pub application: String,
-    #[prost(string, tag = "3")]
-    pub environment: String,
-    #[prost(string, tag = "4")]
-    pub network: String,
-    #[prost(string, tag = "5")]
-    pub cert_pem: String,
-    #[prost(string, tag = "6")]
-    pub key_pem: String,
-    #[prost(message, repeated, tag = "7")]
-    pub bindings: Vec<Binding>,
-}
-
-/// `opngw.runner.v1.Binding`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct Binding {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(string, tag = "2")]
-    pub kind: String,
-    #[prost(string, tag = "3")]
-    pub database: String,
-    #[prost(string, tag = "4")]
-    pub user: String,
-    #[prost(string, tag = "5")]
-    pub password: String,
-    #[prost(string, tag = "6")]
-    pub owner_user: String,
-    #[prost(string, tag = "7")]
-    pub owner_password: String,
-    #[prost(string, tag = "8")]
-    pub bucket: String,
-    #[prost(string, tag = "9")]
-    pub access_key_id: String,
-    #[prost(string, tag = "10")]
-    pub secret_access_key: String,
-    #[prost(string, tag = "11")]
-    pub database_id: String,
-    #[prost(string, tag = "12")]
-    pub token: String,
-    /// Service (opngw ADR-0087): the target component's name, sent as `host`.
-    #[prost(string, tag = "13")]
-    pub component: String,
-    /// Service: `<application id>/<environment>` of the caller, sent as `x-opngw-caller`.
-    #[prost(string, tag = "14")]
-    pub caller: String,
-    /// Durable Object namespace (opngw ADR-0121): its class, runtime and unique key.
-    #[prost(string, tag = "15")]
-    pub class_name: String,
-    #[prost(string, tag = "16")]
-    pub runtime: String,
-    #[prost(string, tag = "17")]
-    pub unique_key: String,
-    /// Service (opngw ADR-0122): the target's named entrypoint (a `WorkerEntrypoint` class),
-    /// sent as `x-opngw-entrypoint`; empty for its default export.
-    #[prost(string, tag = "18")]
-    pub entrypoint: String,
-    /// Kind-specific settings as JSON (opngw ADR-0126: a vector index's).
-    #[prost(string, tag = "19")]
-    pub settings: String,
-}
+pub use opngw_proto::runner::{BindingEnvironment, BindingSet, BindingsRequest};
 
 const BINDINGS: &str = "/opngw.runner.v1.Runner/Bindings";
 const MAX_BACKOFF: Duration = Duration::from_secs(60);

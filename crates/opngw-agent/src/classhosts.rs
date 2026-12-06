@@ -207,42 +207,9 @@ pub fn split_asleep(bytes: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>), String>
     Ok((bytes, asleep))
 }
 
-/// `opngw.runner.v1.ObjectHostReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectHostReport {
-    #[prost(string, tag = "1")]
-    pub application: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, tag = "3")]
-    pub component: String,
-    #[prost(string, tag = "4")]
-    pub runtime: String,
-    #[prost(string, tag = "5")]
-    pub state: String,
-    #[prost(string, tag = "6")]
-    pub language: String,
-    #[prost(string, tag = "7")]
-    pub sdk_version: String,
-    #[prost(string, repeated, tag = "8")]
-    pub classes: Vec<String>,
-    #[prost(string, tag = "9")]
-    pub message: String,
-}
-
-/// `opngw.runner.v1.RunnerReport` with its `object_hosts` (field 4, opngw ADR-0121 §16); a
-/// control plane before it ignores them.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct Report {
-    #[prost(uint64, tag = "1")]
-    pub version: u64,
-    #[prost(string, tag = "2")]
-    pub error: String,
-    #[prost(message, repeated, tag = "3")]
-    pub containers: Vec<opngw_proto::runner::Container>,
-    #[prost(message, repeated, tag = "4")]
-    pub object_hosts: Vec<ObjectHostReport>,
-}
+// `RunnerReport` with its `object_hosts` (field 4, opngw ADR-0121 §16); a control plane before
+// it ignores them.
+pub use opngw_proto::runner::{ObjectHostReport, RunnerReport as Report};
 
 const REPORT: &str = "/opngw.runner.v1.Runner/Report";
 
@@ -970,7 +937,7 @@ impl ClassHosts {
                     .insert(restore.id.clone(), (Instant::now(), error.clone()));
             }
         }
-        reports.push(crate::objects_backup::ObjectRestoreReport::new(
+        reports.push(crate::objects_backup::restore_report(
             subdir,
             &restore.id,
             result.clone(),

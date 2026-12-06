@@ -1102,7 +1102,7 @@ impl Hosts {
         // The control plane learns the outcome at once: an applied restore is archived, a failed
         // one fails the deployment that carries it instead of letting it wait for its timeout.
         if let Some((_, _, reports)) = &self.backups {
-            reports.push(crate::objects_backup::ObjectRestoreReport::new(
+            reports.push(crate::objects_backup::restore_report(
                 subdir,
                 &restore.id,
                 result.clone(),

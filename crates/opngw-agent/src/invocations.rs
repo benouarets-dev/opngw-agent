@@ -5,9 +5,6 @@
 //!
 //! Never through a route and never to any other address: only workloads of the runner's current
 //! assignment are called, at the address of their ready instance.
-//!
-//! The messages are defined here until the opngw dependency is moved to a tag that has them in
-//! `opngw.runner.v1`; the wire format is the same.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,53 +21,9 @@ use tonic::transport::Channel;
 
 use crate::run::authorized;
 
-/// `opngw.runner.v1.InvocationsRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct InvocationsRequest {}
-
-/// `opngw.runner.v1.Invocation`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct Invocation {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    /// The workload's id.
-    #[prost(string, tag = "2")]
-    pub workload: String,
-    /// `/.opngw/v1/scheduled` or `/.opngw/v1/workflow`.
-    #[prost(string, tag = "3")]
-    pub path: String,
-    /// JSON, at most 1 MiB.
-    #[prost(bytes = "vec", tag = "4")]
-    pub body: Vec<u8>,
-    /// The longest the call may take.
-    #[prost(uint64, tag = "5")]
-    pub timeout_ms: u64,
-    /// `OPNGW_INVOCATION_TOKEN` of the workload's environment.
-    #[prost(string, tag = "6")]
-    pub token: String,
-}
-
-/// `opngw.runner.v1.InvocationAnswer`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct InvocationAnswer {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    /// The HTTP status; 0 when no answer arrived.
-    #[prost(uint32, tag = "2")]
-    pub status: u32,
-    /// The answer's body, at most 1 MiB (cut after it).
-    #[prost(bytes = "vec", tag = "3")]
-    pub body: Vec<u8>,
-    /// Why there is no answer: `not_running`, `timeout`, `unreachable: …` or a message.
-    #[prost(string, tag = "4")]
-    pub error: String,
-    #[prost(double, tag = "5")]
-    pub duration_ms: f64,
-}
-
-/// `opngw.runner.v1.InvocationAnswerResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct InvocationAnswerResponse {}
+pub use opngw_proto::runner::{
+    Invocation, InvocationAnswer, InvocationAnswerResponse, InvocationsRequest,
+};
 
 const INVOCATIONS: &str = "/opngw.runner.v1.Runner/Invocations";
 const RESULT: &str = "/opngw.runner.v1.Runner/InvocationResult";

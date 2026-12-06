@@ -6,9 +6,6 @@
 //! trusts only the container's own loopback): startup as the chosen role, the timeouts,
 //! `BEGIN READ ONLY` (or `BEGIN`), the statement with the extended protocol and a row limit,
 //! `ROLLBACK` (or `COMMIT`). The answer carries columns with type ids and rows as text.
-//!
-//! The messages are defined here until the opngw dependency is moved to a tag that has them in
-//! `opngw.runner.v1`; the wire format is the same.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,89 +19,9 @@ use tonic::transport::Channel;
 use crate::docker::{Docker, REPLICA, WORKLOAD};
 use crate::run::authorized;
 
-/// `opngw.runner.v1.QueriesRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueriesRequest {}
-
-/// `opngw.runner.v1.Query`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct Query {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    /// The instance's workload.
-    #[prost(string, tag = "2")]
-    pub workload: String,
-    #[prost(string, tag = "3")]
-    pub user: String,
-    #[prost(string, tag = "4")]
-    pub database: String,
-    #[prost(string, tag = "5")]
-    pub sql: String,
-    #[prost(bool, tag = "6")]
-    pub write: bool,
-    #[prost(uint32, tag = "7")]
-    pub max_rows: u32,
-    #[prost(uint32, tag = "8")]
-    pub timeout_ms: u32,
-}
-
-/// `opngw.runner.v1.QueryColumn`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueryColumn {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(uint32, tag = "2")]
-    pub type_oid: u32,
-}
-
-/// `opngw.runner.v1.QueryValue`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueryValue {
-    #[prost(bool, tag = "1")]
-    pub null: bool,
-    #[prost(string, tag = "2")]
-    pub text: String,
-}
-
-/// `opngw.runner.v1.QueryRow`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueryRow {
-    #[prost(message, repeated, tag = "1")]
-    pub values: Vec<QueryValue>,
-}
-
-/// `opngw.runner.v1.QueryAnswer`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct QueryAnswer {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(message, repeated, tag = "2")]
-    pub columns: Vec<QueryColumn>,
-    #[prost(message, repeated, tag = "3")]
-    pub rows: Vec<QueryRow>,
-    /// More rows than `max_rows`.
-    #[prost(bool, tag = "4")]
-    pub truncated: bool,
-    /// The command tag, e.g. `SELECT 3` or `UPDATE 2`.
-    #[prost(string, tag = "5")]
-    pub command: String,
-    /// The runner could not run it (not its instance, not running, no answer).
-    #[prost(string, tag = "6")]
-    pub error: String,
-    /// The statement failed: SQLSTATE, message and position (1-based, 0 when unknown).
-    #[prost(string, tag = "7")]
-    pub sqlstate: String,
-    #[prost(string, tag = "8")]
-    pub message: String,
-    #[prost(uint32, tag = "9")]
-    pub position: u32,
-    #[prost(double, tag = "10")]
-    pub duration_ms: f64,
-}
-
-/// `opngw.runner.v1.QueryAnswerResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueryAnswerResponse {}
+pub use opngw_proto::runner::{
+    QueriesRequest, Query, QueryAnswer, QueryAnswerResponse, QueryColumn, QueryRow, QueryValue,
+};
 
 const QUERIES: &str = "/opngw.runner.v1.Runner/Queries";
 const RESULT: &str = "/opngw.runner.v1.Runner/QueryResult";

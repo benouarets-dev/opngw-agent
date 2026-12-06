@@ -74,49 +74,29 @@ const WORKERD_USER: u32 = 65534;
 /// One lock for the `objects` volume: a backup and a restore never run at the same time.
 pub type Lock = Arc<Mutex<()>>;
 
-/// `opngw.runner.v1.ObjectBackupsRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectBackupsRequest {
-    #[prost(message, repeated, tag = "1")]
-    pub reports: Vec<ObjectBackupReport>,
-    #[prost(message, repeated, tag = "2")]
-    pub restores: Vec<ObjectRestoreReport>,
-}
+pub use opngw_proto::runner::{
+    ObjectBackupDue, ObjectBackupReport, ObjectBackupsRequest, ObjectBackupsResponse,
+    ObjectRestoreReport,
+};
 
-/// `opngw.runner.v1.ObjectRestoreReport`: a restore applied to an environment, or why it failed.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectRestoreReport {
-    #[prost(string, tag = "1")]
-    pub application: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    /// The restore's id (`OPNGW_OBJECTS_RESTORE`).
-    #[prost(string, tag = "3")]
-    pub id: String,
-    /// Empty when it was applied.
-    #[prost(string, tag = "4")]
-    pub error: String,
-    /// Database files put in place.
-    #[prost(uint64, tag = "5")]
-    pub files: u64,
-}
-
-impl ObjectRestoreReport {
-    /// The report of a restore of the environment in `subdir` (`<tenant>/<application>/<environment>`).
-    #[must_use]
-    pub fn new(subdir: &str, id: &str, outcome: Result<usize, String>) -> Self {
-        let mut parts = subdir.split('/').skip(1);
-        let (files, error) = match outcome {
-            Ok(files) => (files as u64, String::new()),
-            Err(error) => (0, error.chars().take(1024).collect()),
-        };
-        Self {
-            application: parts.next().unwrap_or_default().to_owned(),
-            environment: parts.next().unwrap_or_default().to_owned(),
-            id: id.to_owned(),
-            error,
-            files,
-        }
+/// The report of a restore of the environment in `subdir` (`<tenant>/<application>/<environment>`).
+#[must_use]
+pub fn restore_report(
+    subdir: &str,
+    id: &str,
+    outcome: Result<usize, String>,
+) -> ObjectRestoreReport {
+    let mut parts = subdir.split('/').skip(1);
+    let (files, error) = match outcome {
+        Ok(files) => (files as u64, String::new()),
+        Err(error) => (0, error.chars().take(1024).collect()),
+    };
+    ObjectRestoreReport {
+        application: parts.next().unwrap_or_default().to_owned(),
+        environment: parts.next().unwrap_or_default().to_owned(),
+        id: id.to_owned(),
+        error,
+        files,
     }
 }
 
@@ -140,49 +120,6 @@ impl RestoreReports {
             .lock()
             .map_or_else(|_| Vec::new(), |mut queue| std::mem::take(&mut *queue))
     }
-}
-
-/// `opngw.runner.v1.ObjectBackupReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectBackupReport {
-    #[prost(string, tag = "1")]
-    pub application: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, tag = "3")]
-    pub request: String,
-    #[prost(string, tag = "4")]
-    pub backup: String,
-    #[prost(uint64, tag = "5")]
-    pub files: u64,
-    #[prost(uint64, tag = "6")]
-    pub bytes: u64,
-    #[prost(uint64, tag = "7")]
-    pub uploaded_bytes: u64,
-    #[prost(string, tag = "8")]
-    pub error: String,
-    #[prost(string, repeated, tag = "9")]
-    pub removed: Vec<String>,
-}
-
-/// `opngw.runner.v1.ObjectBackupsResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectBackupsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub due: Vec<ObjectBackupDue>,
-}
-
-/// `opngw.runner.v1.ObjectBackupDue`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ObjectBackupDue {
-    #[prost(string, tag = "1")]
-    pub tenant: String,
-    #[prost(string, tag = "2")]
-    pub application: String,
-    #[prost(string, tag = "3")]
-    pub environment: String,
-    #[prost(string, tag = "4")]
-    pub request: String,
 }
 
 /// A backup's manifest.
@@ -1132,7 +1069,7 @@ fn applied_restores(
                 && !queued.iter().any(|q| q.id == r.id)
                 && !pending(&local.join(subdir), r)
         })
-        .map(|(subdir, r)| ObjectRestoreReport::new(subdir, &r.id, Ok(0)))
+        .map(|(subdir, r)| restore_report(subdir, &r.id, Ok(0)))
         .collect()
 }
 

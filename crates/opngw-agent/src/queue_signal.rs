@@ -29,20 +29,7 @@ const GATHER: Duration = Duration::from_millis(10);
 const UNSUPPORTED_RETRY: Duration = Duration::from_mins(5);
 const QUEUE_SENT: &str = "/opngw.runner.v1.Runner/QueueSent";
 
-/// `opngw.runner.v1.QueueSentRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueueSentRequest {
-    #[prost(string, tag = "1")]
-    pub application: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, repeated, tag = "3")]
-    pub queues: Vec<String>,
-}
-
-/// `opngw.runner.v1.QueueSentResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct QueueSentResponse {}
+pub use opngw_proto::runner::{QueueSentRequest, QueueSentResponse};
 
 /// The proxy's shared directory, set once when it starts.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
