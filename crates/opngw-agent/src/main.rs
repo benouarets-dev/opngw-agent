@@ -337,6 +337,15 @@ struct ServiceArgs {
     /// no replicas.
     #[arg(long, env = "OPNGW_ADVERTISE_URL")]
     advertise_url: Option<String>,
+    /// Storage nodes: address of the replication API between storage nodes (plain HTTP on a
+    /// private address, signed calls; opngw ADR-0139); default: the listen address with port
+    /// 9001. Replication needs `--advertise-url` (the S3 URL other storage nodes forward to).
+    #[arg(long, env = "OPNGW_REPLICATION_LISTEN")]
+    replication_listen: Option<std::net::SocketAddr>,
+    /// Storage nodes: the URL other storage nodes reach the replication API at; default: the
+    /// host of `--advertise-url` with the replication port.
+    #[arg(long, env = "OPNGW_REPLICATION_ADVERTISE_URL")]
+    replication_advertise_url: Option<String>,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -860,12 +869,18 @@ async fn storage_command(options: ServiceArgs) -> Result<(), String> {
     init_logging(options.pretty);
     let (state_dir, data_dir, listen) = options.resolved("storage", 9000);
     enroll_if_needed(&options, &state_dir).await?;
+    let replication_listen = options
+        .replication_listen
+        .unwrap_or_else(|| std::net::SocketAddr::new(listen.ip(), 9001));
     storage::run(storage::Options {
         endpoint: options.endpoint,
         ca: options.ca,
         state_dir,
         data_dir,
         listen,
+        advertise: given(options.advertise_url),
+        replication_listen,
+        replication_advertise: given(options.replication_advertise_url),
     })
     .await
 }

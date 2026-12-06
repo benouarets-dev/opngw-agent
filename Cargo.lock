@@ -1505,7 +1505,7 @@ dependencies = [
  "opngw-core",
  "opngw-database",
  "opngw-proto",
- "opngw-storage 0.1.1",
+ "opngw-storage 0.2.0",
  "opngw-workerd",
  "prost",
  "rcgen",
@@ -1574,7 +1574,7 @@ dependencies = [
 [[package]]
 name = "opngw-proto"
 version = "0.1.14"
-source = "git+https://github.com/benouarets-dev/opngw?tag=v0.1.14#cee1d12fd811d3ddf0741a0c098a8ab70d7dd206"
+source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.1#47dd0db8b43bda7ac67c5a0a38276ab07cd7c12a"
 dependencies = [
  "prost",
  "prost-build",
@@ -1609,14 +1609,16 @@ dependencies = [
 
 [[package]]
 name = "opngw-storage"
-version = "0.1.1"
-source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.1.1#67bb1c1261c860e87a5397b3516ff82b0f9fc8c8"
+version = "0.2.0"
+source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.2.0-dev.1#fb6d69352ca0329cfccb4ac8893ef2c3f2a473e9"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "md-5",
  "ring",
  "serde",

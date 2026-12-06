@@ -4,14 +4,20 @@
 //! Data keys and secrets stay in memory: after a restart the node serves no request until the
 //! control plane has sent the state again. Stored objects are kept meanwhile; only a received
 //! state removes buckets.
+//!
+//! With `--advertise-url` the node replicates (opngw ADR-0139): it serves the replication API to
+//! the other storage nodes, reports its addresses and the health of its replicas every 10
+//! seconds, and applies the buckets' replica sets from the control plane.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use opngw_proto::storage::WatchRequest;
 use opngw_proto::storage::storage_client::StorageClient;
+use opngw_proto::storage::{BucketReport, ReplicaHealth, ReplicaReport, WatchRequest};
+use opngw_storage::replication::{Cluster, Peer, Placement, Replica};
 use opngw_storage::{AccessKey, Bucket, Storage};
 use tokio::sync::RwLock;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
@@ -20,6 +26,8 @@ use uuid::Uuid;
 use crate::run::{authorized, read_trimmed};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How often the node reports its addresses and replicas.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
 
 /// Settings of `opngw-agent storage`.
 #[derive(Debug)]
@@ -31,6 +39,28 @@ pub struct Options {
     pub data_dir: PathBuf,
     /// Where the S3 API listens (plain HTTP; the gateway terminates TLS).
     pub listen: SocketAddr,
+    /// The S3 URL other storage nodes forward to; without it the node does not replicate.
+    pub advertise: Option<String>,
+    /// Where the replication API listens.
+    pub replication_listen: SocketAddr,
+    /// The URL of the replication API for other storage nodes (default: the advertised host
+    /// with the replication port).
+    pub replication_advertise: Option<String>,
+}
+
+/// The replication URL: given, or the advertised S3 URL's host with the replication port.
+fn replication_url(advertise: &str, given: Option<&str>, port: u16) -> Result<String, String> {
+    if let Some(given) = given {
+        return Ok(given.trim_end_matches('/').to_owned());
+    }
+    let uri: tonic::codegen::http::Uri = advertise
+        .parse()
+        .map_err(|e| format!("invalid advertise URL {advertise}: {e}"))?;
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("advertise URL without host: {advertise}"))?;
+    Ok(format!("{scheme}://{host}:{port}"))
 }
 
 /// Runs until the process is stopped.
@@ -61,7 +91,42 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&token),
         options.state_dir.clone(),
     ));
-    tokio::spawn(watch_state(channel, token, Arc::clone(&storage)));
+    let replicating = match &options.advertise {
+        Some(advertise) => {
+            let s3_url = advertise.trim_end_matches('/').to_owned();
+            let replication = replication_url(
+                advertise,
+                options.replication_advertise.as_deref(),
+                options.replication_listen.port(),
+            )?;
+            let listener = tokio::net::TcpListener::bind(options.replication_listen)
+                .await
+                .map_err(|e| format!("{}: {e}", options.replication_listen))?;
+            tracing::info!(listen = %options.replication_listen, s3_url, replication, "replicating");
+            let router = opngw_storage::replication::router(Arc::clone(&storage));
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, router).await {
+                    tracing::error!(%error, "the replication API stopped");
+                }
+            });
+            tokio::spawn(Arc::clone(&storage).run_replication());
+            tokio::spawn(report(
+                channel.clone(),
+                Arc::clone(&token),
+                Arc::clone(&storage),
+                s3_url,
+                replication,
+            ));
+            true
+        }
+        None => false,
+    };
+    tokio::spawn(watch_state(
+        channel,
+        token,
+        Arc::clone(&storage),
+        replicating,
+    ));
     tokio::spawn(expire_uploads(Arc::clone(&storage)));
     axum::serve(listener, opngw_storage::s3::router(storage))
         .await
@@ -80,16 +145,109 @@ async fn expire_uploads(storage: Arc<Storage>) {
     }
 }
 
-/// Buckets, access keys and the quota of each tenant, as the engine takes them.
+/// Reports the node's addresses and the health of its replicas every 10 seconds.
+async fn report(
+    channel: Channel,
+    token: Arc<RwLock<String>>,
+    storage: Arc<Storage>,
+    s3_url: String,
+    replication_url: String,
+) {
+    loop {
+        let report = ReplicaReport {
+            s3_url: s3_url.clone(),
+            replication_url: replication_url.clone(),
+            software_version: crate::VERSION.to_owned(),
+            buckets: storage
+                .replication_health()
+                .into_iter()
+                .map(|h| BucketReport {
+                    bucket: h.bucket,
+                    epoch: h.epoch,
+                    primary: h.primary,
+                    active: h.active,
+                    replicas: h
+                        .replicas
+                        .into_iter()
+                        .map(|r| ReplicaHealth {
+                            node_id: r.node.to_string(),
+                            in_sync: r.in_sync,
+                            last_contact_ms: r.last_contact_ms,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let mut client = StorageClient::new(channel.clone());
+        match authorized(report, &token.read().await) {
+            Ok(request) => {
+                if let Err(status) = client.report(request).await {
+                    tracing::warn!(error = status.message(), "cannot report the replicas");
+                }
+            }
+            Err(error) => tracing::error!(error, "cannot authenticate"),
+        }
+        tokio::time::sleep(REPORT_EVERY).await;
+    }
+}
+
+/// Buckets, access keys, the quota of each tenant and the replication, as the engine takes
+/// them.
 type EngineState = (
     Vec<Bucket>,
     Vec<AccessKey>,
     std::collections::HashMap<Uuid, u64>,
+    Option<Cluster>,
+    HashMap<String, Placement>,
 );
 
 /// The engine's form of a received state.
 fn convert(state: opngw_proto::storage::StorageState) -> Result<EngineState, String> {
     let tenant = |text: &str| Uuid::parse_str(text).map_err(|_| format!("invalid tenant {text}"));
+    let node = |text: &str| Uuid::parse_str(text).map_err(|_| format!("invalid node id {text}"));
+    let mut placements = HashMap::new();
+    for bucket in &state.buckets {
+        if let Some(placement) = &bucket.placement {
+            placements.insert(
+                bucket.name.clone(),
+                Placement {
+                    epoch: placement.epoch,
+                    replicas: placement
+                        .replicas
+                        .iter()
+                        .map(|r| {
+                            Ok(Replica {
+                                node: node(&r.node_id)?,
+                                ready: r.ready,
+                            })
+                        })
+                        .collect::<Result<_, String>>()?,
+                },
+            );
+        }
+    }
+    let cluster = if state.peers.is_empty()
+        || state.replication_secret.is_empty()
+        || state.node_id.is_empty()
+    {
+        None
+    } else {
+        Some(Cluster {
+            node: node(&state.node_id)?,
+            secret: state.replication_secret.clone(),
+            peers: state
+                .peers
+                .iter()
+                .map(|p| {
+                    Ok(Peer {
+                        id: node(&p.id)?,
+                        s3: p.s3_url.clone(),
+                        replication: p.replication_url.clone(),
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+        })
+    };
     let buckets = state
         .buckets
         .into_iter()
@@ -127,11 +285,16 @@ fn convert(state: opngw_proto::storage::StorageState) -> Result<EngineState, Str
         .into_iter()
         .map(|(id, bytes)| Ok((tenant(&id)?, bytes)))
         .collect::<Result<_, String>>()?;
-    Ok((buckets, keys, quotas))
+    Ok((buckets, keys, quotas, cluster, placements))
 }
 
 /// Keeps the Watch stream open and applies every received state.
-async fn watch_state(channel: Channel, token: Arc<RwLock<String>>, storage: Arc<Storage>) {
+async fn watch_state(
+    channel: Channel,
+    token: Arc<RwLock<String>>,
+    storage: Arc<Storage>,
+    replicating: bool,
+) {
     let mut backoff = Duration::from_secs(1);
     // Data keys are not kept across restarts, so every start asks for the full state.
     let mut known = 0;
@@ -158,10 +321,20 @@ async fn watch_state(channel: Channel, token: Arc<RwLock<String>>, storage: Arc<
                         Ok(Some(state)) => {
                             let version = state.version;
                             match convert(state) {
-                                Ok((buckets, keys, quotas)) => {
+                                Ok((buckets, keys, quotas, cluster, placements)) => {
                                     let counts = (buckets.len(), keys.len());
                                     storage.set_quotas(quotas);
-                                    match storage.sync(buckets, keys).await {
+                                    // Without replication here, every bucket is served alone.
+                                    let (cluster, placements) = if replicating {
+                                        (cluster, placements)
+                                    } else {
+                                        (None, HashMap::new())
+                                    };
+                                    let applied = match storage.sync(buckets, keys).await {
+                                        Ok(()) => storage.set_cluster(cluster, placements).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    match applied {
                                         Ok(()) => {
                                             known = version;
                                             tracing::info!(
@@ -210,6 +383,13 @@ mod tests {
             name: "media".into(),
             tenant: tenant.clone(),
             data_key: vec![7; 32],
+            placement: Some(opngw_proto::storage::Placement {
+                epoch: 2,
+                replicas: vec![opngw_proto::storage::PlacementReplica {
+                    node_id: Uuid::from_u128(5).to_string(),
+                    ready: true,
+                }],
+            }),
         };
         let key = |buckets: Vec<String>, all_buckets| WireKey {
             id: "OGWTEST".into(),
@@ -228,8 +408,17 @@ mod tests {
                 key(Vec::new(), false),
             ],
             quotas: std::collections::HashMap::from([(Uuid::nil().to_string(), 5)]),
+            node_id: Uuid::from_u128(5).to_string(),
+            peers: vec![opngw_proto::storage::StoragePeer {
+                id: Uuid::from_u128(5).to_string(),
+                s3_url: "http://10.0.0.5:9000".into(),
+                replication_url: "http://10.0.0.5:9001".into(),
+            }],
+            replication_secret: vec![1; 32],
         };
-        let (buckets, keys, quotas) = convert(state).unwrap();
+        let (buckets, keys, quotas, cluster, placements) = convert(state).unwrap();
+        assert_eq!(cluster.map(|c| c.node), Some(Uuid::from_u128(5)));
+        assert_eq!(placements["media"].epoch, 2);
         assert_eq!(quotas.get(&Uuid::nil()), Some(&5));
         assert_eq!(buckets[0].key, [7; 32]);
         assert_eq!(keys.len(), 2, "a restricted key without buckets is dropped");
@@ -244,7 +433,18 @@ mod tests {
             }],
             keys: Vec::new(),
             quotas: std::collections::HashMap::new(),
+            node_id: String::new(),
+            peers: Vec::new(),
+            replication_secret: Vec::new(),
         };
         assert!(convert(short).is_err());
+        assert_eq!(
+            replication_url("http://10.0.0.5:9000", None, 9001).unwrap(),
+            "http://10.0.0.5:9001"
+        );
+        assert_eq!(
+            replication_url("http://x:9000", Some("http://y:7000/"), 9001).unwrap(),
+            "http://y:7000"
+        );
     }
 }
