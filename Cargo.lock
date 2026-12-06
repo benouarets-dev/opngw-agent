@@ -1952,7 +1952,7 @@ dependencies = [
 [[package]]
 name = "opngw-proto"
 version = "0.1.14"
-source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.2#bfb104ae5035f3ba75d91dd1c63ff63f6433cadc"
+source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.3#ec2e1d7e762ca3d2bdd2ca56da598ec11e59164f"
 dependencies = [
  "prost",
  "prost-build",

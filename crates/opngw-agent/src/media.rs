@@ -1,7 +1,7 @@
 //! A media node (opngw ADR-0155): the SFU on one UDP socket, driven by the control plane over
 //! `opngw.media.v1.Media/Attach`. The node opens the stream, says hello with its public media
 //! address, answers every call by its id and reports its sessions and use every 10 s. The
-//! messages are declared here; the pinned opngw-proto predates them.
+//! messages come from opngw-proto; the call goes by path.
 
 pub mod record;
 pub mod sfu;
@@ -22,137 +22,10 @@ const CONNECT: &str = "/opngw.media.v1.Media/Attach";
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// `opngw.media.v1.MediaUp`: what the node sends.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MediaUp {
-    #[prost(message, optional, tag = "1")]
-    pub hello: Option<Hello>,
-    #[prost(message, optional, tag = "2")]
-    pub answer: Option<CallAnswer>,
-    #[prost(message, optional, tag = "3")]
-    pub report: Option<MediaReport>,
-    #[prost(message, optional, tag = "4")]
-    pub chunk: Option<RecordingChunk>,
-}
-
-/// `opngw.media.v1.RecordingChunk`: recorded bytes of one track (ADR-0155 §4).
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct RecordingChunk {
-    #[prost(string, tag = "1")]
-    pub recording: String,
-    #[prost(string, tag = "2")]
-    pub track: String,
-    /// `ogg`, `ivf` or `h264`.
-    #[prost(string, tag = "3")]
-    pub extension: String,
-    #[prost(bytes = "vec", tag = "4")]
-    pub data: Vec<u8>,
-    #[prost(bool, tag = "5")]
-    pub last: bool,
-}
-
-/// `opngw.media.v1.Hello`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct Hello {
-    /// `ip:port` clients reach the SFU at.
-    #[prost(string, tag = "1")]
-    pub public_address: String,
-    #[prost(string, tag = "2")]
-    pub software_version: String,
-}
-
-/// `opngw.media.v1.CallAnswer`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct CallAnswer {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(uint32, tag = "2")]
-    pub status: u32,
-    /// JSON.
-    #[prost(string, tag = "3")]
-    pub body: String,
-}
-
-/// `opngw.media.v1.MediaReport`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MediaReport {
-    #[prost(message, repeated, tag = "1")]
-    pub sessions: Vec<SessionReport>,
-    #[prost(message, repeated, tag = "2")]
-    pub usage: Vec<MediaUsage>,
-}
-
-/// `opngw.media.v1.SessionReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct SessionReport {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub app: String,
-    #[prost(string, tag = "3")]
-    pub tenant: String,
-    #[prost(int64, tag = "4")]
-    pub created_ms: i64,
-    #[prost(message, repeated, tag = "5")]
-    pub tracks: Vec<TrackReport>,
-}
-
-/// `opngw.media.v1.TrackReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct TrackReport {
-    #[prost(string, tag = "1")]
-    pub location: String,
-    #[prost(string, tag = "2")]
-    pub mid: String,
-    #[prost(string, tag = "3")]
-    pub track_name: String,
-}
-
-/// `opngw.media.v1.MediaUsage`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct MediaUsage {
-    #[prost(string, tag = "1")]
-    pub app: String,
-    #[prost(string, tag = "2")]
-    pub tenant: String,
-    #[prost(string, tag = "3")]
-    pub day: String,
-    #[prost(uint64, tag = "4")]
-    pub sessions: u64,
-    #[prost(uint64, tag = "5")]
-    pub bytes_in: u64,
-    #[prost(uint64, tag = "6")]
-    pub bytes_out: u64,
-    #[prost(uint64, tag = "7")]
-    pub track_seconds: u64,
-}
-
-/// `opngw.media.v1.MediaDown`: what the control plane sends.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MediaDown {
-    #[prost(message, optional, tag = "1")]
-    pub call: Option<Call>,
-}
-
-/// `opngw.media.v1.Call`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct Call {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub app: String,
-    #[prost(string, tag = "3")]
-    pub tenant: String,
-    /// `sessions/new`, `tracks/new`, `renegotiate`, `tracks/close`, `tracks/update`, `get`,
-    /// `close`, `datachannels/new`.
-    #[prost(string, tag = "4")]
-    pub op: String,
-    #[prost(string, tag = "5")]
-    pub session: String,
-    /// JSON.
-    #[prost(string, tag = "6")]
-    pub body: String,
-}
+pub use opngw_proto::media::{
+    Call, CallAnswer, Hello, MediaDown, MediaReport, MediaUp, MediaUsage, RecordingChunk,
+    SessionReport, TrackReport,
+};
 
 #[derive(Debug)]
 pub struct Options {
