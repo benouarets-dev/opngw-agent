@@ -11,7 +11,8 @@ export * from __MAIN__;
 // What the runner found in the bundle's /opngw (opngw ADR-0122 §5): `assets` (binding,
 // run_worker_first, worker), `d1` (migrations per binding) and `workflow` (the exported
 // WorkflowEntrypoint class of a workflow component); and what the translation asked for:
-// `images`, `version` (version metadata), `ratelimits`, `secrets_store` and `analytics`.
+// `images`, `version` (version metadata), `ratelimits`, `secrets_store`, `analytics` and
+// `dispatch` (dispatch namespaces, opngw ADR-0135 §2).
 const OPNGW = __OPNGW__;
 
 const encoder = new TextEncoder();
@@ -215,13 +216,227 @@ function analyticsEngine(db, dataset, ctx) {
   };
 }
 
+// Dispatch namespaces (Workers for Platforms, opngw ADR-0135 §2): `env.<binding>.get(name, args,
+// options)` gives a stub of the user Worker `name` of the namespace. Its upload (the control
+// plane's dispatch API) is in the namespace's hidden KV binding: `scripts/<name>` the head
+// (etag, main module, compatibility, the parts of its code), `code/<name>/<etag>/<i>` the code
+// as JSON text (`{modules: [{name, type, content}], vars}`). The isolate's own loader runs it
+// under `<namespace>/<name>@<etag>`, so an upload is picked up at once and two namespaces never
+// share a Worker. User Workers get only their variables; every subrequest goes through this
+// isolate's `OpngwDispatchOutbound` (their `globalOutbound`), which counts it against the call's
+// `limits.subRequests` and hands it to the namespace's outbound Worker, else fetches it with this
+// isolate's outbound (public addresses only).
+const DISPATCH_CALL = "x-opngw-dispatch-call";
+const OUTBOUND_URL = "x-opngw-outbound-url";
+const OUTBOUND_PARAMS = "x-opngw-outbound-params";
+const DISPATCH_GRACE_MS = 30_000;
+// Calls in flight (and for 30 s after they returned, for their waitUntil work): id → state.
+const DISPATCH_CALLS = new Map();
+// The user Worker's main module is wrapped: the prelude, evaluated before the Worker's own
+// modules, gives every fetch() the call's id (AsyncLocalStorage); the wrapper runs each call
+// in it and serves RPC methods with the id as their first argument.
+const DISPATCH_PRELUDE = `import { AsyncLocalStorage } from "node:async_hooks";
+const call = new AsyncLocalStorage();
+Object.defineProperty(globalThis, Symbol.for("opngw.dispatch"), { value: call });
+const original = globalThis.fetch;
+globalThis.fetch = function fetch(input, init) {
+  const request = new Request(input, init);
+  const id = call.getStore();
+  if (id) request.headers.set(${JSON.stringify(DISPATCH_CALL)}, id);
+  return original(request);
+};`;
+function dispatchWrapper(main) {
+  return `import "./__opngw_prelude.js";
+import * as user from ${JSON.stringify(`./${main}`)};
+import { WorkerEntrypoint } from "cloudflare:workers";
+const call = globalThis[Symbol.for("opngw.dispatch")];
+export default class extends WorkerEntrypoint {
+  #target() {
+    const target = user.default;
+    if (typeof target === "function") return new target(this.ctx, this.env);
+    return target;
+  }
+  fetch(request) {
+    const id = request.headers.get(${JSON.stringify(DISPATCH_CALL)});
+    const headers = new Headers(request.headers);
+    headers.delete(${JSON.stringify(DISPATCH_CALL)});
+    const forwarded = new Request(request, { headers });
+    const target = this.#target();
+    if (typeof target?.fetch !== "function") throw new Error("the Worker has no fetch handler");
+    const fetch = typeof user.default === "function" ? () => target.fetch(forwarded) : () => target.fetch(forwarded, this.env, this.ctx);
+    return call.run(id, fetch);
+  }
+  async __opngwRpc(id, method, args) {
+    const target = this.#target();
+    if (typeof user.default !== "function" || typeof target?.[method] !== "function") {
+      throw new TypeError(\`The RPC receiver does not implement the method "\${method}".\`);
+    }
+    return call.run(id, () => target[method](...args));
+  }
+}`;
+}
+const DISPATCH_RESERVED = new Set(["fetch", "connect", "then", "constructor", "scheduled", "queue", "email", "tail", "trace"]);
+const DISPATCH_PREFIX = "__opngw";
+function dispatchModule(module) {
+  const content = String(module.content ?? "");
+  switch (module.type) {
+    case "esm":
+      return { js: content };
+    case "cjs":
+      return { cjs: content };
+    case "text":
+      return { text: content };
+    case "json":
+      return { json: JSON.parse(content) };
+    case "data":
+      return { data: decode(content).buffer };
+    case "wasm":
+      return { wasm: decode(content).buffer };
+    default:
+      throw new TypeError(`unknown module type ${module.type}`);
+  }
+}
+function dispatchNamespace(config, env) {
+  const kv = env[config.kv];
+  const loader = env.OPNGW_DISPATCH_LOADER;
+  const outbound = env.OPNGW_DISPATCH_OUTBOUND;
+  const declared = Array.isArray(config.parameters) ? config.parameters : [];
+  const load = async (name) => {
+    const head = await kv.get(`scripts/${name}`, "json");
+    if (!head || typeof head.etag !== "string") throw new Error("Worker not found.");
+    return loader.get(`${config.namespace}/${name}@${head.etag}`, async () => {
+      const parts = await Promise.all(
+        Array.from({ length: Number(head.parts ?? 0) }, (_, i) => kv.get(`code/${name}/${head.etag}/${i}`, "text")),
+      );
+      if (parts.some((p) => p === null)) throw new Error("Worker not found.");
+      const code = JSON.parse(parts.join(""));
+      const modules = {
+        "__opngw_main.js": { js: dispatchWrapper(head.main_module) },
+        "__opngw_prelude.js": { js: DISPATCH_PRELUDE },
+      };
+      for (const module of code.modules ?? []) {
+        if (String(module.name).startsWith(DISPATCH_PREFIX)) continue;
+        modules[module.name] = dispatchModule(module);
+      }
+      const flags = Array.isArray(head.compatibility_flags) ? [...head.compatibility_flags] : [];
+      if (!flags.includes("nodejs_compat") && !flags.includes("nodejs_als")) flags.push("nodejs_als");
+      return {
+        compatibilityDate: head.compatibility_date,
+        compatibilityFlags: flags,
+        mainModule: "__opngw_main.js",
+        modules,
+        env: code.vars && typeof code.vars === "object" ? code.vars : {},
+        globalOutbound: outbound,
+      };
+    });
+  };
+  // One call of a user Worker: its id, limits and outbound parameters until it returned.
+  const call = async (name, options, run) => {
+    const now = Date.now();
+    for (const [id, c] of DISPATCH_CALLS) if (c.ended && now - c.ended > DISPATCH_GRACE_MS) DISPATCH_CALLS.delete(id);
+    const worker = await load(String(name));
+    const limit = Number(options?.limits?.subRequests);
+    const params = {};
+    for (const key of declared) {
+      if (options?.outbound && Object.hasOwn(options.outbound, key)) params[key] = options.outbound[key];
+    }
+    const id = crypto.randomUUID();
+    DISPATCH_CALLS.set(id, {
+      count: 0,
+      limit: Number.isFinite(limit) && limit >= 0 ? limit : null,
+      outbound: config.outbound ?? null,
+      params,
+      ended: 0,
+    });
+    try {
+      return await run(worker.getEntrypoint(), id);
+    } finally {
+      const c = DISPATCH_CALLS.get(id);
+      if (c) c.ended = Date.now();
+    }
+  };
+  return Object.freeze({
+    get(name, args = {}, options = {}) {
+      if (typeof name !== "string" || name === "") throw new TypeError("get() needs the name of a Worker");
+      const fetch = (input, init) =>
+        call(name, options, (entrypoint, id) => {
+          const request = new Request(input, init);
+          request.headers.set(DISPATCH_CALL, id);
+          return entrypoint.fetch(request);
+        });
+      return new Proxy(
+        {},
+        {
+          get(_, property) {
+            if (property === "fetch") return fetch;
+            if (typeof property !== "string" || DISPATCH_RESERVED.has(property)) return undefined;
+            return (...rpcArgs) => call(name, options, (entrypoint, id) => entrypoint.__opngwRpc(id, property, rpcArgs));
+          },
+        },
+      );
+    },
+  });
+}
+// A request of a user Worker (its `globalOutbound`): counted against its call, then to the
+// namespace's outbound Worker (the original URL and the call's parameters as headers, which only
+// service calls carry) or out through this isolate's outbound.
+export const OpngwDispatchOutbound = {
+  async fetch(request, env) {
+    const id = request.headers.get(DISPATCH_CALL) ?? "";
+    const c = DISPATCH_CALLS.get(id);
+    if (!c || (c.ended && Date.now() - c.ended > DISPATCH_GRACE_MS)) {
+      throw new Error("a subrequest outside of a dispatched call");
+    }
+    c.count += 1;
+    if (c.limit !== null && c.count > c.limit) throw new Error("Too many subrequests.");
+    const headers = new Headers(request.headers);
+    headers.delete(DISPATCH_CALL);
+    for (const name of [...headers.keys()]) if (name.startsWith("x-opngw-")) headers.delete(name);
+    if (c.outbound) {
+      headers.set(OUTBOUND_URL, request.url);
+      headers.set(OUTBOUND_PARAMS, btoa(String.fromCharCode(...encoder.encode(JSON.stringify(c.params)))));
+      return env[c.outbound].fetch(new Request(request, { headers }));
+    }
+    return fetch(new Request(request, { headers }));
+  },
+};
+// The other side: an outbound Worker gets the user Worker's request with its URL and the
+// parameters in its env (variables of the same name win).
+function outboundCall(request, env) {
+  const url = request.headers.get(OUTBOUND_URL);
+  let params = {};
+  try {
+    params = JSON.parse(new TextDecoder().decode(decode(request.headers.get(OUTBOUND_PARAMS) ?? "")) || "{}");
+  } catch {
+    params = {};
+  }
+  const headers = new Headers(request.headers);
+  headers.delete(OUTBOUND_URL);
+  headers.delete(OUTBOUND_PARAMS);
+  headers.delete("x-opngw-caller");
+  const added = {};
+  for (const [k, v] of Object.entries(params && typeof params === "object" ? params : {})) {
+    if (!(k in env)) added[k] = v;
+  }
+  return {
+    request: new Request(url, {
+      method: request.method,
+      headers,
+      body: request.method === "GET" || request.method === "HEAD" ? null : request.body,
+      redirect: "manual",
+    }),
+    env: Object.assign(Object.create(Object.getPrototypeOf(env)), env, added),
+  };
+}
+
 // The Worker's env with what the runtime adds (opngw ADR-0122 §9): Images, version metadata,
-// rate limiters, Secrets Store secrets and Analytics Engine datasets; the SQLite bindings
-// behind the datasets stay out of it.
+// rate limiters, Secrets Store secrets, Analytics Engine datasets and dispatch namespaces; the
+// SQLite bindings behind the datasets and the KV, service and loader bindings behind the
+// namespaces stay out of it.
 const BASE = new WeakMap();
 function withRuntime(env, ctx) {
   if (!env || typeof env !== "object") return env;
-  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics);
+  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch);
   if (!extra) return env;
   let base = BASE.get(env);
   if (!base) {
@@ -236,8 +451,17 @@ function withRuntime(env, ctx) {
       const value = env[name];
       if (typeof value === "string") added[name] = Object.freeze({ get: async () => value });
     }
+    for (const [name, config] of Object.entries(OPNGW.dispatch ?? {})) added[name] = dispatchNamespace(config, env);
     base = Object.assign(Object.create(Object.getPrototypeOf(env)), env, added);
     for (const config of Object.values(OPNGW.analytics ?? {})) delete base[config.database];
+    for (const config of Object.values(OPNGW.dispatch ?? {})) {
+      delete base[config.kv];
+      if (config.outbound) delete base[config.outbound];
+    }
+    if (OPNGW.dispatch) {
+      delete base.OPNGW_DISPATCH_LOADER;
+      delete base.OPNGW_DISPATCH_OUTBOUND;
+    }
     BASE.set(env, base);
   }
   if (!OPNGW.analytics) return base;
@@ -684,6 +908,9 @@ export default {
     if (request.headers.has("x-opngw-caller")) {
       const answer = await serviceCall(request, env, ctx);
       if (answer) return answer;
+    }
+    if (request.headers.has("x-opngw-caller") && request.headers.has(OUTBOUND_URL)) {
+      ({ request, env } = outboundCall(request, env));
     }
     const token = env.OPNGW_INVOCATION_TOKEN;
     if (typeof token === "string" && token !== "") {

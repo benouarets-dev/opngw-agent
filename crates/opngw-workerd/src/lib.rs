@@ -105,6 +105,39 @@ pub struct Runtime {
     /// `OPNGW_WORKER_LOADERS`: Worker Loader bindings (Wrangler's `worker_loaders`, opngw
     /// ADR-0135 §1), each with its own cache of loaded Workers.
     pub loaders: Vec<String>,
+    /// `OPNGW_DISPATCH`: dispatch namespaces (Wrangler's `dispatch_namespaces`, opngw ADR-0135
+    /// §2), `{"<binding>": {"kv", "namespace", "outbound"?, "parameters"?}}`: the hidden KV
+    /// binding that holds the namespace's user Workers, the hidden service binding of its
+    /// outbound Worker and the parameters that Worker gets.
+    pub dispatch: Option<Value>,
+}
+
+/// The Worker Loader of an isolate with dispatch namespaces (opngw ADR-0135 §2); not in `env`.
+pub const DISPATCH_LOADER: &str = "OPNGW_DISPATCH_LOADER";
+/// The isolate's binding of its own outbound entrypoint, the `globalOutbound` of the user
+/// Workers it loads (opngw ADR-0135 §2); not in `env`.
+pub const DISPATCH_OUTBOUND: &str = "OPNGW_DISPATCH_OUTBOUND";
+/// The entry module's export that counts and forwards user Workers' subrequests.
+const DISPATCH_ENTRYPOINT: &str = "OpngwDispatchOutbound";
+
+/// Whether `value` is a valid `OPNGW_DISPATCH`.
+fn dispatch_config(value: &Value) -> bool {
+    value.as_object().is_some_and(|m| {
+        !m.is_empty()
+            && m.iter().all(|(binding, d)| {
+                variable(binding)
+                    && d.get("kv").and_then(Value::as_str).is_some_and(variable)
+                    && d.get("namespace")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| !n.is_empty() && n.len() <= 64)
+                    && d.get("outbound")
+                        .is_none_or(|o| o.as_str().is_some_and(variable))
+                    && d.get("parameters").is_none_or(|p| {
+                        p.as_array()
+                            .is_some_and(|a| a.iter().all(|n| n.as_str().is_some_and(variable)))
+                    })
+            })
+    })
 }
 
 impl Runtime {
@@ -160,6 +193,10 @@ impl Runtime {
                 .collect(),
             tails: names(env.get("OPNGW_TAIL_CONSUMERS")),
             loaders: names(env.get("OPNGW_WORKER_LOADERS")),
+            dispatch: env
+                .get("OPNGW_DISPATCH")
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(dispatch_config),
             script: env
                 .get("OPNGW_SCRIPT_NAME")
                 .filter(|n| !n.is_empty() && n.len() <= 128)
@@ -220,6 +257,7 @@ impl Runtime {
             "ratelimits": self.ratelimits,
             "secrets_store": self.secrets_store,
             "analytics": self.analytics,
+            "dispatch": self.dispatch,
         })
         .to_string()
     }
@@ -650,10 +688,13 @@ pub struct Host {
 
 impl Host {
     /// Whether workerd has to run with `--experimental`: workerd 1.20261113.1 gates Worker Loader
-    /// bindings behind it (opngw ADR-0135 §1). Other hosts run without.
+    /// bindings behind it (opngw ADR-0135 §1), which dispatch namespaces use too (§2). Other
+    /// hosts run without.
     #[must_use]
     pub fn experimental(&self) -> bool {
-        self.workers.iter().any(|w| !w.runtime.loaders.is_empty())
+        self.workers
+            .iter()
+            .any(|w| !w.runtime.loaders.is_empty() || w.runtime.dispatch.is_some())
     }
 }
 
@@ -987,6 +1028,20 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
         if !worker.bindings.contains_key(loader) && !worker.text.contains_key(loader) {
             bindings.push(format!("(name = {}, workerLoader = ())", quote(loader)));
         }
+    }
+    // Dispatch namespaces (opngw ADR-0135 §2): a loader of their own and the isolate's outbound
+    // entrypoint, a real service stub the loaded user Workers get as `globalOutbound`.
+    if worker.runtime.dispatch.is_some() {
+        bindings.push(format!(
+            "(name = {}, workerLoader = ())",
+            quote(DISPATCH_LOADER)
+        ));
+        bindings.push(format!(
+            "(name = {}, service = (name = {}, entrypoint = {}))",
+            quote(DISPATCH_OUTBOUND),
+            quote(&worker.name),
+            quote(DISPATCH_ENTRYPOINT)
+        ));
     }
     for object in &worker.objects {
         bindings.push(format!(

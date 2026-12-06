@@ -2127,3 +2127,337 @@ async fn workerd_keeps_moved_objects_under_their_unique_key() {
     assert_eq!(run("new-app", "Room", Some(&old_objects)).await, "3 4");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dispatch_namespaces_get_their_loader_and_outbound_entrypoint() {
+    let mut w = worker(
+        "edge",
+        8080,
+        "app-prod",
+        &[("__dispatch_D", "kv\ndispatch-c")],
+    );
+    w.runtime = Runtime::from_env(&BTreeMap::from([(
+        "OPNGW_DISPATCH".to_owned(),
+        r#"{"D":{"kv":"__dispatch_D","namespace":"customers","parameters":["customer"]}}"#
+            .to_owned(),
+    )]));
+    assert!(w.runtime.dispatch.is_some());
+    let host = Host {
+        workers: vec![w.clone()],
+        objects: false,
+        heap_mib: None,
+    };
+    assert!(host.experimental());
+    let config = render(&host);
+    assert!(config.contains("(name = \"OPNGW_DISPATCH_LOADER\", workerLoader = ())"));
+    assert!(config.contains(
+        "(name = \"OPNGW_DISPATCH_OUTBOUND\", service = (name = \"edge\", entrypoint = \"OpngwDispatchOutbound\"))"
+    ));
+    // A malformed description gives no dispatch namespace (and no loader).
+    for bad in [
+        r#"{"D":{"namespace":"customers"}}"#,
+        r#"{"D":{"kv":"x y","namespace":"customers"}}"#,
+        r#"{"D":{"kv":"k","namespace":"c","parameters":[1]}}"#,
+        "{}",
+    ] {
+        let runtime = Runtime::from_env(&BTreeMap::from([(
+            "OPNGW_DISPATCH".to_owned(),
+            bad.to_owned(),
+        )]));
+        assert!(runtime.dispatch.is_none(), "{bad}");
+    }
+}
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): dispatch namespaces (opngw
+/// ADR-0135 §2). User Workers uploaded into the namespace's KV namespace run through
+/// `env.DISPATCHER.get(name)` (fetch and RPC), a new upload is picked up at once, an unknown name
+/// fails with Cloudflare's message, `limits.subRequests` is enforced, and every subrequest reaches
+/// the outbound Worker with its URL and the call's declared parameters in its env; the bindings
+/// behind the namespace stay out of the dispatch Worker's env.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_runs_dispatch_namespaces() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-dispatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, code) in [
+        (
+            "edge",
+            r#"export default {
+                async fetch(request, env) {
+                    const url = new URL(request.url);
+                    const name = url.pathname.slice(1);
+                    if (name === "env") return Response.json(Object.keys(env).sort());
+                    try {
+                        const worker = env.DISPATCHER.get(name, {}, {
+                            limits: { subRequests: Number(url.searchParams.get("limit") ?? 5) },
+                            outbound: { customer: name, undeclared: "x" },
+                        });
+                        if (url.searchParams.has("rpc")) return Response.json(await worker.add(2, 3));
+                        return await worker.fetch("https://user.example/" + name);
+                    } catch (error) {
+                        return new Response(error.message, { status: 500 });
+                    }
+                },
+            }"#,
+        ),
+        (
+            "egress",
+            r#"export default {
+                async fetch(request, env) {
+                    return Response.json({
+                        url: request.url,
+                        customer: env.customer ?? null,
+                        undeclared: env.undeclared ?? null,
+                        caller: request.headers.get("x-opngw-caller"),
+                    });
+                },
+            }"#,
+        ),
+    ] {
+        std::fs::create_dir_all(dir.join(format!("w/{name}"))).unwrap();
+        std::fs::write(dir.join(format!("w/{name}/index.js")), code).unwrap();
+    }
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
+    std::fs::write(dir.join(BINDINGS_FILE), BINDINGS_JS).unwrap();
+    // The namespace's KV values as the control plane's upload writes them.
+    let alpha = |version: u32| {
+        serde_json::json!({
+            "modules": [
+                { "name": "main.js", "type": "esm", "content": format!(
+                    "import {{ greeting }} from \"./lib/greet.js\";
+                    import data from \"./data.json\";
+                    export default {{ async fetch(request, env) {{
+                        const upstream = await (await fetch(\"https://api.example.com/x?y=1\")).json();
+                        return Response.json({{ version: {version}, greeting: greeting(env.WHO), data, url: request.url, upstream, env: Object.keys(env) }});
+                    }} }}") },
+                { "name": "lib/greet.js", "type": "esm", "content": "export const greeting = (who) => `hi ${who}`;" },
+                { "name": "data.json", "type": "json", "content": "{\"n\":1}" },
+            ],
+            "vars": { "WHO": "alice" },
+        })
+        .to_string()
+    };
+    let beta = serde_json::json!({
+        "modules": [{ "name": "beta.js", "type": "esm", "content":
+            "import { WorkerEntrypoint } from \"cloudflare:workers\";
+            export default class extends WorkerEntrypoint {
+                async add(a, b) { await fetch(\"https://api.example.com/add\"); return a + b + Number(this.env.BASE); }
+                fetch() { return new Response(\"beta\"); }
+            }" }],
+        "vars": { "BASE": 10 },
+    })
+    .to_string();
+    let head = |etag: &str, main: &str, parts: usize| {
+        serde_json::json!({ "etag": etag, "main_module": main, "compatibility_date": "2025-06-01", "compatibility_flags": [], "parts": parts })
+            .to_string()
+    };
+    let values = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+    {
+        let code = alpha(1);
+        let (first, second) = code.split_at(code.len() / 2);
+        let mut v = values.lock().unwrap();
+        v.insert("scripts/alpha".into(), head("e1", "main.js", 2));
+        v.insert("code/alpha/e1/0".into(), first.to_owned());
+        v.insert("code/alpha/e1/1".into(), second.to_owned());
+        v.insert("scripts/beta".into(), head("b1", "beta.js", 1));
+        v.insert("code/beta/b1/0".into(), beta);
+    }
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, edge_port, egress_port) = (free(), free(), free());
+    // The bindings proxy: KV reads from `values`, `/v1/service/egress/<path>` relayed to the
+    // egress Worker with x-opngw-caller, as the gateways do.
+    let socket = dir.join("app-prod.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let store = values.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let head = loop {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break String::from_utf8_lossy(&data[..at]).into_owned();
+                    }
+                };
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                if let Some(key) = path.strip_prefix("/v1/kv/dispatch-customers/values/") {
+                    let key = key
+                        .split('?')
+                        .next()
+                        .unwrap_or_default()
+                        .replace("%2F", "/");
+                    let value = store.lock().unwrap().get(&key).cloned();
+                    let answer = if let Some(v) = value {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}",
+                            v.len()
+                        )
+                    } else {
+                        let body = r#"{"error":{"code":"key_not_found","message":"no such key"}}"#;
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nx-opngw-error: key_not_found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    return;
+                }
+                let Some(target) = path.strip_prefix("/v1/service/egress") else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let headers: Vec<&str> = head
+                    .lines()
+                    .skip(1)
+                    .filter(|l| {
+                        let name = l.split(':').next().unwrap_or_default().to_ascii_lowercase();
+                        ![
+                            "host",
+                            "connection",
+                            "x-opngw-caller",
+                            "content-length",
+                            "transfer-encoding",
+                        ]
+                        .contains(&name.as_str())
+                    })
+                    .collect();
+                let mut egress = tokio::net::TcpStream::connect(("127.0.0.1", egress_port))
+                    .await
+                    .unwrap();
+                egress
+                    .write_all(
+                        format!(
+                            "GET {} HTTP/1.0\r\nhost: egress\r\nx-opngw-caller: app-1/production\r\n{}\r\ncontent-length: 0\r\n\r\n",
+                            if target.is_empty() { "/" } else { target },
+                            headers.join("\r\n")
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut answer = Vec::new();
+                egress.read_to_end(&mut answer).await.unwrap();
+                let _ = stream.write_all(&answer).await;
+            });
+        }
+    });
+    let mut edge = worker(
+        "edge",
+        edge_port,
+        "app-prod",
+        &[
+            ("__dispatch_DISPATCHER", "kv\ndispatch-customers"),
+            ("dispatch-outbound-egress", "service\negress"),
+        ],
+    );
+    edge.isolate.compatibility_flags.clear();
+    edge.runtime = Runtime::from_env(&BTreeMap::from([(
+        "OPNGW_DISPATCH".to_owned(),
+        r#"{"DISPATCHER":{"kv":"__dispatch_DISPATCHER","namespace":"customers","outbound":"dispatch-outbound-egress","parameters":["customer"]}}"#.to_owned(),
+    )]));
+    let mut egress = worker("egress", egress_port, "app-egress", &[]);
+    egress.isolate.compatibility_flags.clear();
+    let host = Host {
+        workers: vec![edge, egress],
+        objects: false,
+        heap_mib: None,
+    };
+    assert!(host.experimental());
+    let config = render(&host)
+        .replace("*:", "127.0.0.1:")
+        .replace(CONFIG_DIR, &dir.to_string_lossy());
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg("--experimental")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--external-addr=opngw-bindings-app-prod=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let get = |path: String| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", edge_port))
+            .await
+            .ok()?;
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nhost: edge\r\n\r\n").as_bytes())
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
+    };
+    let mut body = None;
+    for _ in 0..100 {
+        body = get("/env".into()).await;
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(body.as_deref(), Some(r#"["DISPATCHER","NAME"]"#));
+    let answer: serde_json::Value =
+        serde_json::from_str(&get("/alpha".into()).await.unwrap()).unwrap();
+    assert_eq!(answer["version"], 1, "{answer}");
+    assert_eq!(answer["greeting"], "hi alice");
+    assert_eq!(answer["data"], serde_json::json!({ "n": 1 }));
+    assert_eq!(answer["url"], "https://user.example/alpha");
+    assert_eq!(answer["env"], serde_json::json!(["WHO"]));
+    assert_eq!(
+        answer["upstream"],
+        serde_json::json!({
+            "url": "https://api.example.com/x?y=1",
+            "customer": "alpha",
+            "undeclared": null,
+            "caller": null,
+        })
+    );
+    // A new upload (a new etag) is picked up at once.
+    {
+        let mut v = values.lock().unwrap();
+        v.insert("scripts/alpha".into(), head("e2", "main.js", 1));
+        v.insert("code/alpha/e2/0".into(), alpha(2));
+    }
+    let answer: serde_json::Value =
+        serde_json::from_str(&get("/alpha".into()).await.unwrap()).unwrap();
+    assert_eq!(answer["version"], 2, "{answer}");
+    assert_eq!(
+        get("/alpha?limit=0".into()).await.as_deref(),
+        Some("Too many subrequests.")
+    );
+    assert_eq!(get("/beta?rpc".into()).await.as_deref(), Some("15"));
+    assert_eq!(
+        get("/beta?rpc&limit=0".into()).await.as_deref(),
+        Some("Too many subrequests.")
+    );
+    assert_eq!(
+        get("/nobody".into()).await.as_deref(),
+        Some("Worker not found.")
+    );
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
