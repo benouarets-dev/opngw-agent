@@ -5,7 +5,7 @@ use hickory_proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use super::*;
-use crate::internal_dns::{NetworkView, ResolverFile, ZoneRecord};
+use crate::internal_dns::{NetworkView, ResolverFile, SharedNetwork, ZoneRecord};
 
 fn network(name: &str, tenant: &str, app: &str, env: &str, third: u8) -> NetworkView {
     let mut names = BTreeMap::new();
@@ -45,6 +45,18 @@ fn file() -> ResolverFile {
             network("opngw-a1-production", "t1", "shop", "production", 1),
             network("opngw-a1-staging", "t1", "shop", "staging", 2),
             network("opngw-b1-production", "t2", "blog", "production", 3),
+        ],
+        shared: vec![
+            SharedNetwork {
+                network: "opngw-isolates".into(),
+                subnet: "172.20.0.0/16".into(),
+                address: None,
+            },
+            SharedNetwork {
+                network: "opngw-build".into(),
+                subnet: "10.234.255.0/24".into(),
+                address: Some(Ipv4Addr::new(10, 234, 255, 254)),
+            },
         ],
     }
 }
@@ -280,5 +292,78 @@ async fn queries_from_outside_the_network_are_dropped() {
     assert_eq!(
         Message::from_vec(&reply).unwrap().metadata.response_code,
         ResponseCode::ServFail
+    );
+}
+
+#[test]
+fn the_shared_view_has_the_services_only() {
+    let shared = View::Shared;
+    assert_eq!(
+        addresses(&ask(&shared, "smtp.opngw.", RecordType::A)),
+        ["10.0.0.2"]
+    );
+    for name in [
+        "runner-1.node.opngw.",
+        "web.production.shop.internal.",
+        "web.shop.internal.",
+    ] {
+        assert_eq!(
+            ask(&shared, name, RecordType::A).metadata.response_code,
+            ResponseCode::NXDomain,
+            "{name}"
+        );
+    }
+    let public = query("example.com.", RecordType::A, false);
+    assert_eq!(
+        answer(&file(), &shared, &public, false),
+        Some(Outcome::Forward)
+    );
+}
+
+#[test]
+fn the_shared_view_admits_the_shared_subnets_only() {
+    let file = file();
+    let shared = View::Shared;
+    assert!(admitted(&file, &shared, "172.20.3.4".parse().unwrap()));
+    assert!(admitted(&file, &shared, "10.234.255.7".parse().unwrap()));
+    // An environment network and anything else are not shared.
+    assert!(!admitted(&file, &shared, "10.234.1.7".parse().unwrap()));
+    assert!(!admitted(&file, &shared, "192.168.1.9".parse().unwrap()));
+    // Environment listeners keep their own subnet.
+    assert!(admitted(&file, &shop(), "10.234.1.7".parse().unwrap()));
+    assert!(!admitted(&file, &shop(), "172.20.3.4".parse().unwrap()));
+}
+
+/// A fake upstream that answers over TCP only (its UDP port drops every query).
+async fn tcp_only_upstream() -> (SocketAddr, UdpSocket) {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = udp.local_addr().unwrap();
+    let tcp = TcpListener::bind(address).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await.unwrap();
+            let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            stream.read_exact(&mut reply).await.unwrap();
+            reply[2] |= 0x80;
+            stream.write_all(&len).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+        }
+    });
+    // Kept open and never read: UDP queries time out instead of being refused.
+    (address, udp)
+}
+
+#[tokio::test]
+async fn udp_falls_back_to_tcp() {
+    let (up, _silent) = tcp_only_upstream().await;
+    let query = query("example.com.", RecordType::A, false);
+    let reply = forward(&[up], &query, false).await.unwrap();
+    assert_eq!(reply[..2], query[..2]);
+    let message = Message::from_vec(&reply).unwrap();
+    assert_eq!(
+        message.metadata.message_type,
+        hickory_proto::op::MessageType::Response
     );
 }

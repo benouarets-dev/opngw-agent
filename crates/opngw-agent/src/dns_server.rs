@@ -3,7 +3,9 @@
 //!
 //! It listens on its address in each environment network separately (UDP and TCP, port 53); the
 //! listener picks the tenant view and the peer must be in that network's subnet. An optional
-//! platform listener has the platform view (node names). Nothing else is bound.
+//! platform listener has the platform view (node names). An optional shared listener, and the
+//! resolver's address in the shared networks the runner attaches it to, have the shared view
+//! (ADR-0118 addendum 2026-12-06) for peers in the file's shared subnets. Nothing else is bound.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -22,8 +24,12 @@ use tokio::task::JoinHandle;
 
 use crate::internal_dns::{NetworkView, ResolverFile, in_subnet};
 
-/// How long one upstream gets.
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// Port of the shared listener inside the resolver container; compose publishes it on the
+/// runner's publish address as port 53.
+pub const SHARED_PORT: u16 = 5353;
+
+/// How long one upstream gets, per transport (UDP first, then TCP).
+const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How often the file is checked for changes.
 const RELOAD: Duration = Duration::from_secs(1);
 /// An idle TCP connection is closed after this.
@@ -37,6 +43,7 @@ const EDNS_PAYLOAD: u16 = 1232;
 pub struct Options {
     pub file: PathBuf,
     pub platform_listen: Option<SocketAddr>,
+    pub shared_listen: Option<SocketAddr>,
 }
 
 /// Which names a listener answers.
@@ -46,6 +53,9 @@ pub enum View {
     Network(String),
     /// Node names and the services.
     Platform,
+    /// The services only, for workloads outside environment networks (isolate hosts, container
+    /// jobs, build steps, the browsers' egress): no `.internal` names, no node names.
+    Shared,
 }
 
 /// What to do with a query.
@@ -70,7 +80,11 @@ type Shared = Arc<RwLock<Arc<State>>>;
 ///
 /// Returns an error when the platform listener cannot be bound.
 pub async fn run(options: Options) -> Result<(), String> {
-    let state: Shared = Arc::new(RwLock::new(Arc::new(State::default())));
+    // Until the runner's file is there, every name goes to the container's own resolver.
+    let state: Shared = Arc::new(RwLock::new(Arc::new(State {
+        file: ResolverFile::default(),
+        upstreams: system_upstreams(),
+    })));
     let limit = Arc::new(Semaphore::new(MAX_INFLIGHT));
     let mut listeners: HashMap<IpAddr, Vec<JoinHandle<()>>> = HashMap::new();
     if let Some(address) = options.platform_listen {
@@ -78,6 +92,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         let tasks = listen(address, View::Platform, &state, &limit).await?;
         tracing::info!(%address, "platform view listening");
         listeners.insert(IpAddr::from([0, 0, 0, 0]), tasks);
+    }
+    let mut fixed = Vec::new();
+    if let Some(address) = options.shared_listen {
+        // Kept for the life of the process.
+        fixed = listen(address, View::Shared, &state, &limit).await?;
+        tracing::info!(%address, "shared view listening");
     }
     let mut loaded: Option<SystemTime> = None;
     loop {
@@ -107,12 +127,17 @@ pub async fn run(options: Options) -> Result<(), String> {
         let current = state
             .read()
             .map_or_else(|_| Arc::default(), |s| Arc::clone(&s));
-        let wanted: HashMap<IpAddr, String> = current
+        let mut wanted: HashMap<IpAddr, View> = current
             .file
             .networks
             .iter()
-            .map(|n| (IpAddr::V4(n.address), n.network.clone()))
+            .map(|n| (IpAddr::V4(n.address), View::Network(n.network.clone())))
             .collect();
+        for shared in &current.file.shared {
+            if let Some(address) = shared.address {
+                wanted.insert(IpAddr::V4(address), View::Shared);
+            }
+        }
         listeners.retain(|address, tasks| {
             let keep = wanted.contains_key(address) || address.is_unspecified();
             if !keep {
@@ -121,19 +146,21 @@ pub async fn run(options: Options) -> Result<(), String> {
             }
             keep
         });
-        for (address, network) in &wanted {
+        for (address, view) in &wanted {
             if listeners.contains_key(address) {
                 continue;
             }
             // The address appears once the runner has attached this container to the network.
             let socket = SocketAddr::new(*address, 53);
-            if let Ok(tasks) = listen(socket, View::Network(network.clone()), &state, &limit).await
-            {
-                tracing::info!(%socket, network, "listening");
+            if let Ok(tasks) = listen(socket, view.clone(), &state, &limit).await {
+                tracing::info!(%socket, ?view, "listening");
                 listeners.insert(*address, tasks);
             }
         }
         tokio::time::sleep(RELOAD).await;
+        if fixed.iter().any(JoinHandle::is_finished) {
+            return Err("the shared listener stopped".into());
+        }
     }
 }
 
@@ -241,16 +268,8 @@ async fn handle(
     tcp: bool,
 ) -> Option<Vec<u8>> {
     let state = state.read().ok().map(|s| Arc::clone(&s))?;
-    if let View::Network(network) = view {
-        let inside = state
-            .file
-            .networks
-            .iter()
-            .find(|n| &n.network == network)
-            .is_some_and(|n| in_subnet(peer.ip(), &n.subnet));
-        if !inside {
-            return None;
-        }
+    if !admitted(&state.file, view, peer.ip()) {
+        return None;
     }
     match answer(&state.file, view, query, tcp)? {
         Outcome::Reply(reply) => Some(reply),
@@ -258,6 +277,21 @@ async fn handle(
             Some(reply) => Some(reply),
             None => failure(query, ResponseCode::ServFail),
         },
+    }
+}
+
+/// Whether `peer` may ask a listener with `view`: from inside the environment network, from one
+/// of the shared subnets; the platform listener is bound where only the platform reaches it.
+#[must_use]
+pub fn admitted(file: &ResolverFile, view: &View, peer: IpAddr) -> bool {
+    match view {
+        View::Network(network) => file
+            .networks
+            .iter()
+            .find(|n| &n.network == network)
+            .is_some_and(|n| in_subnet(peer, &n.subnet)),
+        View::Shared => file.shared.iter().any(|n| in_subnet(peer, &n.subnet)),
+        View::Platform => true,
     }
 }
 
@@ -299,7 +333,7 @@ pub fn answer(file: &ResolverFile, view: &View, query: &[u8], tcp: bool) -> Opti
     let (apex, ttl, found) = if name == "internal" || name.ends_with(".internal") {
         let network = match view {
             View::Network(network) => file.networks.iter().find(|n| &n.network == network),
-            View::Platform => None,
+            View::Platform | View::Shared => None,
         };
         let rest = name.strip_suffix("internal").unwrap_or_default();
         let found = match network {
@@ -440,29 +474,33 @@ fn platform(file: &ResolverFile, view: &View, name: &str) -> Option<Vec<IpAddr>>
 }
 
 /// Forwards `query` byte for byte apart from its id to the first upstream that answers; the
-/// answer goes back unchanged apart from the id (DNSSEC passthrough).
-async fn forward(upstreams: &[SocketAddr], query: &[u8], tcp: bool) -> Option<Vec<u8>> {
+/// answer goes back unchanged apart from the id (DNSSEC passthrough). A UDP query tries every
+/// upstream over UDP first and then, when none answered, over TCP; a TCP query only over TCP.
+pub async fn forward(upstreams: &[SocketAddr], query: &[u8], tcp: bool) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
     }
-    for upstream in upstreams {
-        let mut id = [0u8; 2];
-        SystemRandom::new().fill(&mut id).ok()?;
-        let mut outgoing = query.to_vec();
-        outgoing[..2].copy_from_slice(&id);
-        let exchange = async {
-            if tcp {
-                exchange_tcp(*upstream, &outgoing).await
-            } else {
-                exchange_udp(*upstream, &outgoing, id).await
+    let rounds: &[bool] = if tcp { &[true] } else { &[false, true] };
+    for &over_tcp in rounds {
+        for upstream in upstreams {
+            let mut id = [0u8; 2];
+            SystemRandom::new().fill(&mut id).ok()?;
+            let mut outgoing = query.to_vec();
+            outgoing[..2].copy_from_slice(&id);
+            let exchange = async {
+                if over_tcp {
+                    exchange_tcp(*upstream, &outgoing).await
+                } else {
+                    exchange_udp(*upstream, &outgoing, id).await
+                }
+            };
+            if let Ok(Ok(mut reply)) = tokio::time::timeout(UPSTREAM_TIMEOUT, exchange).await
+                && reply.len() >= 12
+                && reply[..2] == id
+            {
+                reply[..2].copy_from_slice(&query[..2]);
+                return Some(reply);
             }
-        };
-        if let Ok(Ok(mut reply)) = tokio::time::timeout(UPSTREAM_TIMEOUT, exchange).await
-            && reply.len() >= 12
-            && reply[..2] == id
-        {
-            reply[..2].copy_from_slice(&query[..2]);
-            return Some(reply);
         }
     }
     None

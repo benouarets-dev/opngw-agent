@@ -1044,7 +1044,7 @@ impl Hosts {
                 crate::objects_backup::namespace_dir(&dir.join(namespace))?;
             }
         }
-        let config = host_config(
+        let mut config = host_config(
             group,
             plan,
             &image,
@@ -1054,6 +1054,8 @@ impl Hosts {
                 self.settings.objects.as_ref(),
             ),
         );
+        // The shared view of the internal resolver (opngw ADR-0118 addendum 2026-12-06).
+        crate::internal_dns::configure_shared(&mut config);
         let name = format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]);
         let id = self.docker.create(&name, &config).await?;
         let archive = self.state_dir.join(format!(".isolates-{}.tar", plan.spec));

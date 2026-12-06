@@ -884,13 +884,19 @@ impl ClassHosts {
             self.docker.pull(&workload.image, auth.as_ref()).await?;
         }
         let secrets = secrets(&self.control, &self.token, workload).await?;
-        let config = config(
+        let mut config = config(
             workload,
             &self.publish,
             &secrets,
             &objects,
             &subdir(workload),
         );
+        crate::internal_dns::configure(
+            &self.docker,
+            &crate::reconcile::network_name(workload),
+            &mut config,
+        )
+        .await;
         let name = format!(
             "opngw-{}-objects-{}",
             workload.id,

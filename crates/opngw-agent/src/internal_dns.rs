@@ -4,6 +4,11 @@
 //! writes the file the resolver answers from (`dns.json`): the zone plus the names Docker reports
 //! in each network.
 //!
+//! Workloads outside environment networks (isolate hosts, container jobs, build steps, the
+//! browsers' egress) get the shared view (ADR-0118 addendum 2026-12-06): through the shared
+//! listener the compose file publishes on the runner's publish address, or the resolver's address
+//! in a shared network the runner attaches it to (`opngw-build`).
+//!
 //! The zone's types are defined here until the opngw dependency moves to a tag that has them in
 //! `opngw_core::internal_dns`; the JSON is the same.
 
@@ -73,6 +78,21 @@ pub struct ResolverFile {
     pub nodes: Vec<ZoneRecord>,
     #[serde(default)]
     pub networks: Vec<NetworkView>,
+    /// Networks whose containers may ask the shared view.
+    #[serde(default)]
+    pub shared: Vec<SharedNetwork>,
+}
+
+/// A network with the shared view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedNetwork {
+    /// Docker's name.
+    pub network: String,
+    pub subnet: String,
+    /// The resolver's address in the network when the runner attached it there; without one the
+    /// containers reach the shared listener through the publish address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Ipv4Addr>,
 }
 
 /// One environment network as the resolver sees it.
@@ -93,10 +113,18 @@ pub struct NetworkView {
 }
 
 /// The resolver container and the directory shared with it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub container: String,
     pub dir: PathBuf,
+    /// Where workloads outside environment networks reach the shared listener (port 53): the
+    /// publish address when the compose file publishes it there; `None`: they keep Docker's
+    /// resolver.
+    pub shared_address: Option<IpAddr>,
+    /// Networks whose subnets may ask the shared view through that address.
+    pub shared_networks: Vec<String>,
+    /// Networks the resolver is attached to at their last host address, with the shared view.
+    pub attach_networks: Vec<String>,
 }
 
 /// The zone of the last verified assignment; `None` without one or without the field.
@@ -272,6 +300,81 @@ pub async fn configure(docker: &Docker, network: &str, config: &mut Value) {
     }
 }
 
+/// Points a new container outside the environment networks at the shared listener
+/// (`HostConfig.Dns`); unchanged without internal DNS, before the resolver's file is written or
+/// without a shared address.
+pub fn configure_shared(config: &mut Value) {
+    let (Some(settings), Some(_)) = (SETTINGS.get(), zone()) else {
+        return;
+    };
+    let Some(address) = settings.shared_address else {
+        return;
+    };
+    if !SERVING.load(Ordering::Relaxed) {
+        tracing::warn!("container without internal DNS: the resolver's file is not written yet");
+        return;
+    }
+    config["HostConfig"]["Dns"] = serde_json::json!([address.to_string()]);
+}
+
+/// How long the shared view gets for one lookup of the runner itself.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves `host` through the resolver's shared listener for the runner itself (the browsers'
+/// egress); `None` when the runner has no shared view (internal DNS off, or not serving yet), so
+/// the caller resolves with the system resolver.
+pub async fn lookup(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
+    let settings = SETTINGS.get()?;
+    zone()?;
+    if settings.shared_address.is_none() || !SERVING.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(Ok(vec![ip]));
+    }
+    let server = (settings.container.as_str(), crate::dns_server::SHARED_PORT);
+    Some(
+        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(server, host))
+            .await
+            .unwrap_or_else(|_| Err("the internal resolver did not answer".into())),
+    )
+}
+
+async fn resolve(server: (&str, u16), host: &str) -> Result<Vec<IpAddr>, String> {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RData, RecordType};
+    let server = tokio::net::lookup_host(server)
+        .await
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("the internal resolver has no address")?;
+    let name =
+        Name::from_ascii(format!("{}.", host.trim_end_matches('.'))).map_err(|e| e.to_string())?;
+    let mut found = Vec::new();
+    for (n, kind) in [RecordType::A, RecordType::AAAA].into_iter().enumerate() {
+        let mut query = Message::new(
+            u16::try_from(n).unwrap_or_default() + 1,
+            MessageType::Query,
+            OpCode::Query,
+        );
+        query.metadata.recursion_desired = true;
+        query.add_query(Query::query(name.clone(), kind));
+        let bytes = query.to_vec().map_err(|e| e.to_string())?;
+        let reply = crate::dns_server::forward(&[server], &bytes, false)
+            .await
+            .ok_or("the internal resolver did not answer")?;
+        let reply = Message::from_vec(&reply).map_err(|e| e.to_string())?;
+        for record in &reply.answers {
+            match &record.data {
+                RData::A(a) => found.push(IpAddr::V4(a.0)),
+                RData::AAAA(a) => found.push(IpAddr::V6(a.0)),
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Endpoint aliases already read, by container id and network.
 type AliasCache = HashMap<(String, String), Vec<String>>;
 
@@ -404,6 +507,11 @@ async fn pass(
         });
     }
     aliases.retain(|key, _| seen.contains(key));
+    let shared = if zone_present() {
+        shared_networks(settings, docker, &attached).await
+    } else {
+        Vec::new()
+    };
     Ok(ResolverFile {
         ttl: zone.ttl,
         component_ttl: zone.component_ttl,
@@ -411,7 +519,63 @@ async fn pass(
         services: zone.services.clone(),
         nodes: zone.nodes.clone(),
         networks,
+        shared,
     })
+}
+
+fn zone_present() -> bool {
+    zone().is_some()
+}
+
+/// The shared networks: the ones the resolver is attached to at their last host address (attached
+/// here when missing) and the ones that reach the shared listener; a network that does not exist
+/// (yet) is left out.
+async fn shared_networks(
+    settings: &Settings,
+    docker: &Docker,
+    attached: &BTreeMap<String, (String, Vec<String>)>,
+) -> Vec<SharedNetwork> {
+    let mut shared = Vec::new();
+    for name in &settings.attach_networks {
+        let Ok(described) = docker.network(name).await else {
+            continue;
+        };
+        let Some(subnet) = subnet_of(&described) else {
+            continue;
+        };
+        let Some(address) = resolver_address(&subnet) else {
+            continue;
+        };
+        if !attached.contains_key(name) {
+            match docker.connect_at(name, &settings.container, address).await {
+                Ok(()) => tracing::info!(network = name, %address, "DNS resolver attached"),
+                Err(error) => {
+                    tracing::warn!(network = name, error, "DNS resolver not attached");
+                    continue;
+                }
+            }
+        }
+        shared.push(SharedNetwork {
+            network: name.clone(),
+            subnet,
+            address: Some(address),
+        });
+    }
+    if settings.shared_address.is_some() {
+        for name in &settings.shared_networks {
+            let Ok(described) = docker.network(name).await else {
+                continue;
+            };
+            if let Some(subnet) = subnet_of(&described) {
+                shared.push(SharedNetwork {
+                    network: name.clone(),
+                    subnet,
+                    address: None,
+                });
+            }
+        }
+    }
+    shared
 }
 
 #[cfg(test)]

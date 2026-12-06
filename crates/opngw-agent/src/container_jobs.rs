@@ -279,7 +279,10 @@ async fn one(docker: &Docker, job: ContainerJob) -> ContainerJobReport {
     let name = format!("opngw-job-{}", job.id);
     // A container of the same job from an earlier attempt.
     let _ = docker.kill_remove(&name).await;
-    let container = match docker.create(&name, &config(&job)).await {
+    let mut config = config(&job);
+    // The shared view of the internal resolver (opngw ADR-0118 addendum 2026-12-06).
+    crate::internal_dns::configure_shared(&mut config);
+    let container = match docker.create(&name, &config).await {
         Ok(id) => id,
         Err(error) => {
             report.error = error;

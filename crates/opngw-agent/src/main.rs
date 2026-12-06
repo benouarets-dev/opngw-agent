@@ -111,6 +111,11 @@ enum Command {
         /// platform network with port 53; none without it.
         #[arg(long, env = "OPNGW_DNS_PLATFORM_LISTEN")]
         platform_listen: Option<std::net::SocketAddr>,
+        /// Listener with the shared view (services only) for workloads outside environment
+        /// networks, e.g. `0.0.0.0:5353`, which the compose file publishes on the runner's
+        /// publish address as port 53 (opngw ADR-0118 addendum 2026-12-06); none without it.
+        #[arg(long, env = "OPNGW_DNS_SHARED_LISTEN")]
+        shared_listen: Option<std::net::SocketAddr>,
         /// Log in a human-readable format instead of JSON.
         #[arg(long)]
         pretty: bool,
@@ -298,6 +303,28 @@ struct RunArgs {
     /// Directory shared with the resolver, where the runner writes `dns.json`.
     #[arg(long, env = "OPNGW_DNS_DIR", default_value = "/var/lib/opngw-dns")]
     dns_dir: PathBuf,
+    /// Where workloads outside environment networks (isolate hosts, container jobs) reach the
+    /// resolver's shared listener on port 53, usually the publish address; without it they keep
+    /// Docker's resolver (opngw ADR-0118 addendum 2026-12-06).
+    #[arg(long, env = "OPNGW_DNS_SHARED_ADDRESS")]
+    dns_shared_address: Option<std::net::IpAddr>,
+    /// Networks whose containers may ask the shared listener, comma separated.
+    #[arg(
+        long,
+        env = "OPNGW_DNS_SHARED_NETWORKS",
+        value_delimiter = ',',
+        default_value = "opngw,opngw-isolates,bridge"
+    )]
+    dns_shared_networks: Vec<String>,
+    /// Networks the resolver is attached to at their last host address with the shared view
+    /// (the build network), comma separated.
+    #[arg(
+        long,
+        env = "OPNGW_DNS_ATTACH_NETWORKS",
+        value_delimiter = ',',
+        default_value = "opngw-build"
+    )]
+    dns_attach_networks: Vec<String>,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -774,6 +801,9 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         browser_image,
         dns_container,
         dns_dir,
+        dns_shared_address,
+        dns_shared_networks,
+        dns_attach_networks,
         pretty,
     } = options;
     init_logging(pretty);
@@ -824,6 +854,9 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         dns: given(dns_container).map(|container| internal_dns::Settings {
             container,
             dir: dns_dir,
+            shared_address: dns_shared_address,
+            shared_networks: names(dns_shared_networks),
+            attach_networks: names(dns_attach_networks),
         }),
     })
     .await
@@ -891,6 +924,14 @@ fn given(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
+/// Non-empty, trimmed names of a comma-separated list.
+fn names(list: Vec<String>) -> Vec<String> {
+    list.into_iter()
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 fn init_logging(pretty: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -916,12 +957,14 @@ async fn main() -> ExitCode {
         Command::Dns {
             file,
             platform_listen,
+            shared_listen,
             pretty,
         } => {
             init_logging(pretty);
             dns_server::run(dns_server::Options {
                 file,
                 platform_listen,
+                shared_listen,
             })
             .await
         }

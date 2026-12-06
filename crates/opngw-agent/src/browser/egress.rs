@@ -123,6 +123,22 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     .any(|(net, prefix)| in_net(*net, *prefix))
 }
 
+/// Resolves `host` through the internal resolver's shared view (ADR-0118 addendum 2026-12-06),
+/// or with the runner's own resolver while there is none.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    match crate::internal_dns::lookup(host).await {
+        Some(found) => found.map(|ips| {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        }),
+        None => tokio::net::lookup_host((host, port))
+            .await
+            .map(Iterator::collect)
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// Whether an address belongs to this host: binding a socket to it works only then.
 fn is_own(ip: IpAddr) -> bool {
     std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
@@ -186,8 +202,8 @@ impl Egress {
     /// Whether a browser at `peer` may connect to `ip`.
     pub(crate) async fn permits(&self, peer: IpAddr, ip: IpAddr) -> bool {
         for host in &self.denied_hosts {
-            if let Ok(mut found) = tokio::net::lookup_host((host.as_str(), 0)).await
-                && found.any(|a| canonical(a.ip()) == canonical(ip))
+            if let Ok(found) = resolve(host, 0).await
+                && found.iter().any(|a| canonical(a.ip()) == canonical(ip))
             {
                 return false;
             }
@@ -210,8 +226,8 @@ impl Egress {
     async fn connect(&self, peer: IpAddr, host: &str, port: u16) -> Result<TcpStream, Refusal> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let addresses: Vec<SocketAddr> =
-            match tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host, port))).await {
-                Ok(Ok(found)) => found.collect(),
+            match tokio::time::timeout(TIMEOUT, resolve(host, port)).await {
+                Ok(Ok(found)) => found,
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
         if addresses.is_empty() {

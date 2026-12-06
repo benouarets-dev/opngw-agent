@@ -360,7 +360,8 @@ impl Pool {
         }
         let name = name(key);
         let _ = self.docker.kill_remove(&name).await;
-        let config = container_config(settings, start, key, &network);
+        let mut config = container_config(settings, start, key, &network);
+        crate::internal_dns::configure(&self.docker, &network, &mut config).await;
         let id = self.docker.create(&name, &config).await.map_err(failed)?;
         if let Err(error) = self.docker.start(&id).await {
             let _ = self.docker.kill_remove(&id).await;
