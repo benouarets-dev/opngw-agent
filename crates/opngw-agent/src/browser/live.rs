@@ -2,9 +2,6 @@
 //! plane, takes its commands (open a tunnel, close a session) and, per viewer, speaks CDP to the
 //! session's Chromium on a connection of its own, translating screencast frames, page and target
 //! changes into the JSON frames of L3 and the viewer's input into `Input.dispatch*`.
-//!
-//! The runner's opngw-proto predates these calls, so their messages are declared here
-//! (`opngw.runner.v1`, field numbers as in runner.proto) and called by path.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -46,125 +43,11 @@ const IN_FLIGHT: u64 = 2;
 const MAX_FRAME: usize = 1 << 20;
 const CALL: Duration = Duration::from_secs(10);
 
-/// `opngw.runner.v1.BrowserSessionsReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserSessionsReport {
-    #[prost(message, repeated, tag = "1")]
-    pub sessions: Vec<BrowserSessionInfo>,
-    #[prost(message, repeated, tag = "2")]
-    pub history: Vec<BrowserHistoryEntry>,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserSessionInfo {
-    #[prost(string, tag = "1")]
-    pub tenant: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, tag = "3")]
-    pub session_id: String,
-    #[prost(uint64, tag = "4")]
-    pub start_time: u64,
-    #[prost(string, tag = "5")]
-    pub connection_id: String,
-    #[prost(uint64, tag = "6")]
-    pub connection_start_time: u64,
-    #[prost(uint32, tag = "7")]
-    pub viewers: u32,
-    #[prost(message, repeated, tag = "8")]
-    pub targets: Vec<BrowserTarget>,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserTarget {
-    #[prost(string, tag = "1")]
-    pub target_id: String,
-    #[prost(string, tag = "2")]
-    pub r#type: String,
-    #[prost(string, tag = "3")]
-    pub url: String,
-    #[prost(string, tag = "4")]
-    pub title: String,
-    /// Unix milliseconds the runner first saw it; targets are listed by it.
-    #[prost(uint64, tag = "5")]
-    pub open_time: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserHistoryEntry {
-    #[prost(string, tag = "1")]
-    pub tenant: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, tag = "3")]
-    pub session_id: String,
-    #[prost(uint64, tag = "4")]
-    pub start_time: u64,
-    #[prost(uint64, tag = "5")]
-    pub end_time: u64,
-    #[prost(uint32, tag = "6")]
-    pub close_reason: u32,
-    #[prost(string, tag = "7")]
-    pub close_reason_text: String,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserSessionsResponse {}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserCommandsRequest {}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct BrowserCommand {
-    #[prost(string, tag = "1")]
-    pub tunnel: String,
-    #[prost(string, tag = "2")]
-    pub tenant: String,
-    #[prost(string, tag = "3")]
-    pub session_id: String,
-    #[prost(string, tag = "4")]
-    pub target_id: String,
-    #[prost(string, tag = "5")]
-    pub mode: String,
-    #[prost(bool, tag = "6")]
-    pub close_session: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct LiveViewMessage {
-    #[prost(string, tag = "1")]
-    pub tunnel: String,
-    #[prost(string, tag = "2")]
-    pub text: String,
-    #[prost(uint32, tag = "3")]
-    pub close_code: u32,
-    #[prost(string, tag = "4")]
-    pub close_reason: String,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct LiveViewUrlRequest {
-    #[prost(string, tag = "1")]
-    pub tenant: String,
-    #[prost(string, tag = "2")]
-    pub environment: String,
-    #[prost(string, tag = "3")]
-    pub session_id: String,
-    #[prost(string, tag = "4")]
-    pub target_id: String,
-    #[prost(string, tag = "5")]
-    pub mode: String,
-    #[prost(uint64, tag = "6")]
-    pub expires_in_ms: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct LiveViewUrlResponse {
-    #[prost(string, tag = "1")]
-    pub live_view_url: String,
-    #[prost(uint64, tag = "2")]
-    pub expires_at: u64,
-}
+pub use opngw_proto::runner::{
+    BrowserCommand, BrowserCommandsRequest, BrowserHistoryEntry, BrowserSessionInfo,
+    BrowserSessionsReport, BrowserSessionsResponse, BrowserTarget, LiveViewMessage,
+    LiveViewUrlRequest, LiveViewUrlResponse,
+};
 
 /// The runner's connection to the control plane.
 #[derive(Debug, Clone)]

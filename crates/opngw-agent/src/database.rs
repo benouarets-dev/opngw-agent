@@ -32,61 +32,7 @@ use crate::run::{authorized, read_trimmed};
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const WATCH: &str = "/opngw.database.v1.Database/Watch";
 
-/// `opngw.database.v1.WatchRequest` with `replication_url` (opngw ADR-0125; the pinned
-/// `opngw-proto` predates it).
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct WatchRequest {
-    #[prost(uint64, tag = "1")]
-    pub known_version: u64,
-    #[prost(string, tag = "2")]
-    pub software_version: String,
-    #[prost(string, tag = "3")]
-    pub replication_url: String,
-}
-
-/// `opngw.database.v1.DatabaseState` with the fields of opngw ADR-0120 and ADR-0125 (the pinned
-/// `opngw-proto` predates `HostedDatabase.branch_of`).
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct DatabaseState {
-    #[prost(uint64, tag = "1")]
-    pub version: u64,
-    #[prost(message, repeated, tag = "2")]
-    pub databases: Vec<HostedDatabase>,
-    #[prost(message, optional, tag = "3")]
-    pub backup: Option<opngw_proto::database::Backup>,
-    /// Databases other nodes keep: their local files go, their backups stay.
-    #[prost(string, repeated, tag = "4")]
-    pub elsewhere: Vec<String>,
-}
-
-/// `opngw.database.v1.HostedDatabase`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct HostedDatabase {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub tenant: String,
-    #[prost(uint64, tag = "3")]
-    pub max_bytes: u64,
-    #[prost(bytes = "vec", repeated, tag = "4")]
-    pub token_hashes: Vec<Vec<u8>>,
-    #[prost(string, tag = "5")]
-    pub restore_id: String,
-    #[prost(uint64, tag = "6")]
-    pub restore_at_ms: u64,
-    /// The base of a preview's branch (opngw ADR-0120); "" for other databases.
-    #[prost(string, tag = "7")]
-    pub branch_of: String,
-    /// A read replica: the primary's node; "" = this node keeps the database (ADR-0125).
-    #[prost(string, tag = "8")]
-    pub primary_url: String,
-    /// The token a replica pulls with.
-    #[prost(string, tag = "9")]
-    pub replication_token: String,
-    /// On the primary: SHA-256 of the token replicas pull with.
-    #[prost(bytes = "vec", tag = "10")]
-    pub replication_token_hash: Vec<u8>,
-}
+pub use opngw_proto::database::{DatabaseState, WatchRequest};
 
 /// Settings of `opngw-agent database`.
 #[derive(Debug)]
@@ -406,6 +352,8 @@ async fn watch_state(
 
 #[cfg(test)]
 mod tests {
+    use opngw_proto::database::HostedDatabase;
+
     use super::*;
 
     #[test]
@@ -472,6 +420,8 @@ mod tests {
 
 #[cfg(test)]
 mod branch_tests {
+    use opngw_proto::database::HostedDatabase;
+
     use super::*;
     use opngw_database::{Param, Statement};
 

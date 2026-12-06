@@ -9,11 +9,9 @@
 //! behind are removed at start. At most [`PARALLEL`] jobs run at once; the control plane limits
 //! them across runners.
 //!
-//! The runner's opngw-proto predates these calls, so their messages are declared here
-//! (`opngw.runner.v1`, field numbers as in runner.proto) and called by path. A control plane
-//! without them answers `Unimplemented` and is asked again later.
+//! The calls go by path; a control plane without them answers `Unimplemented` and is asked
+//! again later.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,43 +48,9 @@ const UNSUPPORTED_RETRY: Duration = Duration::from_mins(10);
 /// Attempts to deliver a report.
 const REPORT_ATTEMPTS: u32 = 5;
 
-/// `opngw.runner.v1.ContainerJobsRequest`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ContainerJobsRequest {}
-
-/// `opngw.runner.v1.ContainerJob`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ContainerJob {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub image: String,
-    #[prost(map = "string, string", tag = "3")]
-    pub env: HashMap<String, String>,
-    #[prost(uint32, tag = "4")]
-    pub timeout_seconds: u32,
-    #[prost(uint64, tag = "5")]
-    pub memory_bytes: u64,
-    #[prost(uint32, tag = "6")]
-    pub cpus_milli: u32,
-}
-
-/// `opngw.runner.v1.ContainerJobReport`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ContainerJobReport {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(int32, tag = "2")]
-    pub exit_code: i32,
-    #[prost(string, tag = "3")]
-    pub error: String,
-    #[prost(string, tag = "4")]
-    pub log_tail: String,
-}
-
-/// `opngw.runner.v1.ContainerJobReportResponse`.
-#[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct ContainerJobReportResponse {}
+pub use opngw_proto::runner::{
+    ContainerJob, ContainerJobReport, ContainerJobReportResponse, ContainerJobsRequest,
+};
 
 /// Takes jobs from the control plane for as long as the runner runs.
 pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Docker) {
@@ -331,6 +295,8 @@ async fn one(docker: &Docker, job: ContainerJob) -> ContainerJobReport {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn job() -> ContainerJob {
