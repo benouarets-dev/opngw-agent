@@ -285,6 +285,12 @@ pub async fn run(options: Options) -> Result<(), String> {
             proxy.dir.clone(),
             Docker::new(&options.docker_socket),
         ));
+        // Binding calls of `opngw dev --remote` (opngw ADR-0124 §10).
+        tokio::spawn(crate::binding_calls::run(
+            channel.clone(),
+            Arc::clone(&token),
+            proxy.dir.clone(),
+        ));
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),

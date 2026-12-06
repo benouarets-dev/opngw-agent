@@ -320,7 +320,7 @@ fn socket_path(path: &str) -> bool {
 
 /// Keeps one Unix listener per environment socket of the configuration (opngw ADR-0086): binds
 /// new ones (readable and writable for the isolate hosts' user), closes and deletes old ones.
-async fn sockets(base: PathBuf, state: Arc<RwLock<Arc<State>>>) {
+pub(crate) async fn sockets(base: PathBuf, state: Arc<RwLock<Arc<State>>>) {
     let mut open: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let wanted: std::collections::BTreeSet<String> = state

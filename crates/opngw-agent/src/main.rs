@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+mod binding_calls;
 mod bindings;
 mod bindings_pg;
 mod bindings_rpc;
