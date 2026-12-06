@@ -110,6 +110,11 @@ pub struct Runtime {
     /// binding that holds the namespace's user Workers, the hidden service binding of its
     /// outbound Worker and the parameters that Worker gets.
     pub dispatch: Option<Value>,
+    /// `OPNGW_PIPELINES`: pipelines (Wrangler's `pipelines`, opngw ADR-0136 §1),
+    /// `{"<binding>": {"queue", "resource", "pipeline", "bucket"}}`: the hidden queue binding
+    /// and its resource, the pipeline's name (the files' first path segment) and the hidden
+    /// bucket binding that receives the files.
+    pub pipelines: Option<Value>,
 }
 
 /// The Worker Loader of an isolate with dispatch namespaces (opngw ADR-0135 §2); not in `env`.
@@ -119,6 +124,26 @@ pub const DISPATCH_LOADER: &str = "OPNGW_DISPATCH_LOADER";
 pub const DISPATCH_OUTBOUND: &str = "OPNGW_DISPATCH_OUTBOUND";
 /// The entry module's export that counts and forwards user Workers' subrequests.
 const DISPATCH_ENTRYPOINT: &str = "OpngwDispatchOutbound";
+
+/// Whether `value` is a valid `OPNGW_PIPELINES`.
+fn pipelines_config(value: &Value) -> bool {
+    value.as_object().is_some_and(|m| {
+        !m.is_empty()
+            && m.iter().all(|(binding, p)| {
+                let text = |key: &str| p.get(key).and_then(Value::as_str);
+                variable(binding)
+                    && text("queue").is_some_and(variable)
+                    && text("bucket").is_some_and(variable)
+                    && text("resource").is_some_and(|r| !r.is_empty() && r.len() <= 63)
+                    && text("pipeline").is_some_and(|n| {
+                        !n.is_empty()
+                            && n.len() <= 63
+                            && n.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    })
+            })
+    })
+}
 
 /// Whether `value` is a valid `OPNGW_DISPATCH`.
 fn dispatch_config(value: &Value) -> bool {
@@ -197,6 +222,10 @@ impl Runtime {
                 .get("OPNGW_DISPATCH")
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 .filter(dispatch_config),
+            pipelines: env
+                .get("OPNGW_PIPELINES")
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(pipelines_config),
             script: env
                 .get("OPNGW_SCRIPT_NAME")
                 .filter(|n| !n.is_empty() && n.len() <= 128)
@@ -258,6 +287,7 @@ impl Runtime {
             "secrets_store": self.secrets_store,
             "analytics": self.analytics,
             "dispatch": self.dispatch,
+            "pipelines": self.pipelines,
         })
         .to_string()
     }

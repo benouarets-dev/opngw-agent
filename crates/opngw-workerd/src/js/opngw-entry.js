@@ -12,7 +12,7 @@ export * from __MAIN__;
 // run_worker_first, worker), `d1` (migrations per binding) and `workflow` (the exported
 // WorkflowEntrypoint class of a workflow component); and what the translation asked for:
 // `images`, `version` (version metadata), `ratelimits`, `secrets_store`, `analytics` and
-// `dispatch` (dispatch namespaces, opngw ADR-0135 §2).
+// `dispatch` (dispatch namespaces, opngw ADR-0135 §2) and `pipelines` (opngw ADR-0136 §1).
 const OPNGW = __OPNGW__;
 
 const encoder = new TextEncoder();
@@ -429,14 +429,79 @@ function outboundCall(request, env) {
   };
 }
 
+// Pipelines (opngw ADR-0136 §1): `env.<binding>.send(records)` sends the records (JSON objects)
+// as messages of the pipeline's hidden queue, durable once the promise resolves. The Worker
+// consumes that queue itself (in batches of up to 100 records or 30 s): each batch becomes one
+// gzip NDJSON file `<pipeline>/dt=YYYY-MM-DD/hr=HH/<first message time>-<first message id>.json.gz`
+// in the hidden `pipelines` bucket, before and apart from the Worker's own queue() handler; a
+// failed write retries the batch, which writes the same file again.
+const PIPELINE_MAX_SEND = 1 << 20;
+const PIPELINE_MAX_RECORD = 128 << 10;
+const PIPELINE_BATCH = 100;
+const PIPELINE_BATCH_BYTES = 192 << 10;
+const PIPELINE_QUEUES = new Map(Object.values(OPNGW.pipelines ?? {}).map((c) => [c.resource, c]));
+function pipeline(config, env) {
+  const queue = env[config.queue];
+  return Object.freeze({
+    async send(records) {
+      if (!Array.isArray(records)) throw new TypeError("send() takes an array of records");
+      const batches = [];
+      let batch = [];
+      let bytes = 0;
+      let total = 0;
+      for (const record of records) {
+        if (record === null || typeof record !== "object" || Array.isArray(record)) {
+          throw new TypeError("a record is a JSON object");
+        }
+        const size = encoder.encode(JSON.stringify(record)).length;
+        if (size > PIPELINE_MAX_RECORD) throw new RangeError("a record has at most 128 KiB as JSON");
+        total += size;
+        if (total > PIPELINE_MAX_SEND) throw new RangeError("a send() has at most 1 MiB of records as JSON");
+        if (batch.length === PIPELINE_BATCH || bytes + size > PIPELINE_BATCH_BYTES) {
+          batches.push(batch);
+          batch = [];
+          bytes = 0;
+        }
+        batch.push({ body: record, contentType: "json" });
+        bytes += size;
+      }
+      if (batch.length > 0) batches.push(batch);
+      for (const b of batches) await queue.sendBatch(b);
+    },
+  });
+}
+async function pipelineSink(config, body, env) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const ids = messages.map((m) => String(m.id));
+  if (messages.length === 0) return { ack: [], retry: [] };
+  try {
+    const first = messages[0];
+    const at = new Date(Number(first.timestamp ?? Date.now()));
+    const iso = at.toISOString();
+    const lines = messages.map((m) => {
+      const value = messageBody(m.body, m.content_type);
+      return JSON.stringify(value instanceof ArrayBuffer ? new TextDecoder().decode(value) : value);
+    });
+    const ndjson = `${lines.join("\n")}\n`;
+    const gzip = await new Response(new Blob([ndjson]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+    const id = String(first.id).replace(/[^A-Za-z0-9_-]/g, "_");
+    const key = `${config.pipeline}/dt=${iso.slice(0, 10)}/hr=${iso.slice(11, 13)}/${at.getTime()}-${id}.json.gz`;
+    await env[config.bucket].put(key, gzip, { httpMetadata: { contentType: "application/gzip" } });
+    return { ack: ids, retry: [] };
+  } catch (error) {
+    console.error(`pipeline ${config.pipeline}: ${text(error)}`);
+    return { ack: [], retry: ids.map((id) => ({ id })), error: text(error) };
+  }
+}
+
 // The Worker's env with what the runtime adds (opngw ADR-0122 §9): Images, version metadata,
-// rate limiters, Secrets Store secrets, Analytics Engine datasets and dispatch namespaces; the
-// SQLite bindings behind the datasets and the KV, service and loader bindings behind the
-// namespaces stay out of it.
+// rate limiters, Secrets Store secrets, Analytics Engine datasets, dispatch namespaces and
+// pipelines; the SQLite bindings behind the datasets, the KV, service and loader bindings behind
+// the namespaces and the queue and bucket bindings behind the pipelines stay out of it.
 const BASE = new WeakMap();
 function withRuntime(env, ctx) {
   if (!env || typeof env !== "object") return env;
-  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch);
+  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch || OPNGW.pipelines);
   if (!extra) return env;
   let base = BASE.get(env);
   if (!base) {
@@ -452,11 +517,16 @@ function withRuntime(env, ctx) {
       if (typeof value === "string") added[name] = Object.freeze({ get: async () => value });
     }
     for (const [name, config] of Object.entries(OPNGW.dispatch ?? {})) added[name] = dispatchNamespace(config, env);
+    for (const [name, config] of Object.entries(OPNGW.pipelines ?? {})) added[name] = pipeline(config, env);
     base = Object.assign(Object.create(Object.getPrototypeOf(env)), env, added);
     for (const config of Object.values(OPNGW.analytics ?? {})) delete base[config.database];
     for (const config of Object.values(OPNGW.dispatch ?? {})) {
       delete base[config.kv];
       if (config.outbound) delete base[config.outbound];
+    }
+    for (const config of Object.values(OPNGW.pipelines ?? {})) {
+      delete base[config.queue];
+      delete base[config.bucket];
     }
     if (OPNGW.dispatch) {
       delete base.OPNGW_DISPATCH_LOADER;
@@ -666,6 +736,10 @@ async function invoke(kind, request, env, ctx) {
   }
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
     return problem(400, "bad_request", "the body is not a JSON object");
+  }
+  // A batch of a pipeline's queue becomes a file, whatever the Worker's own queue() does.
+  if (kind === "queue" && PIPELINE_QUEUES.has(String(body.queue ?? ""))) {
+    return Response.json(await pipelineSink(PIPELINE_QUEUES.get(String(body.queue)), body, env));
   }
   const call =
     kind === "workflow" && OPNGW.workflow

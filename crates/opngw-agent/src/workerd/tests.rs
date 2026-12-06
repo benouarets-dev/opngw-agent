@@ -2461,3 +2461,269 @@ async fn workerd_runs_dispatch_namespaces() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A real workerd (`OPNGW_TEST_WORKERD=<path to the binary>`): pipelines (opngw ADR-0136 §1).
+/// `env.CLICKS.send(records)` sends them to the pipeline's hidden queue; a batch of that queue
+/// becomes one gzip NDJSON file in the hidden bucket, partitioned by the first message's time,
+/// without reaching the Worker's own `queue()`; a failed write retries the batch; the queue and
+/// bucket bindings stay out of `env`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_writes_pipeline_batches_into_the_bucket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-pipelines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("w/shop")).unwrap();
+    std::fs::write(
+        dir.join("w/shop/index.js"),
+        r#"let queued = 0;
+        export default {
+            async fetch(request, env) {
+                const url = new URL(request.url);
+                if (url.pathname === "/send") {
+                    await env.CLICKS.send([{ page: "/", n: 1 }, { page: "/é", n: 2 }]);
+                    return new Response("sent");
+                }
+                if (url.pathname === "/bad") {
+                    try { await env.CLICKS.send([1]); return new Response("sent"); }
+                    catch (error) { return new Response(error.message); }
+                }
+                return Response.json({ env: Object.keys(env).sort(), queued });
+            },
+            async queue(batch) { queued += batch.messages.length; },
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
+    std::fs::write(dir.join(BINDINGS_FILE), BINDINGS_JS).unwrap();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, port) = (free(), free());
+    // The bindings proxy: the queue's sends and the bucket's writes are recorded.
+    let socket = dir.join("app-prod.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (sent_by, written_by, failing) = (sent.clone(), written.clone(), fail.clone());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (sent, written, fail) = (sent_by.clone(), written_by.clone(), failing.clone());
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (head, mut body) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&data[..at]).into_owned(),
+                            data[at + 4..].to_vec(),
+                        );
+                    }
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while body.len() < length {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buffer[..n]);
+                }
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let answer = if path == "/v1/queue/pipeline-clicks/messages" {
+                    let messages: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let n = messages["messages"].as_array().map_or(0, Vec::len);
+                    sent.lock()
+                        .unwrap()
+                        .extend(messages["messages"].as_array().cloned().unwrap_or_default());
+                    serde_json::json!({ "ids": (0..n).map(|i| format!("m{i}")).collect::<Vec<_>>() }).to_string()
+                } else if let Some(key) = path.strip_prefix("/v1/buckets/pipelines/objects/") {
+                    if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Unavailable\r\nx-opngw-error: unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let key = key.replace("%3D", "=");
+                    written.lock().unwrap().push((key.clone(), body.clone()));
+                    serde_json::json!({ "key": key, "size": body.len(), "etag": "\"e\"" })
+                        .to_string()
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let mut shop = worker(
+        "shop",
+        port,
+        "app-prod",
+        &[
+            ("__pipeline_CLICKS", "queue\npipeline-clicks"),
+            ("__pipelines", "bucket\npipelines"),
+        ],
+    );
+    shop.isolate.compatibility_flags.clear();
+    shop.text
+        .insert("OPNGW_INVOCATION_TOKEN".into(), "t0ken".into());
+    shop.runtime = Runtime::from_env(&BTreeMap::from([(
+        "OPNGW_PIPELINES".to_owned(),
+        r#"{"CLICKS":{"queue":"__pipeline_CLICKS","resource":"pipeline-clicks","pipeline":"clicks","bucket":"__pipelines"}}"#.to_owned(),
+    )]));
+    assert!(shop.runtime.pipelines.is_some());
+    let config = render(&Host {
+        workers: vec![shop],
+        objects: false,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy());
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--external-addr=opngw-bindings-app-prod=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let call = |method: &'static str, path: &'static str, body: String| async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.0\r\nhost: shop\r\nauthorization: Bearer t0ken\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())
+    };
+    let mut body = None;
+    for _ in 0..100 {
+        body = call("GET", "/", String::new()).await;
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        body.as_deref(),
+        Some(r#"{"env":["CLICKS","NAME","OPNGW_INVOCATION_TOKEN"],"queued":0}"#)
+    );
+    assert_eq!(
+        call("GET", "/send", String::new()).await.as_deref(),
+        Some("sent")
+    );
+    assert_eq!(
+        call("GET", "/bad", String::new()).await.as_deref(),
+        Some("a record is a JSON object")
+    );
+    let messages = sent.lock().unwrap().clone();
+    assert_eq!(
+        messages,
+        vec![
+            serde_json::json!({ "body": { "page": "/", "n": 1 }, "content_type": "json" }),
+            serde_json::json!({ "body": { "page": "/é", "n": 2 }, "content_type": "json" }),
+        ]
+    );
+    // The runner delivers the batch as it delivers any queue's.
+    let batch = serde_json::json!({
+        "version": 1,
+        "queue": "pipeline-clicks",
+        "messages": messages.iter().enumerate().map(|(i, m)| serde_json::json!({
+            "id": format!("m{i}"), "timestamp": 1_765_000_000_000_u64 + i as u64, "attempts": 1,
+            "body": m["body"], "content_type": "json",
+        })).collect::<Vec<_>>(),
+    })
+    .to_string();
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer: serde_json::Value = serde_json::from_str(
+        &call("POST", "/.opngw/v1/queue", batch.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(answer["ack"], serde_json::json!([]));
+    assert_eq!(
+        answer["retry"],
+        serde_json::json!([{ "id": "m0" }, { "id": "m1" }])
+    );
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer: serde_json::Value =
+        serde_json::from_str(&call("POST", "/.opngw/v1/queue", batch).await.unwrap()).unwrap();
+    assert_eq!(
+        answer,
+        serde_json::json!({ "ack": ["m0", "m1"], "retry": [] })
+    );
+    let files = written.lock().unwrap().clone();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].0,
+        "clicks/dt=2025-12-06/hr=05/1765000000000-m0.json.gz"
+    );
+    let mut gunzip = std::process::Command::new("gzip")
+        .arg("-dc")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        gunzip.stdin.take().unwrap().write_all(&files[0].1).unwrap();
+    }
+    let text = String::from_utf8(gunzip.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(
+        text,
+        "{\"n\":1,\"page\":\"/\"}\n{\"n\":2,\"page\":\"/é\"}\n"
+    );
+    // The Worker's own queue() saw nothing of it.
+    assert_eq!(
+        call("GET", "/", String::new()).await.as_deref(),
+        Some(r#"{"env":["CLICKS","NAME","OPNGW_INVOCATION_TOKEN"],"queued":0}"#)
+    );
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
