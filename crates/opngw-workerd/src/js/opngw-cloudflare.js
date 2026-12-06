@@ -369,3 +369,15 @@ export function browser(env) {
 export function images(env) {
   return sdk.images(env);
 }
+
+// Stream (opngw ADR-0131 §7): the SDK's binding has Cloudflare's shape (video(id).details,
+// upload, createDirectUpload, videos.list, watermarks …) over the bindings RPC.
+export function stream(env) {
+  return sdk.stream(env);
+}
+
+// Media (opngw ADR-0131 §7): the SDK's binding has Cloudflare's chain
+// (input(stream).transform(…).output(…)) over the bindings RPC.
+export function media(env) {
+  return sdk.media(env);
+}

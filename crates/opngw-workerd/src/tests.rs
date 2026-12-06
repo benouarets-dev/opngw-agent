@@ -80,6 +80,15 @@ fn the_vendored_modules_are_embedded() {
     assert!(entry_module("index.js", &Runtime::default()).contains("\"./index.js\""));
 }
 
+/// The Cloudflare module's entrypoints call into the vendored SDK module, so each one it exports
+/// must exist there (a stale vendored module fails at isolate start instead).
+#[test]
+fn the_vendored_bindings_module_has_every_entrypoint() {
+    for kind in ["images", "browser", "stream", "media"] {
+        assert!(BINDINGS_JS.contains(&format!("function {kind}(")), "{kind}");
+    }
+}
+
 /// Every binding kind of `OPNGW_BINDINGS` is a wrapped binding whose entrypoint the Cloudflare
 /// module exports; a missing one stops the whole host ("Entrypoint is not a function").
 #[test]
@@ -97,6 +106,8 @@ fn every_binding_kind_has_an_entrypoint() {
         "vectorize",
         "browser",
         "images",
+        "stream",
+        "media",
     ] {
         assert!(
             CLOUDFLARE_JS.contains(&format!("export function {kind}(")),

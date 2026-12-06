@@ -227,10 +227,10 @@ function outputMimeType(format) {
     throw new ImagesError(9432, `output format ${format} is not supported`);
   throw new ImagesError(9401, `unknown output format ${format}`);
 }
-async function readAll(stream, options) {
+async function readAll(stream2, options) {
   const chunks = [];
   let size = 0;
-  const reader = stream.getReader();
+  const reader = stream2.getReader();
   for (; ; ) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -327,17 +327,371 @@ var ImagesBinding = class {
   }
   kind = "images";
   /** Format, size and dimensions of an image (SVG: the format only). */
-  async info(stream, options) {
-    return await this.backend.info(await readAll(stream, options));
+  async info(stream2, options) {
+    return await this.backend.info(await readAll(stream2, options));
   }
   /** Starts a chain of transformations on an image. */
-  input(stream, options) {
-    return new ImageTransformer(this.backend, stream, options);
+  input(stream2, options) {
+    return new ImageTransformer(this.backend, stream2, options);
   }
   /** Text overlays are not supported on opngw: throws ImagesError 9432. */
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   text(content, options) {
     throw new ImagesError(9432, "text overlays are not supported");
+  }
+};
+
+// src/stream.ts
+var StreamError = class extends Error {
+  name = "StreamError";
+  code;
+  statusCode;
+  constructor(code, statusCode, message, options) {
+    super(message, options);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+};
+var StreamInternalError = class extends StreamError {
+  name = "InternalError";
+};
+var StreamBadRequestError = class extends StreamError {
+  name = "BadRequestError";
+};
+var StreamNotFoundError = class extends StreamError {
+  name = "NotFoundError";
+};
+var StreamForbiddenError = class extends StreamError {
+  name = "ForbiddenError";
+};
+var StreamRateLimitedError = class extends StreamError {
+  name = "RateLimitedError";
+};
+var StreamMaxFileSizeError = class extends StreamError {
+  name = "MaxFileSizeError";
+};
+var BAD_REQUEST = 10006;
+function streamError(statusCode, code, message, number) {
+  const n = number ?? statusCode;
+  switch (code) {
+    case "stream_bad_request":
+      return new StreamBadRequestError(n, statusCode, message);
+    case "stream_not_found":
+    case "binding_not_found":
+    case "unknown_call":
+      return new StreamNotFoundError(n, statusCode, message);
+    case "stream_forbidden":
+    case "denied":
+      return new StreamForbiddenError(n, statusCode, message);
+    case "stream_rate_limited":
+      return new StreamRateLimitedError(n, statusCode, message);
+    case "stream_max_file_size":
+      return new StreamMaxFileSizeError(n, statusCode, message);
+    default:
+      return new StreamInternalError(n, statusCode, message);
+  }
+}
+var enc = encodeURIComponent;
+async function json(backend, method, path, body) {
+  const res = await backend.call(
+    method,
+    path,
+    body === void 0 ? void 0 : JSON.stringify(body),
+    body === void 0 ? void 0 : "application/json"
+  );
+  return await res.json();
+}
+function time(value) {
+  return value instanceof Date ? value.getTime() : value;
+}
+async function readAll2(stream2) {
+  if (stream2 instanceof Uint8Array) return stream2;
+  return new Uint8Array(await new Response(stream2).arrayBuffer());
+}
+var StreamScopedDownloads = class {
+  constructor(backend, id) {
+    this.backend = backend;
+    this.id = id;
+  }
+  /** Starts the download (only `default`, the MP4, exists on opngw). */
+  generate(downloadType = "default") {
+    return json(this.backend, "POST", `videos/${enc(this.id)}/downloads`, { type: downloadType });
+  }
+  get() {
+    return json(this.backend, "GET", `videos/${enc(this.id)}/downloads`);
+  }
+  /** Removes the download; only `default` (the MP4) exists on opngw. */
+  async delete(downloadType = "default") {
+    if (downloadType !== "default")
+      throw new StreamBadRequestError(BAD_REQUEST, 400, "only the default (MP4) download exists");
+    await this.backend.call("DELETE", `videos/${enc(this.id)}/downloads`);
+  }
+};
+var StreamScopedCaptions = class {
+  constructor(backend, id) {
+    this.backend = backend;
+    this.id = id;
+  }
+  /** Uploads a WebVTT caption for a language. */
+  async upload(language, input) {
+    const body = typeof input === "string" ? input : await readAll2(input);
+    const res = await this.backend.call(
+      "PUT",
+      `videos/${enc(this.id)}/captions/${enc(language)}`,
+      body,
+      "text/vtt"
+    );
+    return await res.json();
+  }
+  /** Generated captions need AI models opngw does not run: the call answers BadRequestError. */
+  generate(language) {
+    return json(
+      this.backend,
+      "POST",
+      `videos/${enc(this.id)}/captions/${enc(language)}/generate`,
+      {}
+    );
+  }
+  list(language) {
+    const q = language === void 0 ? "" : `?language=${enc(language)}`;
+    return json(this.backend, "GET", `videos/${enc(this.id)}/captions${q}`);
+  }
+  /** The caption's WebVTT text. */
+  async get(language) {
+    const res = await this.backend.call(
+      "GET",
+      `videos/${enc(this.id)}/captions/${enc(language)}/vtt`
+    );
+    return res.body ?? new Response("").body;
+  }
+  async delete(language) {
+    await this.backend.call("DELETE", `videos/${enc(this.id)}/captions/${enc(language)}`);
+  }
+};
+var StreamVideoHandle = class {
+  constructor(backend, id) {
+    this.backend = backend;
+    this.id = id;
+    this.downloads = new StreamScopedDownloads(backend, id);
+    this.captions = new StreamScopedCaptions(backend, id);
+  }
+  downloads;
+  captions;
+  details() {
+    return json(this.backend, "GET", `videos/${enc(this.id)}`);
+  }
+  update(params) {
+    return json(this.backend, "POST", `videos/${enc(this.id)}`, params);
+  }
+  async delete() {
+    await this.backend.call("DELETE", `videos/${enc(this.id)}`);
+  }
+  /** A signed playback token for the video. */
+  async generateToken(options = {}) {
+    const body = {
+      ...options,
+      expiresAt: time(options.expiresAt),
+      notBefore: time(options.notBefore)
+    };
+    return (await json(this.backend, "POST", `videos/${enc(this.id)}/token`, body)).token;
+  }
+};
+var StreamVideos = class {
+  constructor(backend) {
+    this.backend = backend;
+  }
+  list(params = {}) {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== void 0) q.set(k, String(v));
+    const s = q.toString();
+    return json(this.backend, "GET", s ? `videos?${s}` : "videos");
+  }
+};
+var StreamWatermarks = class {
+  constructor(backend) {
+    this.backend = backend;
+  }
+  /** A watermark profile from an image; a URL is refused (upload the image). */
+  async generate(input, params = {}) {
+    if (typeof input === "string")
+      throw new StreamBadRequestError(
+        BAD_REQUEST,
+        400,
+        "watermarks from a URL are not supported on opngw; upload the image"
+      );
+    const form = new FormData();
+    form.append("file", new Blob([await readAll2(input)]), "watermark");
+    for (const [k, v] of Object.entries(params)) if (v !== void 0) form.append(k, String(v));
+    const res = await this.backend.call("POST", "watermarks", form);
+    return await res.json();
+  }
+  list() {
+    return json(this.backend, "GET", "watermarks");
+  }
+  get(watermarkId) {
+    return json(this.backend, "GET", `watermarks/${enc(watermarkId)}`);
+  }
+  async delete(watermarkId) {
+    await this.backend.call("DELETE", `watermarks/${enc(watermarkId)}`);
+  }
+};
+var StreamBinding = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+    this.videos = new StreamVideos(backend);
+    this.watermarks = new StreamWatermarks(backend);
+  }
+  kind = "stream";
+  videos;
+  watermarks;
+  video(id) {
+    return new StreamVideoHandle(this.backend, id);
+  }
+  /** Copies a video from a URL. */
+  upload(url, params = {}) {
+    return json(this.backend, "POST", "upload", { ...params, url });
+  }
+  /** A one-time upload URL for a client; `maxDurationSeconds` is required. */
+  createDirectUpload(params) {
+    if (typeof params?.maxDurationSeconds !== "number")
+      return Promise.reject(
+        new StreamBadRequestError(BAD_REQUEST, 400, "maxDurationSeconds is required")
+      );
+    return json(this.backend, "POST", "direct_upload", params);
+  }
+  /** A new video from part of another (opngw's addition; Cloudflare's REST API has it). */
+  clip(id, params) {
+    return json(this.backend, "POST", "clip", { ...params, id });
+  }
+};
+
+// src/media.ts
+var MediaError = class extends Error {
+  name = "MediaError";
+  code;
+  constructor(code, message, options) {
+    super(message, options);
+    this.code = code;
+  }
+};
+var MEDIA_MAX_INPUT = 1e8;
+var MODES = ["video", "spritesheet", "frame", "audio"];
+var FITS = ["contain", "cover", "scale-down"];
+function checkMediaOptions(options) {
+  const bad = (m) => new MediaError(9401, m);
+  for (const side of ["width", "height"]) {
+    const v = options.transform[side];
+    if (v === void 0) continue;
+    if (!Number.isInteger(v) || v < 10 || v > 2e3) throw bad(`${side} must be 10\u20132000`);
+  }
+  const fit = options.transform.fit;
+  if (fit !== void 0 && !FITS.includes(fit))
+    throw bad("fit must be contain, cover or scale-down");
+  const mode = options.output.mode ?? "video";
+  if (!MODES.includes(mode)) throw bad("mode must be video, frame, spritesheet or audio");
+  const format = options.output.format;
+  if (format !== void 0) {
+    const ok = mode === "frame" ? format === "jpg" || format === "png" : mode === "audio" && format === "m4a";
+    if (!ok) throw bad("format is jpg or png for frames and m4a for audio");
+  }
+  if (options.output.audio === false && mode === "audio")
+    throw bad("audio cannot be false in audio mode");
+  const count = options.output.imageCount;
+  if (count !== void 0 && (!Number.isInteger(count) || count < 1 || count > 100))
+    throw bad("imageCount must be 1\u2013100");
+}
+async function readAll3(stream2) {
+  const chunks = [];
+  let size = 0;
+  const reader = stream2.getReader();
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MEDIA_MAX_INPUT) {
+      await reader.cancel();
+      throw new MediaError(9402, "the input is larger than 100 MB");
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+var MediaTransformationResult = class {
+  constructor(run) {
+    this.run = run;
+  }
+  answer;
+  result() {
+    this.answer ??= this.run();
+    return this.answer;
+  }
+  /** The output's bytes. */
+  async media() {
+    const { body } = await this.result();
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(body);
+        controller.close();
+      }
+    });
+  }
+  /** The output as a response with its `content-type`. */
+  async response() {
+    const { body, contentType } = await this.result();
+    return new Response(body, {
+      headers: { "content-type": contentType }
+    });
+  }
+  async contentType() {
+    return (await this.result()).contentType;
+  }
+};
+var MediaTransformationGenerator = class {
+  constructor(transformer) {
+    this.transformer = transformer;
+  }
+  output(output = {}) {
+    return this.transformer.output(output);
+  }
+};
+var MediaTransformer = class {
+  constructor(backend, input) {
+    this.backend = backend;
+    this.input = input;
+  }
+  options = {};
+  used = false;
+  transform(transform = {}) {
+    this.options = { ...transform };
+    return new MediaTransformationGenerator(this);
+  }
+  /** The output; the options are checked here, the input is read and sent on the first read. */
+  output(output = {}) {
+    if (this.used) throw new MediaError(9401, "the input was already used; call input() again");
+    this.used = true;
+    const wire = { transform: this.options, output: { ...output } };
+    checkMediaOptions(wire);
+    return new MediaTransformationResult(
+      async () => this.backend.transform(wire, await readAll3(this.input))
+    );
+  }
+};
+var MediaBinding = class {
+  constructor(name, backend) {
+    this.name = name;
+    this.backend = backend;
+  }
+  kind = "media";
+  /** Starts a transformation of a video (or audio) input. */
+  input(media2) {
+    return new MediaTransformer(this.backend, media2);
   }
 };
 
@@ -933,6 +1287,66 @@ var BindingsRpc = class {
     const res = await this.expectOk(await this.call(this.browserUrl(name, path), init, ctx), ctx);
     return res.json();
   }
+  // --- Stream and media (ADR-0131 §7) -------------------------------------------------------
+  /** The RPC's error envelope: `{"error": {"code", "message", "status"}}` (or the header). */
+  async envelope(response) {
+    let code = "";
+    let message = "";
+    let number;
+    try {
+      const body = await response.clone().json();
+      if (typeof body.error?.code === "string") code = body.error.code;
+      if (typeof body.error?.message === "string") message = body.error.message;
+      if (typeof body.error?.status === "number") number = body.error.status;
+    } catch {
+    }
+    code ||= response.headers.get(ERROR_HEADER) ?? "";
+    message ||= response.statusText || `HTTP ${response.status}`;
+    return { code, message, number };
+  }
+  /**
+   * `method /v1/stream/{name}/{path}`: the successful answer; a failure throws Cloudflare's
+   * stream error for its code (see {@link streamError}).
+   */
+  async streamCall(name, method, path, body, contentType) {
+    const ctx = `stream ${name}`;
+    const init = { method };
+    if (body !== void 0) init.body = body;
+    if (contentType) init.headers = { "content-type": contentType };
+    const res = await this.call(
+      `${this.baseUrl}/v1/stream/${encodeURIComponent(name)}/${path}`,
+      init,
+      ctx
+    );
+    if (res.ok) return res;
+    const e = await this.envelope(res);
+    throw streamError(res.status, e.code, e.message, e.number);
+  }
+  /**
+   * `POST /v1/media/{name}/transform`, multipart: `options` (JSON `{transform, output}`) and
+   * `input`; the output and its content type. `media_<n>` failures are Cloudflare's MediaError.
+   */
+  async mediaTransform(name, options, input) {
+    const ctx = `media ${name}`;
+    const form = new FormData();
+    form.append("options", new Blob([JSON.stringify(options)], { type: "application/json" }));
+    form.append("input", new Blob([input]), "input");
+    const res = await this.call(
+      `${this.baseUrl}/v1/media/${encodeURIComponent(name)}/transform`,
+      { method: "POST", body: form },
+      ctx
+    );
+    if (!res.ok) {
+      const e = await this.envelope(res);
+      const m = /^media_(\d+)$/.exec(e.code);
+      if (m) throw new MediaError(Number(m[1]), e.message);
+      throw await errorFromResponse(res, ctx);
+    }
+    return {
+      body: new Uint8Array(await res.arrayBuffer()),
+      contentType: res.headers.get("content-type") ?? "application/octet-stream"
+    };
+  }
   // --- Services -----------------------------------------------------------------------------
   /** `ANY /v1/service/{name}/{path}` (see {@link serviceCall}). */
   service(name, pathAndQuery, init) {
@@ -1150,8 +1564,8 @@ function makeObject(o) {
   if (o.version) obj.version = o.version;
   return obj;
 }
-function withBody(object, stream) {
-  const response = new Response(stream);
+function withBody(object, stream2) {
+  const response = new Response(stream2);
   return Object.assign(object, {
     get body() {
       return response.body ?? new ReadableStream();
@@ -2728,7 +3142,7 @@ function unsupportedInOpngw(what) {
 function browser(env) {
   const base = `${BASE}/v1/browser/${encodeURIComponent(env.name)}`;
   const send = (path, init) => env.rpc.fetch(`${base}${path}`, init);
-  const json = async (path, init) => {
+  const json2 = async (path, init) => {
     const res = await send(path, init);
     if (!res.ok) throw await errorFromResponse(res, `browser ${env.name}`);
     return res.json();
@@ -2742,7 +3156,7 @@ function browser(env) {
   const acquire = async (options) => {
     checkOptions(options);
     const query = options?.keepAlive !== void 0 ? `?keep_alive=${options.keepAlive}` : "";
-    return await json(`/v1/devtools/browser${query}`, { method: "POST" });
+    return await json2(`/v1/devtools/browser${query}`, { method: "POST" });
   };
   const connectSession = (sessionId) => Promise.resolve({
     sessionId,
@@ -2763,7 +3177,7 @@ function browser(env) {
     acquire,
     launch: async (options) => connectSession((await acquire(options)).sessionId),
     connectSession,
-    listSessions: async () => (await json("/v1/sessions")).sessions ?? [],
+    listSessions: async () => (await json2("/v1/sessions")).sessions ?? [],
     getSession: async (sessionId) => {
       const res = await send(session(sessionId));
       if (res.status === 404) {
@@ -2774,9 +3188,9 @@ function browser(env) {
       if (!res.ok) throw await errorFromResponse(res, `browser ${env.name}`);
       return await res.json();
     },
-    closeSession: (sessionId) => json(session(sessionId), { method: "DELETE" }),
-    history: async () => (await json("/v1/history")).history ?? [],
-    limits: () => json("/v1/limits"),
+    closeSession: (sessionId) => json2(session(sessionId), { method: "DELETE" }),
+    history: async () => (await json2("/v1/history")).history ?? [],
+    limits: () => json2("/v1/limits"),
     quickAction: (action, body) => send(`/quick/${encodeURIComponent(action)}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2788,7 +3202,7 @@ function browser(env) {
       if (options?.liveViewUrlExpiresInMs !== void 0) {
         query.set("expires_in_ms", String(options.liveViewUrlExpiresInMs));
       }
-      return await json(`${session(sessionId)}/live_view?${query}`);
+      return await json2(`${session(sessionId)}/live_view?${query}`);
     },
     script: () => {
       throw unsupportedInOpngw("script");
@@ -2797,6 +3211,18 @@ function browser(env) {
       throw unsupportedInOpngw("devtools");
     }
   };
+}
+function stream(env) {
+  const rpc = rpcOf(env);
+  return new StreamBinding(env.name, {
+    call: (method, path, body, contentType) => rpc.streamCall(env.name, method, path, body, contentType)
+  });
+}
+function media(env) {
+  const rpc = rpcOf(env);
+  return new MediaBinding(env.name, {
+    transform: (options, input) => rpc.mediaTransform(env.name, options, input)
+  });
 }
 function queue(env) {
   const rpc = rpcOf(env);
@@ -2866,10 +3292,12 @@ export {
   durable_object,
   images,
   kv,
+  media,
   postgres,
   queue,
   service,
   sqlite,
+  stream,
   vectorize,
   workflow
 };
