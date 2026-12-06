@@ -4,7 +4,7 @@ fn plan(sockets: Option<&str>) -> Plan {
     Plan {
         spec: "0123456789abcdef".into(),
         experimental: false,
-        archive: Vec::new(),
+        archive: Archive::default(),
         serves: BTreeMap::from([
             ("shop-edge".to_owned(), 8100),
             ("shop-web".to_owned(), 8101),

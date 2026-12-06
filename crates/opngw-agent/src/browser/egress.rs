@@ -160,6 +160,15 @@ impl Egress {
         gateway: IpAddr,
         denied_hosts: Vec<String>,
     ) -> Result<Arc<Self>, String> {
+        // The gateway is the host's address on the browsers' bridge: a runner in a container
+        // of its own network namespace (the compose installation) cannot listen on it.
+        if !is_own(gateway) {
+            return Err(format!(
+                "the browsers' gateway {gateway} is not an address of this runner (it runs in a \
+                 container without the host network), so it cannot serve their egress proxy; \
+                 Browser Run needs a runner on the host network"
+            ));
+        }
         let listener = TcpListener::bind(SocketAddr::new(gateway, 0))
             .await
             .map_err(|e| format!("egress proxy on {gateway}: {e}"))?;

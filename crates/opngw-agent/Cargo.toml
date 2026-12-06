@@ -39,7 +39,7 @@ str0m.workspace = true
 # PostgreSQL for vector indexes (opngw ADR-0126).
 sqlx = { workspace = true, features = ["postgres", "json"] }
 time.workspace = true
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tonic.workspace = true
 tokio-rustls.workspace = true
 tokio-stream.workspace = true

@@ -163,33 +163,57 @@ fn pax_path(data: &[u8]) -> Option<String> {
     None
 }
 
-/// Regular files of an archive, by path with the first component (the archived directory's own
-/// name) removed. Directories are implied; links and devices are refused, as are paths that
-/// leave the archive and more than `max_files` files or `max_bytes` bytes.
-pub fn files(
-    archive: &[u8],
+/// Longest PAX or GNU long-name entry the reader takes into memory.
+const MAX_META: u64 = 1 << 20;
+
+/// Skips exactly `length` bytes, or fails on a truncated archive.
+fn skip<R: Read>(reader: &mut R, length: u64) -> Result<(), String> {
+    let skipped =
+        std::io::copy(&mut reader.take(length), &mut std::io::sink()).map_err(|e| e.to_string())?;
+    if skipped == length {
+        Ok(())
+    } else {
+        Err("truncated tar archive".into())
+    }
+}
+
+/// Fills `block` from `reader`; `false` at the end of the stream (no byte read).
+fn read_block<R: Read>(reader: &mut R, block: &mut [u8; BLOCK]) -> Result<bool, String> {
+    let mut filled = 0;
+    while filled < BLOCK {
+        match reader.read(&mut block[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err("truncated tar archive".into()),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(true)
+}
+
+/// Walks the regular files of an archive streamed from `reader`, by path with the first
+/// component (the archived directory's own name) removed, and hands each to `file` with a reader
+/// of exactly its bytes. Directories are implied; links and devices are refused, as are paths
+/// that leave the archive and more than `max_files` files or `max_bytes` bytes (an error that
+/// starts with `too_large:`, checked before the file is handed on). Memory stays bounded: only
+/// headers and long names are buffered.
+pub fn read<R: Read>(
+    mut reader: R,
     max_files: usize,
     max_bytes: u64,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut out = Vec::new();
+    mut file: impl FnMut(&str, &mut dyn Read, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut count = 0usize;
     let mut total = 0u64;
-    let mut at = 0usize;
     let mut long_name: Option<String> = None;
-    while at + BLOCK <= archive.len() {
-        let h = &archive[at..at + BLOCK];
-        if h.iter().all(|b| *b == 0) {
-            break;
+    let mut h = [0u8; BLOCK];
+    loop {
+        if !read_block(&mut reader, &mut h)? || h.iter().all(|b| *b == 0) {
+            return Ok(());
         }
         let size = number(&h[124..136])?;
         let kind = h[156];
-        let start = at + BLOCK;
-        let length = usize::try_from(size).map_err(|_| "tar entry too large")?;
-        let end = start
-            .checked_add(length)
-            .filter(|end| *end <= archive.len())
-            .ok_or("truncated tar archive")?;
-        let data = &archive[start..end];
-        at = start + length.div_ceil(BLOCK) * BLOCK;
         let mut name = text(&h[0..100]);
         if &h[257..262] == b"ustar" {
             let prefix = text(&h[345..500]);
@@ -201,15 +225,30 @@ pub fn files(
             name = long;
         }
         match kind {
-            b'x' => {
-                long_name = pax_path(data);
+            b'x' | b'L' => {
+                if size > MAX_META {
+                    return Err(format!("tar entry {name:?} has an oversized header"));
+                }
+                let mut data = Vec::new();
+                (&mut reader)
+                    .take(size)
+                    .read_to_end(&mut data)
+                    .map_err(|e| e.to_string())?;
+                if data.len() as u64 != size {
+                    return Err("truncated tar archive".into());
+                }
+                skip(&mut reader, size.next_multiple_of(BLOCK as u64) - size)?;
+                long_name = if kind == b'x' {
+                    pax_path(&data)
+                } else {
+                    Some(text(&data))
+                };
                 continue;
             }
-            b'L' => {
-                long_name = Some(text(data));
+            b'g' | b'5' => {
+                skip(&mut reader, size.next_multiple_of(BLOCK as u64))?;
                 continue;
             }
-            b'g' | b'5' => continue,
             b'0' | 0 => {}
             _ => return Err(format!("tar entry {name:?} is not a regular file")),
         }
@@ -227,16 +266,66 @@ pub fn files(
         {
             return Err(format!("tar entry {name:?} has an unusable path"));
         }
-        total += size;
-        if out.len() >= max_files || total > max_bytes {
+        count += 1;
+        total = total.saturating_add(size);
+        if count > max_files || total > max_bytes {
             return Err(format!(
-                "more than {max_files} files or {} MiB",
+                "too_large: more than {max_files} files or {} MiB",
                 max_bytes >> 20
             ));
         }
-        out.push((relative, data.to_vec()));
+        let mut data = (&mut reader).take(size);
+        file(&relative, &mut data, size)?;
+        // Whatever `file` left unread, then the padding.
+        std::io::copy(&mut data, &mut std::io::sink()).map_err(|e| e.to_string())?;
+        if data.limit() != 0 {
+            return Err("truncated tar archive".into());
+        }
+        skip(&mut reader, size.next_multiple_of(BLOCK as u64) - size)?;
     }
+}
+
+/// [`read`] into memory, for small archives.
+#[cfg(test)]
+pub fn files(
+    archive: &[u8],
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    read(archive, max_files, max_bytes, |name, data, _| {
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        out.push((name.to_owned(), bytes));
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// [`read`] onto disk below `dest` (created; files stream straight to their place).
+pub fn extract<R: Read>(
+    reader: R,
+    dest: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    read(reader, max_files, max_bytes, |name, data, size| {
+        let path = dest.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::io::BufWriter::new(
+            std::fs::File::create(&path).map_err(|e| format!("{name}: {e}"))?,
+        );
+        let copied = std::io::copy(data, &mut out).map_err(|e| format!("{name}: {e}"))?;
+        out.flush().map_err(|e| format!("{name}: {e}"))?;
+        if copied == size {
+            Ok(())
+        } else {
+            Err("truncated tar archive".into())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -293,6 +382,33 @@ mod tests {
         );
         let mut writer = Writer::new(Vec::new());
         assert!(writer.bytes(&"x".repeat(MAX_NAME + 1), b"").is_err());
+    }
+
+    #[test]
+    fn archives_stream_onto_disk() {
+        let dir = std::env::temp_dir().join(format!("opngw-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut writer = Writer::new(Vec::new());
+        writer.directory("opngw/").unwrap();
+        writer.bytes("opngw/assets.json", b"{}").unwrap();
+        writer
+            .bytes("opngw/assets/docs/index.html", &vec![b'x'; 1500])
+            .unwrap();
+        let archive = writer.finish().unwrap();
+        extract(archive.as_slice(), &dir, 10, 1 << 20).unwrap();
+        assert_eq!(std::fs::read(dir.join("assets.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dir.join("assets/docs/index.html"))
+                .unwrap()
+                .len(),
+            1500
+        );
+        let error = extract(archive.as_slice(), &dir.join("small"), 10, 1000).unwrap_err();
+        assert!(error.starts_with("too_large:"), "{error}");
+        let error = extract(archive.as_slice(), &dir.join("few"), 1, 1 << 20).unwrap_err();
+        assert!(error.starts_with("too_large:"), "{error}");
+        assert!(extract(&archive[..archive.len() / 2], &dir.join("cut"), 10, 1 << 20).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

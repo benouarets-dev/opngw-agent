@@ -172,7 +172,8 @@ export default {
     }
     const found = resolve(path);
     if (found?.redirect) {
-      return withHeaders(new Response(null, { status: 307, headers: { location: `${found.redirect}${url.search}` } }), url);
+      // Permanent: the canonical form of an HTML path never changes for a deployment.
+      return withHeaders(new Response(null, { status: 308, headers: { location: `${found.redirect}${url.search}` } }), url);
     }
     if (found?.file) return withHeaders(await serve(env, request, found.file), url);
     const mode = CONFIG.not_found_handling ?? "none";

@@ -1277,12 +1277,12 @@ async fn workerd_serves_a_workers_projects_assets_and_workflow_class() {
     assert_eq!(get("/").await.unwrap().2, "home");
     assert_eq!(get("/about").await.unwrap().2, "about");
     let (status, head, _) = get("/about.html").await.unwrap();
-    assert_eq!(status, 307);
+    assert_eq!(status, 308);
     assert!(head.contains("location: /about"), "{head}");
     let (status, head, _) = get("/docs").await.unwrap();
     assert_eq!(
         (status, head.contains("location: /docs/")),
-        (307, true),
+        (308, true),
         "{head}"
     );
     assert_eq!(get("/docs/").await.unwrap().2, "docs");

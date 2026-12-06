@@ -219,7 +219,7 @@ struct Plan {
     spec: String,
     /// workerd runs with `--experimental` (Worker Loaders, opngw ADR-0135 §1).
     experimental: bool,
-    archive: Vec<u8>,
+    archive: Archive,
     serves: BTreeMap<String, u16>,
     fingerprints: BTreeMap<String, String>,
     memory: u64,
@@ -254,6 +254,9 @@ pub struct Hosts {
     /// Whether the last pass started a generation: it is listed, and probed, only in the next
     /// pass, which must come at the fast pace (a woken environment's cold start, ADR-0085).
     created: bool,
+    /// SHA-256 of host archives by [`Archive::key`]: a large asset bundle is read once to
+    /// fingerprint it, not on every pass.
+    archive_sums: HashMap<String, String>,
     /// Groups whose isolates all sleep, and since when (this runner's pass that saw it first).
     asleep_since: HashMap<String, Instant>,
     /// Where restores of Durable Objects come from (opngw ADR-0092): the control plane's channel
@@ -297,6 +300,7 @@ impl Hosts {
             health: HashMap::new(),
             secrets: HashMap::new(),
             created: false,
+            archive_sums: HashMap::new(),
             asleep_since: HashMap::new(),
             backups: None,
             restore_failed: HashMap::new(),
@@ -636,7 +640,7 @@ impl Hosts {
             _ => Vec::new(),
         };
         let mut workers = Vec::new();
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
         let mut memory = BASE_MEMORY;
         let mut cpu_millis = 0u32;
         let mut heap = 0u64;
@@ -670,8 +674,8 @@ impl Hosts {
             }
             let index = u16::try_from(workers.len()).map_err(|_| "too many isolates")?;
             let dir = format!("w/{}", w.id);
-            for (name, data) in bundle {
-                files.push((format!("{dir}/{name}"), data));
+            for (name, source) in bundle {
+                files.push((format!("{dir}/{name}"), source));
             }
             let bytes = w.memory_bytes.unwrap_or(DEFAULT_MEMORY);
             memory += bytes;
@@ -738,44 +742,12 @@ impl Hosts {
         };
         let config = workerd::render(&host);
         let experimental = host.experimental();
-        let mut writer = crate::tar::Writer::new(Vec::new());
-        writer.directory("opngw-workerd/")?;
-        writer.bytes("opngw-workerd/config.capnp", config.as_bytes())?;
-        if !tenants.is_empty() {
-            writer.bytes(
-                &format!("opngw-workerd/{}", workerd::BINDINGS_FILE),
-                workerd::BINDINGS_JS.as_bytes(),
-            )?;
-            writer.bytes(
-                &format!("opngw-workerd/{}", workerd::CLOUDFLARE_FILE),
-                workerd::CLOUDFLARE_JS.as_bytes(),
-            )?;
-        }
-        let mut dirs = BTreeSet::new();
-        for (path, _) in &files {
-            let mut prefix = String::new();
-            for part in path
-                .split('/')
-                .rev()
-                .skip(1)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                prefix = if prefix.is_empty() {
-                    part.to_owned()
-                } else {
-                    format!("{prefix}/{part}")
-                };
-                if dirs.insert(prefix.clone()) {
-                    writer.directory(&format!("opngw-workerd/{prefix}/"))?;
-                }
-            }
-        }
-        for (path, data) in &files {
-            writer.bytes(&format!("opngw-workerd/{path}"), data)?;
-        }
-        let archive = writer.finish()?;
+        let archive = Archive {
+            config,
+            bindings: !tenants.is_empty(),
+            files,
+        };
+        let archive_sum = self.archive_sum(&archive).await?;
         let sockets = match (self.settings.sharing, tenants.first()) {
             (_, None) => None,
             (Sharing::Tenant, Some(tenant)) => Some(tenant.clone()),
@@ -794,7 +766,7 @@ impl Hosts {
             "objects": objects,
             "restore": restore.as_ref().map(|r| &r.id),
             "imports": imports.iter().map(|r| &r.id).collect::<Vec<_>>(),
-            "archive": workerd::hex(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref()),
+            "archive": archive_sum,
             // A new version whose bundle is byte for byte the old one's (a rebuild) still gets
             // a generation of its own: the report names the version a generation runs.
             "fingerprints": fingerprints,
@@ -819,6 +791,30 @@ impl Hosts {
         }))
     }
 
+    /// SHA-256 of `archive`'s bytes (part of the spec, so a host is recreated when they
+    /// change): computed by streaming it once per [`Archive::key`] (bundle files sit under
+    /// their image digest and never change), then remembered.
+    async fn archive_sum(&mut self, archive: &Archive) -> Result<String, String> {
+        let key = archive.key();
+        if let Some(sum) = self.archive_sums.get(&key) {
+            return Ok(sum.clone());
+        }
+        let content = archive.clone();
+        let sum = tokio::task::spawn_blocking(move || {
+            let sink = content.write(Sha256Writer(ring::digest::Context::new(
+                &ring::digest::SHA256,
+            )))?;
+            Ok::<_, String>(workerd::hex(sink.0.finish().as_ref()))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if self.archive_sums.len() >= 256 {
+            self.archive_sums.clear();
+        }
+        self.archive_sums.insert(key, sum.clone());
+        Ok(sum)
+    }
+
     /// Modules, files and secret values of one isolate.
     async fn prepare(
         &mut self,
@@ -826,7 +822,7 @@ impl Hosts {
     ) -> Result<
         (
             Vec<workerd::Module>,
-            Vec<(String, Vec<u8>)>,
+            Vec<(String, PathBuf)>,
             BTreeMap<String, String>,
             PathBuf,
         ),
@@ -839,9 +835,12 @@ impl Hosts {
         let files = modules
             .iter()
             .map(|m| {
-                std::fs::read(dir.join(&m.name))
-                    .map(|data| (m.name.clone(), data))
-                    .map_err(|e| format!("bundle: {e}"))
+                let path = dir.join(&m.name);
+                if path.is_file() {
+                    Ok((m.name.clone(), path))
+                } else {
+                    Err(format!("bundle: {} is missing", m.name))
+                }
             })
             .collect::<Result<Vec<_>, _>>()?;
         let secrets = self.secret_values(&d.workload).await?;
@@ -851,11 +850,7 @@ impl Hosts {
     /// `/opngw` of a Workers project's bundle image (opngw ADR-0122 §4): copied out once next to
     /// the bundle (`bundles/<digest>.opngw`, empty for images without it).
     async fn extras(&self, image: &str) -> Result<PathBuf, String> {
-        let digest = image
-            .rsplit_once("sha256:")
-            .map(|(_, d)| d.to_owned())
-            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("the bundle image is not pinned by digest")?;
+        let digest = pinned_digest(image)?;
         let dir = self
             .state_dir
             .join("bundles")
@@ -863,9 +858,48 @@ impl Hosts {
         if dir.is_dir() {
             return Ok(dir);
         }
-        // `bundle` pulled the image already. A container of this name left behind by an attempt
-        // that was cancelled between create and remove would block every later one.
-        let name = format!("opngw-extras-{}", &digest[..16]);
+        // `bundle` pulled the image already.
+        match self
+            .copy_out(
+                image,
+                "extras",
+                "/opngw",
+                &dir,
+                (EXTRAS_FILES, EXTRAS_BYTES),
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.starts_with("too_large:") => return Err(error),
+            // An image without /opngw (not built by the wrangler preset).
+            Err(error) if error.starts_with(NO_PATH) => {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            }
+            Err(error) => return Err(format!("bundle /opngw: {error}")),
+        }
+        Ok(dir)
+    }
+
+    /// `path` of `image` copied onto disk at `dir` through a stopped container: the archive
+    /// streams into a file next to it and is unpacked from there into `<dir>.partial`, renamed
+    /// into place when complete. Memory stays bounded whatever the bundle's size (an asset
+    /// bundle can hold 20 000 files and 512 MiB); `limits` (files, bytes) cap the disk use, an
+    /// error starting with `too_large:` past them. A missing `path` fails with [`NO_PATH`].
+    async fn copy_out(
+        &self,
+        image: &str,
+        kind: &str,
+        path: &str,
+        dir: &std::path::Path,
+        (max_files, max_bytes): (usize, u64),
+    ) -> Result<(), String> {
+        let digest = pinned_digest(image)?;
+        let bundles = self.state_dir.join("bundles");
+        std::fs::create_dir_all(&bundles).map_err(|e| e.to_string())?;
+        // A container of this name left behind by an attempt that was cancelled between create
+        // and remove would block every later one (409 Conflict). Created, never started: the
+        // image may have no command at all.
+        let name = format!("opngw-{kind}-{}", &digest[..16]);
         let _ = self.docker.remove(&name).await;
         let id = self
             .docker
@@ -879,35 +913,59 @@ impl Hosts {
                 }),
             )
             .await?;
-        let archive = self
+        let base = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let archive = bundles.join(format!(".{base}.tar"));
+        // The archive is a little larger than its files: a header per file, padding per block.
+        let headroom = u64::try_from(max_files)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1024);
+        let copied = self
             .docker
-            .get_archive(
+            .get_archive_to(
                 &id,
-                "/opngw",
-                usize::try_from(EXTRAS_BYTES).unwrap_or(usize::MAX) + (16 << 20),
+                path,
+                &archive,
+                max_bytes.saturating_add(headroom).saturating_add(16 << 20),
             )
             .await;
         let _ = self.docker.remove(&id).await;
-        let files = match archive {
-            Ok(archive) => crate::tar::files(&archive, EXTRAS_FILES, EXTRAS_BYTES)?,
-            // An image without /opngw (not built by the wrangler preset).
-            Err(_) => Vec::new(),
-        };
-        let partial = self
-            .state_dir
-            .join("bundles")
-            .join(format!(".{digest}.opngw.partial"));
-        let _ = std::fs::remove_dir_all(&partial);
-        std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-        for (name, data) in files {
-            let path = partial.join(&name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&path, data).map_err(|e| e.to_string())?;
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(&archive);
+            return Err(
+                if error.contains("Could not find the file") || error.contains("404") {
+                    format!("{NO_PATH}: {error}")
+                } else {
+                    error
+                },
+            );
         }
-        std::fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
-        Ok(dir)
+        let partial = bundles.join(format!(".{base}.partial"));
+        let target = dir.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&partial);
+            let result = std::fs::File::open(&archive)
+                .map_err(|e| e.to_string())
+                .and_then(|file| {
+                    crate::tar::extract(
+                        std::io::BufReader::new(file),
+                        &partial,
+                        max_files,
+                        max_bytes,
+                    )
+                })
+                .and_then(|()| std::fs::rename(&partial, &target).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_file(&archive);
+            if result.is_err() {
+                let _ = std::fs::remove_dir_all(&partial);
+            }
+            result
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn secret_values(&mut self, w: &Workload) -> Result<BTreeMap<String, String>, String> {
@@ -943,15 +1001,16 @@ impl Hosts {
     /// The bundle of an image: `/worker` copied out once into the state directory.
     async fn bundle(&self, image: &str) -> Result<PathBuf, String> {
         // `name@sha256:…` (assignments) or an image id `sha256:…`.
-        let digest = image
-            .rsplit_once("sha256:")
-            .map(|(_, d)| d.to_owned())
-            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("the bundle image is not pinned by digest")?;
+        let digest = pinned_digest(image)?;
         let dir = self.state_dir.join("bundles").join(&digest);
         if dir.is_dir() {
             return Ok(dir);
         }
+        // A bundle whose preparation ended the runner (out of memory) before is not tried again
+        // for a while: the runner keeps serving every other isolate (no crash loop) and reports
+        // this one failed.
+        let attempts = Attempts::new(&self.state_dir.join("bundles"), &digest);
+        attempts.begin()?;
         if !self.docker.has_image(image).await? {
             let registry = repository(image)
                 .split('/')
@@ -968,48 +1027,24 @@ impl Hosts {
             tracing::info!(image, "pulling an isolate bundle");
             self.docker.pull(image, auth.as_ref()).await?;
         }
-        // Created, never started: the image may have no command at all. A container of this name
-        // left behind by an attempt that was cancelled between create and remove would block
-        // every later one (409 Conflict).
-        let name = format!("opngw-bundle-{}", &digest[..16]);
-        let _ = self.docker.remove(&name).await;
-        let id = self
-            .docker
-            .create(
-                &name,
-                &json!({
-                    "Image": image,
-                    "Entrypoint": ["/opngw-never-runs"],
-                    "Labels": { "com.opngw.bundle": "true" },
-                    "NetworkDisabled": true,
-                }),
-            )
-            .await?;
-        let archive = self
-            .docker
-            .get_archive(
-                &id,
+        let copied = self
+            .copy_out(
+                image,
+                "bundle",
                 "/worker",
-                usize::try_from(workerd::MAX_BYTES).unwrap_or(usize::MAX) + (16 << 20),
+                &dir,
+                (workerd::MAX_FILES, workerd::MAX_BYTES),
             )
-            .await;
-        let _ = self.docker.remove(&id).await;
-        let archive = archive.map_err(|e| format!("the bundle image has no /worker: {e}"))?;
-        let files = crate::tar::files(&archive, workerd::MAX_FILES, workerd::MAX_BYTES)?;
-        let partial = self
-            .state_dir
-            .join("bundles")
-            .join(format!(".{digest}.partial"));
-        let _ = std::fs::remove_dir_all(&partial);
-        for (name, data) in files {
-            let path = partial.join(&name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&path, data).map_err(|e| e.to_string())?;
-        }
-        std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-        std::fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
+            .await
+            .map_err(|e| {
+                if e.starts_with(NO_PATH) {
+                    format!("the bundle image has no /worker: {e}")
+                } else {
+                    e
+                }
+            });
+        attempts.end();
+        copied?;
         Ok(dir)
     }
 
@@ -1059,7 +1094,22 @@ impl Hosts {
         let name = format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]);
         let id = self.docker.create(&name, &config).await?;
         let archive = self.state_dir.join(format!(".isolates-{}.tar", plan.spec));
-        std::fs::write(&archive, &plan.archive).map_err(|e| e.to_string())?;
+        let written = {
+            let (content, path) = (plan.archive.clone(), archive.clone());
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+                let mut out = content.write(std::io::BufWriter::new(file))?;
+                std::io::Write::flush(&mut out).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        };
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&archive);
+            let _ = self.docker.remove(&id).await;
+            return Err(error);
+        }
         let copied = self.docker.put_archive(&id, "/etc", &archive).await;
         let _ = std::fs::remove_file(&archive);
         if let Err(error) = copied {
@@ -1412,12 +1462,13 @@ const EXTRAS_FILES: usize = 20_100;
 const EXTRAS_BYTES: u64 = 512 << 20;
 
 /// Reads `/opngw` of a bundle (opngw ADR-0122 §5) into the isolate's runtime: the assets
-/// manifest and D1 migrations; returns the asset files for the host's archive under `prefix`.
+/// manifest and D1 migrations; returns the asset files for the host's archive under `prefix`
+/// (where they are on disk: the archive streams them, they are never all in memory).
 fn runtime_extras(
     dir: &std::path::Path,
     runtime: &mut workerd::Runtime,
     prefix: &str,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<Vec<(String, PathBuf)>, String> {
     let read_json = |name: &str| -> Result<Option<serde_json::Value>, String> {
         match std::fs::read(dir.join(name)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1445,11 +1496,148 @@ fn runtime_extras(
         {
             return Err(format!("asset {path:?} has an unusable path"));
         }
-        let data = std::fs::read(dir.join("assets").join(relative))
-            .map_err(|e| format!("asset {path}: {e}"))?;
-        files.push((format!("{prefix}/{relative}"), data));
+        let source = dir.join("assets").join(relative);
+        if !source.is_file() {
+            return Err(format!("asset {path}: not in the bundle"));
+        }
+        files.push((format!("{prefix}/{relative}"), source));
     }
     Ok(files)
+}
+
+/// The files of an isolate host (`/etc/opngw-workerd`): its configuration, the bindings shims
+/// when an isolate has bindings, and bundle and asset files by where they are on disk.
+#[derive(Debug, Clone, Default)]
+struct Archive {
+    config: String,
+    bindings: bool,
+    files: Vec<(String, PathBuf)>,
+}
+
+impl Archive {
+    /// Writes the tar archive, streaming each file from disk.
+    fn write<W: std::io::Write>(&self, out: W) -> Result<W, String> {
+        let mut writer = crate::tar::Writer::new(out);
+        writer.directory("opngw-workerd/")?;
+        writer.bytes("opngw-workerd/config.capnp", self.config.as_bytes())?;
+        if self.bindings {
+            writer.bytes(
+                &format!("opngw-workerd/{}", workerd::BINDINGS_FILE),
+                workerd::BINDINGS_JS.as_bytes(),
+            )?;
+            writer.bytes(
+                &format!("opngw-workerd/{}", workerd::CLOUDFLARE_FILE),
+                workerd::CLOUDFLARE_JS.as_bytes(),
+            )?;
+        }
+        let mut dirs = BTreeSet::new();
+        for (path, _) in &self.files {
+            let mut prefix = String::new();
+            let parts: Vec<&str> = path.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                prefix = if prefix.is_empty() {
+                    (*part).to_owned()
+                } else {
+                    format!("{prefix}/{part}")
+                };
+                if dirs.insert(prefix.clone()) {
+                    writer.directory(&format!("opngw-workerd/{prefix}/"))?;
+                }
+            }
+        }
+        for (path, source) in &self.files {
+            writer.file(&format!("opngw-workerd/{path}"), source)?;
+        }
+        writer.finish()
+    }
+
+    /// What the archive's bytes follow from: the configuration, the shims and which file goes
+    /// where (the sources are content-addressed by image digest).
+    fn key(&self) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(self.config.as_bytes());
+        ctx.update(&[0, u8::from(self.bindings)]);
+        for (path, source) in &self.files {
+            ctx.update(path.as_bytes());
+            ctx.update(&[0]);
+            ctx.update(source.as_os_str().as_encoded_bytes());
+            ctx.update(&[0]);
+        }
+        workerd::hex(ctx.finish().as_ref())
+    }
+}
+
+/// A writer that only hashes.
+struct Sha256Writer(ring::digest::Context);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The start of the error of [`Hosts::copy_out`] for a path the image lacks.
+const NO_PATH: &str = "not in the image";
+
+/// The digest of an image pinned by digest (`name@sha256:…` or an image id `sha256:…`).
+fn pinned_digest(image: &str) -> Result<String, String> {
+    image
+        .rsplit_once("sha256:")
+        .map(|(_, d)| d.to_owned())
+        .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "the bundle image is not pinned by digest".to_owned())
+}
+
+/// Preparations of a bundle that ended without an outcome (the runner stopped, e.g. killed out
+/// of memory): `bundles/.<digest>.attempts` counts them; it is removed when one finishes.
+struct Attempts(PathBuf);
+
+/// Unfinished preparations after which a bundle is refused, and for how long.
+const MAX_ATTEMPTS: u32 = 3;
+const ATTEMPTS_BACKOFF: Duration = Duration::from_hours(1);
+
+impl Attempts {
+    fn new(bundles: &std::path::Path, digest: &str) -> Self {
+        Self(bundles.join(format!(".{digest}.attempts")))
+    }
+
+    /// Counts one more attempt, or refuses one after [`MAX_ATTEMPTS`] unfinished ones within
+    /// [`ATTEMPTS_BACKOFF`].
+    fn begin(&self) -> Result<(), String> {
+        let recent = std::fs::metadata(&self.0)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age < ATTEMPTS_BACKOFF);
+        let count = if recent {
+            std::fs::read_to_string(&self.0)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if count >= MAX_ATTEMPTS {
+            return Err(format!(
+                "too_large: preparing this bundle stopped the runner {count} times (out of \
+                 memory?); not tried again for an hour"
+            ));
+        }
+        if let Some(parent) = self.0.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&self.0, (count + 1).to_string()).map_err(|e| e.to_string())
+    }
+
+    /// The attempt ended with an outcome (success or an error the runner reports).
+    fn end(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]

@@ -1156,25 +1156,83 @@ impl Docker {
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    /// A tar archive of `path` in a container (`GET /containers/{id}/archive`), at most `max`
-    /// bytes.
-    pub async fn get_archive(&self, id: &str, path: &str, max: usize) -> Result<Bytes, String> {
-        let (status, bytes) = self
-            .call(
-                Method::GET,
-                &format!("/containers/{}/archive?path={}", encode(id), encode(path)),
-                None,
-                &[],
-                PULL,
-            )
-            .await?;
-        if !status.is_success() {
-            return Err(engine_error(status, &bytes));
+    /// A tar archive of `path` in a container streamed into the file `dest` (replaced), failing
+    /// once it passes `max` bytes: memory stays bounded however large the archive is.
+    pub async fn get_archive_to(
+        &self,
+        id: &str,
+        path: &str,
+        dest: &Path,
+        max: u64,
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let uri = format!("/containers/{}/archive?path={}", encode(id), encode(path));
+        let exchange = async {
+            let stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| {
+                    format!("cannot connect to Docker at {}: {e}", self.socket.display())
+                })?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|e| format!("Docker handshake: {e}"))?;
+            tokio::spawn(connection);
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .header("host", "docker")
+                .body(Full::new(Bytes::new()))
+                .map_err(|e| format!("Docker request: {e}"))?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|e| format!("Docker API: {e}"))?;
+            let status = response.status();
+            let mut body = response.into_body();
+            if !status.is_success() {
+                let bytes = body
+                    .collect()
+                    .await
+                    .map_err(|e| format!("Docker API: {e}"))?
+                    .to_bytes();
+                return Err(engine_error(status, &bytes));
+            }
+            let mut file = tokio::io::BufWriter::new(
+                tokio::fs::File::create(dest)
+                    .await
+                    .map_err(|e| format!("{}: {e}", dest.display()))?,
+            );
+            let mut written = 0u64;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| format!("Docker API: {e}"))?;
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                written += data.len() as u64;
+                if written > max {
+                    return Err(format!(
+                        "too_large: {path} is larger than {} MiB",
+                        max >> 20
+                    ));
+                }
+                file.write_all(&data)
+                    .await
+                    .map_err(|e| format!("{}: {e}", dest.display()))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+            Ok(())
+        };
+        let result = tokio::time::timeout(PULL, exchange)
+            .await
+            .map_err(|_| format!("Docker API call {uri} timed out"))
+            .and_then(|r| r);
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(dest).await;
         }
-        if bytes.len() > max {
-            return Err(format!("{path} is larger than {} MiB", max >> 20));
-        }
-        Ok(bytes)
+        result
     }
 
     /// An internal bridge (no route out, no traffic between its containers), recreated when it
