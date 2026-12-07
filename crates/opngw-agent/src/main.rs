@@ -83,6 +83,9 @@ enum Command {
     Database(Box<ServiceArgs>),
     /// Run the WebRTC SFU as a media node (opngw ADR-0155; enroll with a `media` setup key).
     Media(Box<MediaArgs>),
+    /// Build images as a builder node (opngw ADR-0167; enroll with a `builder` setup key): takes
+    /// build jobs only and drives `BuildKit`, without the Docker Engine or workloads.
+    Build(Box<BuildArgs>),
     /// The shared bindings proxy of a runner host (opngw ADR-0083); the runner attaches it to the
     /// environment networks and writes its configuration.
     Bindings {
@@ -237,6 +240,14 @@ struct RunArgs {
         default_value = "/usr/local/bin/buildctl"
     )]
     buildctl: PathBuf,
+    /// Directory on tmpfs for the registry login of each single build (opngw ADR-0167); emptied
+    /// at start.
+    #[arg(
+        long,
+        env = "OPNGW_BUILD_SECRETS_DIR",
+        default_value = "/run/opngw-agent/builds"
+    )]
+    build_secrets_dir: PathBuf,
     /// Container of the shared bindings proxy on this host (opngw ADR-0083); without it the
     /// runner takes no bindings.
     #[arg(long, env = "OPNGW_BINDINGS_CONTAINER")]
@@ -347,6 +358,41 @@ struct MediaArgs {
     /// The address clients reach the media socket at (this host's public address and port).
     #[arg(long, env = "OPNGW_MEDIA_PUBLIC")]
     public_address: std::net::SocketAddr,
+}
+
+/// Options of `opngw-agent build` (opngw ADR-0167).
+#[derive(Debug, clap::Args)]
+struct BuildArgs {
+    #[command(flatten)]
+    service: ServiceArgs,
+    /// `BuildKit` address, e.g. `tcp://buildkit:1234`.
+    #[arg(long, env = "OPNGW_BUILDKIT_ADDR")]
+    buildkit_addr: String,
+    /// Directory with `ca.crt`, `runner.crt` and `runner.key` for `BuildKit`'s mTLS.
+    #[arg(
+        long,
+        env = "OPNGW_BUILDKIT_CERTS",
+        default_value = "/etc/opngw/buildkit"
+    )]
+    buildkit_certs: PathBuf,
+    /// `buildctl` binary.
+    #[arg(
+        long,
+        env = "OPNGW_BUILDCTL",
+        default_value = "/usr/local/bin/buildctl"
+    )]
+    buildctl: PathBuf,
+    /// JSON file with the node's own registry logins (the installation's registry):
+    /// `{ "registry:5000": { "username": "…", "password": "…" } }`.
+    #[arg(long, env = "OPNGW_REGISTRY_AUTH")]
+    registry_auth: Option<PathBuf>,
+    /// Directory on tmpfs for the registry login of each single build; emptied at start.
+    #[arg(
+        long,
+        env = "OPNGW_BUILD_SECRETS_DIR",
+        default_value = "/run/opngw-builder"
+    )]
+    secrets_dir: PathBuf,
 }
 
 /// Options of `opngw-agent storage` and `opngw-agent database`.
@@ -571,39 +617,43 @@ async fn enroll(
             )
         })?
         .into_inner();
-    let node_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .map_err(|error| format!("cannot generate node identity key: {error}"))?;
-    let csr = rcgen::CertificateParams::new(Vec::<String>::new())
-        .and_then(|params| params.serialize_request(&node_key))
-        .and_then(|request| request.pem())
-        .map_err(|error| format!("cannot create node identity CSR: {error}"))?;
-    let mut certify = tonic::Request::new(CertifyRequest {
-        csr_pem: csr,
-        purpose: "node".into(),
-    });
-    certify.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", response.token)
-            .parse()
-            .map_err(|_| "node token contains invalid metadata characters")?,
-    );
-    let identity_chain = client
-        .certify(certify)
-        .await
-        .map_err(|status| format!("node certificate issuance failed: {}", status.message()))?
-        .into_inner()
-        .chain_pem;
     std::fs::create_dir_all(state_dir).map_err(|error| error.to_string())?;
+    // Builder nodes hold no node certificate: their only channel is the build stream (opngw
+    // ADR-0167).
+    if response.role != "builder" {
+        let node_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|error| format!("cannot generate node identity key: {error}"))?;
+        let csr = rcgen::CertificateParams::new(Vec::<String>::new())
+            .and_then(|params| params.serialize_request(&node_key))
+            .and_then(|request| request.pem())
+            .map_err(|error| format!("cannot create node identity CSR: {error}"))?;
+        let mut certify = tonic::Request::new(CertifyRequest {
+            csr_pem: csr,
+            purpose: "node".into(),
+        });
+        certify.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", response.token)
+                .parse()
+                .map_err(|_| "node token contains invalid metadata characters")?,
+        );
+        let identity_chain = client
+            .certify(certify)
+            .await
+            .map_err(|status| format!("node certificate issuance failed: {}", status.message()))?
+            .into_inner()
+            .chain_pem;
+        write_secret(
+            &state_dir.join("node.key"),
+            node_key.serialize_pem().as_bytes(),
+        )?;
+        write_secret(&state_dir.join("node.crt"), identity_chain.as_bytes())?;
+    }
     write_secret(&state_dir.join("node.token"), response.token.as_bytes())?;
     write_secret(
         &state_dir.join("signing.key"),
         response.signing_key.as_bytes(),
     )?;
-    write_secret(
-        &state_dir.join("node.key"),
-        node_key.serialize_pem().as_bytes(),
-    )?;
-    write_secret(&state_dir.join("node.crt"), identity_chain.as_bytes())?;
     if response.approved {
         println!(
             "enrolled node {} ({}, role {})",
@@ -812,6 +862,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         buildkit_addr,
         buildkit_certs,
         buildctl,
+        build_secrets_dir,
         bindings_container,
         bindings_dir,
         bindings_volume,
@@ -843,6 +894,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         address,
         certs: buildkit_certs,
         docker_config: state_dir.join("docker"),
+        secrets_dir: build_secrets_dir,
     });
     run::run(run::Options {
         endpoint,
@@ -942,6 +994,26 @@ async fn storage_command(options: ServiceArgs) -> Result<(), String> {
     .await
 }
 
+async fn build_command(options: BuildArgs) -> Result<(), String> {
+    init_logging(options.service.pretty);
+    let (state_dir, _, _) = options.service.resolved("builder", 0);
+    enroll_if_needed(&options.service, &state_dir).await?;
+    run::build(run::BuildOptions {
+        endpoint: options.service.endpoint,
+        ca: options.service.ca,
+        state_dir: state_dir.clone(),
+        registry_auth: options.registry_auth,
+        builder: build::Builder {
+            buildctl: options.buildctl,
+            address: options.buildkit_addr,
+            certs: options.buildkit_certs,
+            docker_config: state_dir.join("docker"),
+            secrets_dir: options.secrets_dir,
+        },
+    })
+    .await
+}
+
 async fn media_command(options: MediaArgs) -> Result<(), String> {
     init_logging(options.service.pretty);
     let (state_dir, _, _) = options.service.resolved("media", 0);
@@ -993,6 +1065,7 @@ async fn main() -> ExitCode {
         Command::Storage(options) => storage_command(*options).await,
         Command::Database(options) => database_command(*options).await,
         Command::Media(options) => media_command(*options).await,
+        Command::Build(options) => build_command(*options).await,
         Command::Dns {
             file,
             platform_listen,
