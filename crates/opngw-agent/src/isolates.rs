@@ -5,9 +5,11 @@
 //! new container with the new config, created in the background (its archive can take long on a
 //! stalling disk, and the runner keeps probing and reporting meanwhile). It serves once its health
 //! socket answers and every isolate's socket accepts connections; the previous generation serves
-//! until then, stays until the new one has been ready for [`DRAIN`] and is removed then (stopped
-//! with a grace period). When the new generation fails, the previous one keeps serving the
-//! previous versions and the new ones are reported failed. A
+//! until then and stays until the gateways no longer route to it (the control plane's answer to
+//! the runner's report says which addresses they route to) and [`DRAIN`] has passed since, at
+//! most [`MAX_DRAIN`] after the new one first answered; then it is removed (stopped with a grace
+//! period). When the new generation fails, the previous one keeps serving the previous versions
+//! and the new ones are reported failed. A
 //! serving generation whose health socket stops answering for [`WATCHDOG`] (a runaway request
 //! blocks workerd's event loop) is replaced.
 //!
@@ -53,9 +55,12 @@ const DEFAULT_CPU_MILLIS: u32 = 100;
 /// Memory of the workerd process itself on top of its isolates.
 const BASE_MEMORY: u64 = 64 << 20;
 const PIDS_LIMIT: i64 = 256;
+/// How long a previous generation keeps running once no gateway routes to it (requests in flight
+/// finish).
 const DRAIN: Duration = Duration::from_secs(30);
-/// The longest a previous generation keeps running once its successor has answered.
-const MAX_DRAIN: Duration = Duration::from_mins(2);
+/// The longest a previous generation keeps running once its successor has answered, also when
+/// the gateways' routes are not confirmed (a safety net, with a warning).
+const MAX_DRAIN: Duration = Duration::from_mins(10);
 /// A failed restore of Durable Objects is tried again after this (opngw ADR-0092).
 const RESTORE_RETRY: Duration = Duration::from_mins(1);
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -267,6 +272,8 @@ pub struct Hosts {
     /// Whether the last pass started a generation: it is listed, and probed, only in the next
     /// pass, which must come at the fast pace (a woken environment's cold start, ADR-0085).
     created: bool,
+    /// Whether a previous generation waits for its drain (set by the last pass).
+    draining: bool,
     /// SHA-256 of host archives by [`Archive::key`]: a large asset bundle is read once to
     /// fingerprint it, not on every pass.
     archive_sums: HashMap<String, String>,
@@ -285,6 +292,11 @@ pub struct Hosts {
     creating: HashMap<String, Creating>,
     /// The last failed creation of each group: its spec, why and when.
     create_failed: HashMap<String, (String, String, Instant)>,
+    /// The control plane's last answer: which addresses every gateway routes to (`None` while
+    /// unknown).
+    routed: Option<BTreeSet<String>>,
+    /// Since when no gateway routes to a generation, by container id.
+    unrouted_since: HashMap<String, Instant>,
 }
 
 /// A generation being created in the background.
@@ -324,13 +336,30 @@ impl Hosts {
             health: HashMap::new(),
             secrets: HashMap::new(),
             created: false,
+            draining: false,
             archive_sums: HashMap::new(),
             asleep_since: HashMap::new(),
             backups: None,
             restore_failed: HashMap::new(),
             creating: HashMap::new(),
             create_failed: HashMap::new(),
+            routed: None,
+            unrouted_since: HashMap::new(),
         }
+    }
+
+    /// Takes the control plane's answer to a report: which addresses the gateways route to.
+    pub fn routes_acknowledged(&mut self, ack: &crate::classhosts::ReportAck) {
+        self.routed = ack
+            .routes_known
+            .then(|| ack.routed.iter().cloned().collect());
+    }
+
+    /// Whether a previous generation waits for the gateways to route away from it (the runner
+    /// then reports every pass, for the answer).
+    #[must_use]
+    pub fn awaits_routes(&self) -> bool {
+        self.draining
     }
 
     /// Restores Durable Objects from the runner's backup bucket before an object host starts
@@ -506,6 +535,7 @@ impl Hosts {
                 Some(_) => {}
             }
         }
+        self.track_routes(&generations, &current);
         for g in generations
             .iter()
             .filter(|g| !stopped.contains(&g.id) && !pending.contains(&g.group))
@@ -626,8 +656,38 @@ impl Hosts {
         })
     }
 
+    /// Notes since when no gateway routes to each previous generation (one whose group runs
+    /// another spec now) and whether one waits for that.
+    fn track_routes(&mut self, generations: &[Generation], current: &BTreeMap<String, String>) {
+        let previous: Vec<&Generation> = generations
+            .iter()
+            .filter(|g| g.state == "running" && current.get(&g.group).is_some_and(|s| *s != g.spec))
+            .collect();
+        self.draining = !previous.is_empty();
+        self.unrouted_since
+            .retain(|id, _| previous.iter().any(|g| g.id == *id));
+        let Some(routed) = &self.routed else {
+            return;
+        };
+        for g in previous {
+            let addressed = g
+                .serves
+                .values()
+                .any(|port| routed.contains(&format!("{}:{port}", self.publish)));
+            if addressed {
+                self.unrouted_since.remove(&g.id);
+            } else {
+                self.unrouted_since
+                    .entry(g.id.clone())
+                    .or_insert_with(Instant::now);
+            }
+        }
+    }
+
     /// Whether a generation goes: its group has no isolates anymore, it is an older one that
-    /// stopped, or the generation of the current spec has been ready for [`DRAIN`].
+    /// stopped, or the generation of the current spec is ready and no gateway has routed to this
+    /// one for [`DRAIN`]. Without that confirmation it stays, at most [`MAX_DRAIN`] after its
+    /// successor first answered (then it goes with a warning).
     fn retire(
         &self,
         g: &Generation,
@@ -640,19 +700,37 @@ impl Hosts {
         if *spec == g.spec {
             return false;
         }
-        g.state != "running"
-            || generations.iter().any(|n| {
-                n.group == g.group
-                    && n.spec == *spec
-                    && self.health.get(&n.id).is_some_and(|h| {
-                        // Answering for DRAIN, or (when its health flaps, e.g. on a stalling
-                        // disk) running and first answered MAX_DRAIN ago: the previous
-                        // generation never outlives its successor by more than that.
-                        h.ready_since.is_some_and(|since| since.elapsed() >= DRAIN)
-                            || (h.running
-                                && h.first_ok.is_some_and(|first| first.elapsed() >= MAX_DRAIN))
-                    })
-            })
+        if g.state != "running" {
+            return true;
+        }
+        generations.iter().any(|n| {
+            if n.group != g.group || n.spec != *spec {
+                return false;
+            }
+            let Some(h) = self.health.get(&n.id) else {
+                return false;
+            };
+            let drained = h.ready_since.is_some()
+                && self
+                    .unrouted_since
+                    .get(&g.id)
+                    .is_some_and(|since| since.elapsed() >= DRAIN);
+            if drained {
+                return true;
+            }
+            // The safety net: running and first answered MAX_DRAIN ago (its health may flap on
+            // a stalling disk, or the gateways' routes stay unconfirmed).
+            let overdue = h.running && h.first_ok.is_some_and(|first| first.elapsed() >= MAX_DRAIN);
+            if overdue {
+                tracing::warn!(
+                    event = "isolate_host_drain_unconfirmed",
+                    group = g.group,
+                    spec = g.spec,
+                    "previous isolate host removed without the gateways' confirmation"
+                );
+            }
+            overdue
+        })
     }
 
     async fn probe(&mut self, generations: &[Generation]) {

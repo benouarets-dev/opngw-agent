@@ -732,16 +732,18 @@ fn the_pass_after_starting_a_generation_comes_fast() {
     assert!(!starting(false, &health));
 }
 
-/// The previous generation is retired once its successor answered for `DRAIN`, and at the latest
-/// `MAX_DRAIN` after the successor's first answer even when its health flaps (a slow disk made
-/// probes time out on TST and the old host ran on for minutes).
+/// The previous generation is retired once its successor is ready and no gateway has routed to
+/// it for `DRAIN` (opngw ADR-0086 addendum 2026-12-07), and at the latest `MAX_DRAIN` after the
+/// successor's first answer even when the routes stay unconfirmed or its health flaps (a slow
+/// disk made probes time out on TST and the old host ran on for minutes).
 #[tokio::test]
-async fn previous_generations_drain_for_a_bounded_time() {
+async fn previous_generations_drain_once_the_gateways_route_away() {
     let mut hosts = hosts(Duration::from_secs(3600));
     let old = host("old", "running");
     let new = Generation {
         id: "new".into(),
         spec: "fedcba9876543210".into(),
+        serves: BTreeMap::from([("t1-a".to_owned(), 32800), ("t1-b".to_owned(), 32801)]),
         ..host("new", "running")
     };
     let generations = [old.clone(), new.clone()];
@@ -760,20 +762,36 @@ async fn previous_generations_drain_for_a_bounded_time() {
         served: first.is_some(),
         running: true,
     };
-    hosts
-        .health
-        .insert("new".into(), health(Some(now), Some(now)));
-    assert!(!hosts.retire(&old, &generations, &current), "draining");
     let earlier = now.checked_sub(DRAIN + Duration::from_secs(1)).unwrap();
     hosts
         .health
         .insert("new".into(), health(Some(earlier), Some(earlier)));
+    // Ready long enough, but the routes are unknown or still lead to the old one.
+    hosts.track_routes(&generations, &current);
+    assert!(hosts.awaits_routes());
+    assert!(
+        !hosts.retire(&old, &generations, &current),
+        "routes unknown"
+    );
+    hosts.routes_acknowledged(&crate::classhosts::ReportAck {
+        routed: vec!["10.0.0.5:32768".into(), "10.0.0.5:32800".into()],
+        routes_known: true,
+    });
+    hosts.track_routes(&generations, &current);
+    assert!(!hosts.retire(&old, &generations, &current), "still routed");
+    // The gateways moved: it drains for DRAIN from then.
+    hosts.routes_acknowledged(&crate::classhosts::ReportAck {
+        routed: vec!["10.0.0.5:32800".into(), "10.0.0.5:32801".into()],
+        routes_known: true,
+    });
+    hosts.track_routes(&generations, &current);
+    assert!(!hosts.retire(&old, &generations, &current), "draining");
+    hosts.unrouted_since.insert("old".into(), earlier);
     assert!(hosts.retire(&old, &generations, &current), "drained");
-    // Flapping: not ready right now, but first answered MAX_DRAIN ago.
+    // Unconfirmed routes: it stays until MAX_DRAIN after the successor first answered.
+    hosts.unrouted_since.clear();
+    hosts.routed = None;
     let long_ago = now.checked_sub(MAX_DRAIN + Duration::from_secs(1)).unwrap();
-    hosts
-        .health
-        .insert("new".into(), health(None, Some(earlier)));
     assert!(!hosts.retire(&old, &generations, &current));
     hosts
         .health
@@ -1121,11 +1139,57 @@ async fn a_slow_host_creation_blocks_neither_probes_nor_reports() {
         "t1-a moved with the generation"
     );
     assert_eq!(taken[0].fingerprint, a_before.fingerprint);
+    // The control plane publishes the new routes only after 40 s (its database stalls): the
+    // gateways still route to the previous generation, which stays and answers meanwhile.
+    let old_routes = crate::classhosts::ReportAck {
+        routed: vec![a_before.address.clone(), b_before.address.clone()],
+        routes_known: true,
+    };
+    let unconfirmed = Instant::now();
+    let mut errors_old = 0;
+    while unconfirmed.elapsed() < Duration::from_secs(40) {
+        hosts.routes_acknowledged(&old_routes);
+        let (report, errors) = hosts.reconcile(&v2).await;
+        assert!(healthy(&report), "{report:?} {errors:?}");
+        assert!(hosts.awaits_routes());
+        assert_eq!(
+            fake.containers.lock().unwrap().len(),
+            2,
+            "the previous one stays"
+        );
+        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1))
+            .await
+            .is_err()
+        {
+            errors_old += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        errors_old, 0,
+        "the previous generation answered while still routed"
+    );
+    // Confirmed: it drains (DRAIN) and is removed then.
+    hosts.routes_acknowledged(&crate::classhosts::ReportAck {
+        routed: vec![taken[0].address.clone(), taken[1].address.clone()],
+        routes_known: true,
+    });
+    hosts.reconcile(&v2).await;
+    let old_id = hosts
+        .unrouted_since
+        .keys()
+        .next()
+        .cloned()
+        .expect("the previous generation drains");
+    *hosts.unrouted_since.get_mut(&old_id).unwrap() = Instant::now().checked_sub(DRAIN).unwrap();
+    hosts.reconcile(&v2).await;
     assert_eq!(
         fake.containers.lock().unwrap().len(),
-        2,
-        "the previous generation drains"
+        1,
+        "drained and removed"
     );
+    hosts.reconcile(&v2).await;
+    assert!(!hosts.awaits_routes(), "nothing drains anymore");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

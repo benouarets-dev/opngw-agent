@@ -213,12 +213,26 @@ pub use opngw_proto::runner::{ObjectHostReport, RunnerReport as Report};
 
 const REPORT: &str = "/opngw.runner.v1.Runner/Report";
 
-/// Sends a report with its object hosts.
+/// The control plane's answer to a report (`RunnerReportResponse`, opngw ADR-0086 addendum
+/// 2026-12-07): which of the reported addresses every gateway routes to. A control plane before
+/// it answers with neither (`routes_known` false).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ReportAck {
+    #[prost(string, repeated, tag = "1")]
+    pub routed: Vec<String>,
+    #[prost(bool, tag = "2")]
+    pub routes_known: bool,
+}
+
+/// Sends a report with its object hosts; returns the control plane's answer.
 ///
 /// # Errors
 ///
 /// The call failed.
-pub async fn send(channel: Channel, request: tonic::Request<Report>) -> Result<(), tonic::Status> {
+pub async fn send(
+    channel: Channel,
+    request: tonic::Request<Report>,
+) -> Result<ReportAck, tonic::Status> {
     let mut client = tonic::client::Grpc::new(channel);
     client
         .ready()
@@ -228,10 +242,10 @@ pub async fn send(channel: Channel, request: tonic::Request<Report>) -> Result<(
         .unary(
             request,
             tonic::codegen::http::uri::PathAndQuery::from_static(REPORT),
-            tonic_prost::ProstCodec::<Report, opngw_proto::runner::RunnerReportResponse>::default(),
+            tonic_prost::ProstCodec::<Report, ReportAck>::default(),
         )
         .await
-        .map(drop)
+        .map(tonic::Response::into_inner)
 }
 
 /// A namespace whose class a container component hosts (from `OPNGW_BINDINGS`).

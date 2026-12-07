@@ -466,13 +466,19 @@ pub async fn run(options: Options) -> Result<(), String> {
                 object_hosts,
                 runtime: Some(runner.sandbox.info()),
             };
-            let due = sent
-                .as_ref()
-                .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
+            // While a previous isolate host waits for the gateways to route away from it, every
+            // pass reports: the answer says what they route to (opngw ADR-0086 addendum).
+            let due = runner.hosts.awaits_routes()
+                || sent
+                    .as_ref()
+                    .is_none_or(|(last, at)| *last != report || at.elapsed() >= TICK);
             if due {
                 let request = authorized(report.clone(), &token.read().await)?;
                 match crate::classhosts::send(report_channel.clone(), request).await {
-                    Ok(()) => sent = Some((report, Instant::now())),
+                    Ok(ack) => {
+                        runner.hosts.routes_acknowledged(&ack);
+                        sent = Some((report, Instant::now()));
+                    }
                     Err(status) => {
                         sent = None;
                         tracing::warn!(
