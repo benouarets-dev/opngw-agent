@@ -34,6 +34,7 @@ mod pulls;
 mod queue_signal;
 mod reconcile;
 mod run;
+mod sandbox;
 mod storage;
 mod tar;
 #[cfg(test)]
@@ -78,6 +79,9 @@ enum Command {
     },
     /// Run hosted applications as a runner node (enroll with a `runner` setup key first).
     Run(Box<RunArgs>),
+    /// Succeeds only under gVisor's kernel: the runner's probe runs it under `runsc` (opngw
+    /// ADR-0169).
+    SandboxProbe,
     /// Serve object storage as a storage node (enroll with a `storage` setup key first).
     Storage(Box<ServiceArgs>),
     /// Serve SQLite databases as a database node (enroll with a `database` setup key first).
@@ -332,6 +336,13 @@ struct RunArgs {
         default_value = "opngw-build"
     )]
     dns_attach_networks: Vec<String>,
+    /// `gvisor`: gVisor (`runsc`) is installed in the Docker Engine (`./install.sh --sandbox
+    /// gvisor`); the runner probes it and runs sandboxed components under it (opngw ADR-0169).
+    #[arg(long, env = "OPNGW_SANDBOX", default_value = "off", value_parser = ["off", "gvisor"])]
+    sandbox: String,
+    /// The gVisor release install.sh installed, reported to the control plane.
+    #[arg(long, env = "OPNGW_SANDBOX_VERSION", default_value = "")]
+    sandbox_version: String,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -828,6 +839,8 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         dns_shared_address,
         dns_shared_networks,
         dns_attach_networks,
+        sandbox,
+        sandbox_version,
         pretty,
     } = options;
     init_logging(pretty);
@@ -882,6 +895,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
             shared_networks: names(dns_shared_networks),
             attach_networks: names(dns_attach_networks),
         }),
+        sandbox: sandbox::Sandbox::new(sandbox == "gvisor", sandbox_version),
     })
     .await
 }
@@ -991,6 +1005,7 @@ async fn main() -> ExitCode {
     let command = Args::parse().command;
     let result = match command {
         Command::Run(options) => run_command(*options).await,
+        Command::SandboxProbe => sandbox::probe_command(),
         Command::Storage(options) => storage_command(*options).await,
         Command::Database(options) => database_command(*options).await,
         Command::Media(options) => media_command(*options).await,

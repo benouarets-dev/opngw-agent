@@ -331,6 +331,19 @@ pub struct ClassHosts {
     active: HashMap<String, Instant>,
     /// What the SDKs of stopped class hosts registered, by workload id (reported while asleep).
     slept: HashMap<String, Registry>,
+    /// The runtime class of each workload and this host's gVisor (opngw ADR-0169): a sandboxed
+    /// component's class host runs under `runsc` too, or not at all.
+    pub runtimes: Arc<crate::sandbox::Runtimes>,
+    pub sandbox: Option<crate::sandbox::Sandbox>,
+}
+
+/// The class host's fingerprint: the workload's, and its runtime when that is gVisor, so a
+/// change of the runtime replaces the class host.
+fn class_fingerprint(workload: &Workload, runtimes: &crate::sandbox::Runtimes) -> String {
+    match runtimes.get(&workload.id) {
+        Some(class) => format!("{}+{class}", workload.fingerprint()),
+        None => workload.fingerprint(),
+    }
 }
 
 impl ClassHosts {
@@ -358,6 +371,8 @@ impl ClassHosts {
             idle: Duration::from_mins(30),
             active: HashMap::new(),
             slept: HashMap::new(),
+            runtimes: Arc::default(),
+            sandbox: None,
         }
     }
 
@@ -409,7 +424,7 @@ impl ClassHosts {
             let wanted = workloads.iter().any(|w| {
                 w.id == workload
                     && w.port.is_some()
-                    && w.fingerprint() == fingerprint
+                    && class_fingerprint(w, &self.runtimes) == fingerprint
                     && !namespaces(w).is_empty()
             });
             if wanted && kept.insert(workload.clone()) {
@@ -858,6 +873,16 @@ impl ClassHosts {
             &objects,
             &subdir(workload),
         );
+        config["Labels"][FINGERPRINT] = json!(class_fingerprint(workload, &self.runtimes));
+        let status = self
+            .sandbox
+            .as_ref()
+            .map_or_default(crate::sandbox::Sandbox::status);
+        crate::sandbox::apply(
+            &mut config,
+            self.runtimes.get(&workload.id).map(String::as_str),
+            &status,
+        )?;
         crate::internal_dns::configure(
             &self.docker,
             &crate::reconcile::network_name(workload),

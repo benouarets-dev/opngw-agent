@@ -184,6 +184,15 @@ impl Docker {
         Ok(value["Version"].as_str().unwrap_or("unknown").to_owned())
     }
 
+    /// The OCI runtimes the Docker Engine knows (`runc`, `runsc`, …; opngw ADR-0169).
+    pub async fn runtimes(&self) -> Result<Vec<String>, String> {
+        let bytes = self.expect(Method::GET, "/info", None).await?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Ok(value["Runtimes"]
+            .as_object()
+            .map_or_default(|r| r.keys().cloned().collect()))
+    }
+
     /// All managed containers, also stopped ones.
     pub async fn containers(&self) -> Result<Vec<Listed>, String> {
         let mut listed: Vec<Listed> = Vec::new();

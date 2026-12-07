@@ -74,6 +74,8 @@ pub struct Options {
     pub browser_image: String,
     /// The internal DNS resolver of this host (opngw ADR-0118).
     pub dns: Option<crate::internal_dns::Settings>,
+    /// gVisor on this host (opngw ADR-0169).
+    pub sandbox: crate::sandbox::Sandbox,
 }
 
 /// Isolate settings by workload id.
@@ -89,11 +91,18 @@ type Companions = (
     watch::Sender<Arc<Isolates>>,
     watch::Sender<Arc<crate::volumes::Retired>>,
     watch::Sender<Arc<Asleep>>,
+    watch::Sender<Arc<crate::sandbox::Runtimes>>,
 );
 
 /// What a verified assignment carries: the workloads, the isolates' settings, what is retired
-/// (opngw ADR-0120 addendum) and the sleeping containers.
-type Opened = (Assignment, Isolates, crate::volumes::Retired, Asleep);
+/// (opngw ADR-0120 addendum), the sleeping containers and the runtime classes (opngw ADR-0169).
+type Opened = (
+    Assignment,
+    Isolates,
+    crate::volumes::Retired,
+    Asleep,
+    crate::sandbox::Runtimes,
+);
 
 /// Verified assignments: the bytes and the parsed form.
 struct Verifier {
@@ -108,6 +117,7 @@ impl Verifier {
             .verify(bytes, signature)
             .map_err(|_| "invalid assignment signature".to_owned())?;
         let bytes = crate::internal_dns::split_zone(bytes)?;
+        let (bytes, runtimes) = crate::sandbox::split_runtimes(&bytes)?;
         let (bytes, retired) = crate::volumes::split_retired(&bytes)?;
         let (bytes, asleep) = crate::classhosts::split_asleep(&bytes)?;
         let (rest, isolates) = crate::workerd::split_assignment(&bytes)?;
@@ -116,6 +126,7 @@ impl Verifier {
             isolates,
             retired,
             asleep,
+            runtimes,
         ))
     }
 }
@@ -228,17 +239,19 @@ pub async fn run(options: Options) -> Result<(), String> {
         .connect_lazy();
 
     let stored = load(&options.state_dir, &verifier);
-    let (stored, stored_isolates, stored_retired, stored_asleep) = match stored {
-        Some((assignment, isolates, retired, asleep)) => {
-            (Some(assignment), isolates, retired, asleep)
+    let (stored, stored_isolates, stored_retired, stored_asleep, stored_runtimes) = match stored {
+        Some((assignment, isolates, retired, asleep, runtimes)) => {
+            (Some(assignment), isolates, retired, asleep, runtimes)
         }
         None => (
             None,
             Isolates::new(),
             crate::volumes::Retired::default(),
             Asleep::new(),
+            crate::sandbox::Runtimes::new(),
         ),
     };
+    let (runtimes_tx, runtimes_rx) = watch::channel(Arc::new(stored_runtimes));
     let (isolates_tx, isolates_rx) = watch::channel(Arc::new(stored_isolates));
     let (asleep_tx, asleep_rx) = watch::channel(Arc::new(stored_asleep));
     let (retired_tx, retired) = watch::channel(Arc::new(stored_retired));
@@ -255,7 +268,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&verifier),
         options.state_dir.clone(),
         assigned,
-        (isolates_tx, retired_tx, asleep_tx),
+        (isolates_tx, retired_tx, asleep_tx, runtimes_tx),
     ));
     spawn_side_tasks(&channel, &token, &options, &auth)?;
     if let Some(dns) = options.dns.clone() {
@@ -424,7 +437,15 @@ pub async fn run(options: Options) -> Result<(), String> {
             Arc::clone(&class_restores),
         )
         .with_idle(class_host_idle),
+        sandbox: options.sandbox.clone(),
+        runtimes: Arc::default(),
     };
+    runner.classes.sandbox = Some(options.sandbox.clone());
+    // The gVisor probe: now (so after every agent update) and every 6 hours (ADR-0169 §5).
+    options
+        .sandbox
+        .clone()
+        .spawn(Docker::new(&options.docker_socket));
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
     let mut sent: Option<(crate::classhosts::Report, Instant)> = None;
@@ -434,6 +455,8 @@ pub async fn run(options: Options) -> Result<(), String> {
         if let Some(assignment) = current {
             let isolates = isolates_rx.borrow().clone();
             let asleep = asleep_rx.borrow().clone();
+            runner.runtimes = runtimes_rx.borrow().clone();
+            runner.classes.runtimes = Arc::clone(&runner.runtimes);
             let (report, object_hosts) = runner.reconcile(&assignment, &isolates, &asleep).await;
             instances_tx.send_replace(Arc::new(report.containers.clone()));
             let report = crate::classhosts::Report {
@@ -441,6 +464,7 @@ pub async fn run(options: Options) -> Result<(), String> {
                 error: report.error,
                 containers: report.containers,
                 object_hosts,
+                runtime: Some(runner.sandbox.info()),
             };
             let due = sent
                 .as_ref()
@@ -478,7 +502,7 @@ async fn watch_assignments(
     verifier: Arc<Verifier>,
     state_dir: PathBuf,
     assigned: watch::Sender<Option<Arc<Assignment>>>,
-    (isolates, retired, asleep): Companions,
+    (isolates, retired, asleep, runtimes): Companions,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -504,7 +528,7 @@ async fn watch_assignments(
                     match stream.message().await {
                         Ok(Some(message)) => {
                             match verifier.open(&message.assignment, &message.signature) {
-                                Ok((assignment, settings, gone, sleeping))
+                                Ok((assignment, settings, gone, sleeping, classes))
                                     if assignment.version == message.version =>
                                 {
                                     if let Err(error) =
@@ -520,6 +544,7 @@ async fn watch_assignments(
                                     isolates.send_replace(Arc::new(settings));
                                     retired.send_replace(Arc::new(gone));
                                     asleep.send_replace(Arc::new(sleeping));
+                                    runtimes.send_replace(Arc::new(classes));
                                     assigned.send_replace(Some(Arc::new(assignment)));
                                 }
                                 Ok(_) => tracing::error!("assignment version mismatch"),
@@ -816,6 +841,10 @@ struct Runner {
     trust: Vec<u8>,
     /// The components' identities (opngw ADR-0162 §2).
     identities: crate::identity::Identities,
+    /// This host's gVisor and its last probe (opngw ADR-0169).
+    sandbox: crate::sandbox::Sandbox,
+    /// The runtime class of each workload of the assignment (opngw ADR-0169).
+    runtimes: Arc<crate::sandbox::Runtimes>,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -1111,6 +1140,15 @@ impl Runner {
                 self.ready_since.remove(&c.id);
                 false
             };
+            // A container on another runtime than its workload's is replaced (ADR-0169).
+            let fingerprint = if crate::sandbox::matches(
+                &c.labels,
+                self.runtimes.get(&workload).map(String::as_str),
+            ) {
+                fingerprint
+            } else {
+                String::new()
+            };
             observed.push(Observed {
                 id: c.id.clone(),
                 workload,
@@ -1250,6 +1288,12 @@ impl Runner {
         )
         .await?;
         let mut config = reconcile::container_config(workload, replica, &self.publish, &secrets);
+        // gVisor for a sandboxed component, never runc instead (ADR-0169).
+        crate::sandbox::apply(
+            &mut config,
+            self.runtimes.get(&workload.id).map(String::as_str),
+            &self.sandbox.status(),
+        )?;
         crate::internal_dns::configure(
             &self.docker,
             &reconcile::network_name(workload),
