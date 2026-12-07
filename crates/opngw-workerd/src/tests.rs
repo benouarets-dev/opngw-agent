@@ -116,3 +116,33 @@ fn every_binding_kind_has_an_entrypoint() {
         );
     }
 }
+
+/// workerd warns at every start about a `nodejs_compat` its compatibility date implies.
+#[test]
+fn implied_nodejs_compat_is_left_out() {
+    let isolate = |date: &str| Isolate {
+        main: "index.js".into(),
+        compatibility_date: date.into(),
+        compatibility_flags: vec![
+            "nodejs_compat".into(),
+            "global_fetch_strictly_public".into(),
+        ],
+        asleep: false,
+    };
+    assert_eq!(
+        isolate("2026-11-01").flags().collect::<Vec<_>>(),
+        ["global_fetch_strictly_public"]
+    );
+    assert_eq!(
+        isolate("2026-08-03").flags().collect::<Vec<_>>(),
+        ["nodejs_compat", "global_fetch_strictly_public"]
+    );
+    let mut w = worker("app-prod.sock");
+    w.isolate = isolate("2026-11-01");
+    let config = render(&Host {
+        workers: vec![w],
+        objects: false,
+        heap_mib: None,
+    });
+    assert!(!config.contains("\"nodejs_compat\""), "{config}");
+}
