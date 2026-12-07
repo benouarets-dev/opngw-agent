@@ -327,6 +327,11 @@ fn connect_with_channels(sfu: &mut Sfu, peer: &mut Peer, now: Instant, session: 
     peer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
 }
 
+/// The SCTP stream id of the `index`th channel in a `datachannels/new` answer.
+fn channel_id(answer: &Value, index: usize) -> u16 {
+    u16::try_from(answer["dataChannels"][index]["id"].as_u64().unwrap()).unwrap()
+}
+
 #[test]
 fn data_channels_fan_out_and_close_with_the_publisher() {
     let mut now = Instant::now();
@@ -354,12 +359,7 @@ fn data_channels_fan_out_and_close_with_the_publisher() {
         &json!({ "dataChannels": [{ "location": "local", "dataChannelName": "chat" }] }),
     );
     assert_eq!(publish_answer.status, 200, "{}", publish_answer.body);
-    let pub_id = u16::try_from(
-        publish_answer.body["dataChannels"][0]["id"]
-            .as_u64()
-            .unwrap(),
-    )
-    .unwrap();
+    let pub_id = channel_id(&publish_answer.body, 0);
     let subscribe_answer = sfu.call(
         now,
         app,
@@ -372,7 +372,7 @@ fn data_channels_fan_out_and_close_with_the_publisher() {
     );
     let channels = &subscribe_answer.body["dataChannels"];
     assert_eq!(channels[1]["errorCode"], "not_found");
-    let sub_id = u16::try_from(channels[0]["id"].as_u64().unwrap()).unwrap();
+    let sub_id = channel_id(&subscribe_answer.body, 0);
     let negotiated = |id| ChannelConfig {
         label: "chat".into(),
         negotiated: Some(id),
