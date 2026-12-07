@@ -354,7 +354,12 @@ fn data_channels_fan_out_and_close_with_the_publisher() {
         &json!({ "dataChannels": [{ "location": "local", "dataChannelName": "chat" }] }),
     );
     assert_eq!(publish_answer.status, 200, "{}", publish_answer.body);
-    let pub_id = u16::try_from(publish_answer.body["dataChannels"][0]["id"].as_u64().unwrap()).unwrap();
+    let pub_id = u16::try_from(
+        publish_answer.body["dataChannels"][0]["id"]
+            .as_u64()
+            .unwrap(),
+    )
+    .unwrap();
     let subscribe_answer = sfu.call(
         now,
         app,

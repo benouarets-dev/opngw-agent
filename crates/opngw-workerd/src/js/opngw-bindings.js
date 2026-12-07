@@ -2568,6 +2568,18 @@ var RealtimeBinding = class {
       body
     );
   }
+  /**
+   * Cloudflare's `datachannels/new`: publish a channel (`{location: "local", dataChannelName}`) or
+   * subscribe to another session's (`{location: "remote", sessionId, dataChannelName}`); open each
+   * with `negotiated: true` and the `id` of the answer.
+   */
+  async newDataChannels(sessionId, body) {
+    return await this.backend.call(
+      "POST",
+      `sfu/sessions/${seg(sessionId)}/datachannels/new`,
+      body
+    );
+  }
   /** `tracks/update`: the preferred simulcast layer of pulled tracks. */
   async updateTracks(sessionId, body) {
     return await this.backend.call(
