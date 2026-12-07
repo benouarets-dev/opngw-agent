@@ -20,6 +20,7 @@ mod containers;
 mod database;
 mod dns_server;
 mod docker;
+mod identity;
 mod internal_dns;
 mod invocations;
 mod isolates;

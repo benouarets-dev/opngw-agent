@@ -408,6 +408,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         objects: objects_dir.map(|dir| (dir, objects_lock)),
         unremovable: BTreeSet::new(),
         trust: ca,
+        identities: crate::identity::Identities::default(),
         classes: crate::classhosts::ClassHosts::new(
             Docker::new(&options.docker_socket),
             options.tenant_subnets,
@@ -813,6 +814,8 @@ struct Runner {
     classes: crate::classhosts::ClassHosts,
     /// The installation's root CA (`--ca`), trusted in application containers (opngw ADR-0137).
     trust: Vec<u8>,
+    /// The components' identities (opngw ADR-0162 §2).
+    identities: crate::identity::Identities,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -901,6 +904,44 @@ fn identity(container: &Listed) -> Option<(String, u32, String)> {
 }
 
 impl Runner {
+    /// Copies a tar archive to `/` of a container (created or running).
+    async fn copy_into(&self, id: &str, name: &str, archive: &[u8]) -> Result<(), String> {
+        let path = self.state_dir.join(format!(".copy-{name}.tar"));
+        let copied = match std::fs::write(&path, archive) {
+            Ok(()) => self.docker.put_archive(id, "/", &path).await,
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = std::fs::remove_file(&path);
+        copied
+    }
+
+    /// Signs missing and expiring component identities and copies renewed ones into the running
+    /// containers of their workloads (opngw ADR-0162 §2).
+    async fn refresh_identities(&mut self, workloads: &[Workload], listed: &[Listed]) {
+        let assigned: BTreeSet<&str> = workloads.iter().map(|w| w.id.as_str()).collect();
+        self.identities.retain(&assigned);
+        let due = self.identities.due(workloads);
+        if due.is_empty() {
+            return;
+        }
+        let token = self.token.read().await.clone();
+        let renewed = self.identities.sign(&mut self.control, &token, &due).await;
+        for container in listed {
+            let Some((workload, _, _)) = identity(container) else {
+                continue;
+            };
+            if container.state != "running" || !renewed.contains(&workload) {
+                continue;
+            }
+            let Some(archive) = self.identities.archive(&workload) else {
+                continue;
+            };
+            if let Err(error) = self.copy_into(&container.id, &container.id, &archive).await {
+                tracing::warn!(workload, error, "cannot renew a container's identity");
+            }
+        }
+    }
+
     /// Whether a container is in its first [`STARTUP`] and not ready yet.
     fn is_starting(&self) -> bool {
         self.hosts.is_starting()
@@ -966,6 +1007,8 @@ impl Runner {
             }
         };
         self.check_health(&assignment.workloads, &listed).await;
+        self.refresh_identities(&assignment.workloads, &listed)
+            .await;
         let observed = self.observe(&assignment.workloads, &listed);
         let actions = reconcile::plan(&assignment.workloads, &frozen, &observed);
         let created = self
@@ -1215,18 +1258,29 @@ impl Runner {
         .await;
         // The installation's root CA, for calls to the application's own hosts (opngw ADR-0137).
         let trust = reconcile::trust(&mut config, &self.trust);
+        // The component's identity (opngw ADR-0162 §2); without one it starts all the same.
+        let identity = self.identities.archive(&workload.id);
+        if identity.is_some()
+            && let Some(env) = config["Env"].as_array_mut()
+        {
+            env.push(serde_json::json!(format!(
+                "{}={}",
+                crate::identity::IDENTITY_VARIABLE,
+                crate::identity::IDENTITY_DIR
+            )));
+        }
         let id = self.docker.create(&name, &config).await?;
-        if let Some(archive) = trust {
-            let path = self.state_dir.join(format!(".trust-{name}.tar"));
-            let copied = match std::fs::write(&path, &archive) {
-                Ok(()) => self.docker.put_archive(&id, "/", &path).await,
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = std::fs::remove_file(&path);
-            if let Err(error) = copied {
-                let _ = self.docker.remove(&id).await;
-                return Err(format!("trusted CA: {error}"));
-            }
+        if let Some(archive) = trust
+            && let Err(error) = self.copy_into(&id, &name, &archive).await
+        {
+            let _ = self.docker.remove(&id).await;
+            return Err(format!("trusted CA: {error}"));
+        }
+        if let Some(archive) = identity
+            && let Err(error) = self.copy_into(&id, &name, &archive).await
+        {
+            let _ = self.docker.remove(&id).await;
+            return Err(format!("identity: {error}"));
         }
         self.docker.start(&id).await?;
         tracing::info!(workload = workload.id, replica, "container started");
