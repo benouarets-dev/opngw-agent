@@ -50,6 +50,8 @@ const DEFAULT_CPU_MILLIS: u32 = 100;
 const BASE_MEMORY: u64 = 64 << 20;
 const PIDS_LIMIT: i64 = 256;
 const DRAIN: Duration = Duration::from_secs(30);
+/// The longest a previous generation keeps running once its successor has answered.
+const MAX_DRAIN: Duration = Duration::from_mins(2);
 /// A failed restore of Durable Objects is tried again after this (opngw ADR-0092).
 const RESTORE_RETRY: Duration = Duration::from_mins(1);
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -207,6 +209,8 @@ struct Health {
     ready_since: Option<Instant>,
     /// The last answer; `None` before the first.
     last_ok: Option<Instant>,
+    /// The first answer (never reset): bounds how long a previous generation drains.
+    first_ok: Option<Instant>,
     /// Ever answered.
     served: bool,
     /// The container runs (a stopped one is not waited for).
@@ -248,6 +252,8 @@ pub struct Hosts {
     pub auth: BTreeMap<String, Value>,
     pub control: RunnerClient<Channel>,
     pub token: Arc<RwLock<String>>,
+    /// Image pulls in the background (shared with the container reconcile).
+    pub pulls: crate::pulls::Pulls,
     health: HashMap<String, Health>,
     /// Secret values by workload id and revision.
     secrets: HashMap<String, (String, BTreeMap<String, String>)>,
@@ -297,6 +303,7 @@ impl Hosts {
             auth,
             control,
             token,
+            pulls: crate::pulls::Pulls::default(),
             health: HashMap::new(),
             secrets: HashMap::new(),
             created: false,
@@ -338,14 +345,9 @@ impl Hosts {
         self.created = false;
         self.probe(&generations).await;
         let mut failed: BTreeMap<String, String> = BTreeMap::new();
-        let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
-        for d in desired {
-            groups
-                .entry(group(self.settings.sharing, &d.workload))
-                .or_default()
-                .push(d);
-        }
+        let groups = self.groups(desired);
         let mut current: BTreeMap<String, String> = BTreeMap::new();
+        let mut pending: BTreeSet<String> = BTreeSet::new();
         let mut stopped: BTreeSet<String> = BTreeSet::new();
         if !groups.is_empty()
             && let Err(error) = self.docker.ensure_isolated_network(NETWORK).await
@@ -361,6 +363,11 @@ impl Hosts {
             let plan = match self.plan(members, &mut failed).await {
                 Ok(Some(plan)) => plan,
                 Ok(None) => continue,
+                // A bundle image still being pulled: the group's generations stay as they are.
+                Err(error) if crate::pulls::is_pulling(&error) => {
+                    pending.insert(name.clone());
+                    continue;
+                }
                 Err(error) => {
                     for d in members {
                         failed.entry(d.workload.id.clone()).or_insert(error.clone());
@@ -410,7 +417,10 @@ impl Hosts {
                 Some(_) => {}
             }
         }
-        for g in generations.iter().filter(|g| !stopped.contains(&g.id)) {
+        for g in generations
+            .iter()
+            .filter(|g| !stopped.contains(&g.id) && !pending.contains(&g.group))
+        {
             if self.retire(g, &generations, &current) {
                 self.health.remove(&g.id);
                 if let Err(error) = self.docker.remove(&g.id).await {
@@ -422,6 +432,18 @@ impl Hosts {
         let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
         self.health.retain(|id, _| present.contains(id.as_str()));
         (report, errors)
+    }
+
+    /// The desired isolates by the host group they share.
+    fn groups<'a>(&self, desired: &'a [Desired]) -> BTreeMap<String, Vec<&'a Desired>> {
+        let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
+        for d in desired {
+            groups
+                .entry(group(self.settings.sharing, &d.workload))
+                .or_default()
+                .push(d);
+        }
+        groups
     }
 
     /// Stops every generation of an object host before its next one starts: workerd keeps one
@@ -533,11 +555,14 @@ impl Hosts {
             || generations.iter().any(|n| {
                 n.group == g.group
                     && n.spec == *spec
-                    && self
-                        .health
-                        .get(&n.id)
-                        .and_then(|h| h.ready_since)
-                        .is_some_and(|since| since.elapsed() >= DRAIN)
+                    && self.health.get(&n.id).is_some_and(|h| {
+                        // Answering for DRAIN, or (when its health flaps, e.g. on a stalling
+                        // disk) running and first answered MAX_DRAIN ago: the previous
+                        // generation never outlives its successor by more than that.
+                        h.ready_since.is_some_and(|since| since.elapsed() >= DRAIN)
+                            || (h.running
+                                && h.first_ok.is_some_and(|first| first.elapsed() >= MAX_DRAIN))
+                    })
             })
     }
 
@@ -548,6 +573,7 @@ impl Hosts {
                 checked: now.checked_sub(PROBE).unwrap_or(now),
                 ready_since: None,
                 last_ok: None,
+                first_ok: None,
                 served: false,
                 running: false,
             });
@@ -575,6 +601,7 @@ impl Hosts {
             entry.checked = Instant::now();
             if ok {
                 entry.last_ok = Some(Instant::now());
+                entry.first_ok.get_or_insert(Instant::now());
                 entry.ready_since.get_or_insert(Instant::now());
                 entry.served = true;
             } else {
@@ -650,6 +677,8 @@ impl Hosts {
             let w = &d.workload;
             let prepared = match self.prepare(d).await {
                 Ok(prepared) => prepared,
+                // The whole group waits for the image (its generations stay as they are).
+                Err(error) if crate::pulls::is_pulling(&error) => return Err(error),
                 Err(error) => {
                     failed.insert(w.id.clone(), error);
                     continue;
@@ -1009,8 +1038,6 @@ impl Hosts {
         // A bundle whose preparation ended the runner (out of memory) before is not tried again
         // for a while: the runner keeps serving every other isolate (no crash loop) and reports
         // this one failed.
-        let attempts = Attempts::new(&self.state_dir.join("bundles"), &digest);
-        attempts.begin()?;
         if !self.docker.has_image(image).await? {
             let registry = repository(image)
                 .split('/')
@@ -1024,9 +1051,12 @@ impl Hosts {
                     "serveraddress": registry,
                 })
             });
-            tracing::info!(image, "pulling an isolate bundle");
-            self.docker.pull(image, auth.as_ref()).await?;
+            self.pulls
+                .ensure(&self.docker, image, auth, "isolate bundle")
+                .await?;
         }
+        let attempts = Attempts::new(&self.state_dir.join("bundles"), &digest);
+        attempts.begin()?;
         let copied = self
             .copy_out(
                 image,

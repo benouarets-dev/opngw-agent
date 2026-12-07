@@ -371,6 +371,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     )
     .with_backups(channel.clone(), Arc::clone(&objects_lock), restores);
     let mut runner = Runner {
+        pulls: hosts.pulls.clone(),
         hosts,
         channel,
         state_dir: options.state_dir.clone(),
@@ -446,6 +447,8 @@ pub async fn run(options: Options) -> Result<(), String> {
         tokio::select! {
             changed = updates.changed() => if changed.is_err() { return Ok(()) },
             () = tokio::time::sleep(pause) => {}
+            // An image pull ended: its workload is created in this pass.
+            () = runner.pulls.ended() => {}
             // The bindings proxy asks for a class host of a sleeping environment (ADR-0121 §2).
             () = crate::classhosts::WOKEN.notified() => {}
         }
@@ -757,6 +760,8 @@ struct Probe {
 struct Runner {
     /// The isolate hosts (opngw ADR-0086).
     hosts: crate::isolates::Hosts,
+    /// Image pulls in the background, shared with `hosts`.
+    pulls: crate::pulls::Pulls,
     docker: Docker,
     publish: String,
     subnets: crate::docker::SubnetPool,
@@ -947,29 +952,10 @@ impl Runner {
         };
         self.check_health(&assignment.workloads, &listed).await;
         let observed = self.observe(&assignment.workloads, &listed);
-        let mut created = false;
-        for action in reconcile::plan(&assignment.workloads, &frozen, &observed) {
-            let result = match &action {
-                Action::Create { workload, replica } => {
-                    created = true;
-                    let workload = &assignment.workloads[*workload];
-                    let result = self.create(workload, *replica).await;
-                    if let Err(error) = &result {
-                        failed.insert((workload.id.clone(), *replica), error.clone());
-                    }
-                    result
-                }
-                Action::Start { id } => self.docker.start(id).await,
-                Action::Remove { id } => {
-                    self.health.remove(id);
-                    self.docker.remove(id).await
-                }
-            };
-            if let Err(error) = result {
-                tracing::warn!(?action, error, "action failed");
-                errors.push(error);
-            }
-        }
+        let actions = reconcile::plan(&assignment.workloads, &frozen, &observed);
+        let created = self
+            .act(&assignment.workloads, actions, &mut failed, &mut errors)
+            .await;
         self.created = created;
         if created {
             // New networks get the bindings proxy without waiting for its next pass.
@@ -1000,6 +986,48 @@ impl Runner {
             ..Default::default()
         };
         (report, object_hosts)
+    }
+
+    /// Carries out a pass's actions; whether it created a container. A container whose image is
+    /// still being pulled is created in a later pass.
+    async fn act(
+        &mut self,
+        workloads: &[Workload],
+        actions: Vec<Action>,
+        failed: &mut BTreeMap<(String, u32), String>,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        let mut created = false;
+        for action in actions {
+            let result = match &action {
+                Action::Create { workload, replica } => {
+                    let workload = &workloads[*workload];
+                    match self.create(workload, *replica).await {
+                        // Created in a later pass, once the image is there.
+                        Err(error) if crate::pulls::is_pulling(&error) => continue,
+                        Err(error) => {
+                            created = true;
+                            failed.insert((workload.id.clone(), *replica), error.clone());
+                            Err(error)
+                        }
+                        Ok(()) => {
+                            created = true;
+                            Ok(())
+                        }
+                    }
+                }
+                Action::Start { id } => self.docker.start(id).await,
+                Action::Remove { id } => {
+                    self.health.remove(id);
+                    self.docker.remove(id).await
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(?action, error, "action failed");
+                errors.push(error);
+            }
+        }
+        created
     }
 
     /// Containers with their readiness. A container counts as ready only after it has been
@@ -1145,8 +1173,9 @@ impl Runner {
                     "serveraddress": registry,
                 })
             });
-            tracing::info!(image = workload.image, "pulling");
-            self.docker.pull(&workload.image, auth.as_ref()).await?;
+            self.pulls
+                .ensure(&self.docker, &workload.image, auth, "container")
+                .await?;
         }
         let name = reconcile::container_name(workload, replica);
         let secrets = if workload.secrets.is_empty() {
