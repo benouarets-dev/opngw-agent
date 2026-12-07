@@ -1888,7 +1888,7 @@ dependencies = [
  "opngw-core",
  "opngw-database",
  "opngw-proto",
- "opngw-storage 0.2.0",
+ "opngw-storage 0.3.0-dev.2",
  "opngw-workerd",
  "prost",
  "rcgen",
@@ -1993,8 +1993,8 @@ dependencies = [
 
 [[package]]
 name = "opngw-storage"
-version = "0.2.0"
-source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.3.0-dev.1#fee7bb01fdd35e696c70ae1592653f8160dc3f62"
+version = "0.3.0-dev.2"
+source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.3.0-dev.2#c5ac21b3e4535df944f8425f0cd2ee7e4d717162"
 dependencies = [
  "axum",
  "base64 0.22.1",
