@@ -204,12 +204,24 @@ fn only_public_names_are_forwarded() {
     assert_eq!(answer(&file(), &shop(), b"\x00\x01", false), None);
 }
 
+/// A UDP socket and a TCP listener on the same loopback port. The port the system hands out for
+/// UDP can be taken over TCP by another process, so this tries again.
+async fn udp_and_tcp() -> (UdpSocket, SocketAddr, TcpListener) {
+    for _ in 0..20 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        match TcpListener::bind(address).await {
+            Ok(tcp) => return (udp, address, tcp),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}"),
+        }
+    }
+    panic!("no loopback port free over both UDP and TCP");
+}
+
 /// A fake upstream that answers every query with its own bytes, flagged as a response with `AD`
 /// (as a validating resolver would), over UDP and TCP.
 async fn upstream() -> SocketAddr {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(address).await.unwrap();
+    let (udp, address, tcp) = udp_and_tcp().await;
     let flag = |mut bytes: Vec<u8>| {
         bytes[2] |= 0x80;
         bytes[3] |= 0x20;
@@ -336,9 +348,7 @@ fn the_shared_view_admits_the_shared_subnets_only() {
 
 /// A fake upstream that answers over TCP only (its UDP port drops every query).
 async fn tcp_only_upstream() -> (SocketAddr, UdpSocket) {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(address).await.unwrap();
+    let (udp, address, tcp) = udp_and_tcp().await;
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = tcp.accept().await.unwrap();
