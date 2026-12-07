@@ -686,7 +686,7 @@ impl Hosts {
             };
             let (modules, bundle, text, extras) = prepared;
             let mut runtime = workerd::Runtime::from_env(&w.env).with_secrets(&text);
-            match runtime_extras(&extras, &mut runtime, &format!("a/{}", w.id)) {
+            match runtime_extras(&extras, &mut runtime, &w.id) {
                 Ok(assets) => files.extend(assets),
                 Err(error) => {
                     failed.insert(w.id.clone(), error);
@@ -1492,13 +1492,15 @@ const EXTRAS_FILES: usize = 20_100;
 const EXTRAS_BYTES: u64 = 512 << 20;
 
 /// Reads `/opngw` of a bundle (opngw ADR-0122 §5) into the isolate's runtime: the assets
-/// manifest and D1 migrations; returns the asset files for the host's archive under `prefix`
-/// (where they are on disk: the archive streams them, they are never all in memory).
+/// manifest, D1 migrations and a Next.js cache to populate; returns the asset files for the
+/// host's archive under `a/<worker>` and the populate values under `p/<worker>` (where they are
+/// on disk: the archive streams them, they are never all in memory).
 fn runtime_extras(
     dir: &std::path::Path,
     runtime: &mut workerd::Runtime,
-    prefix: &str,
+    worker: &str,
 ) -> Result<Vec<(String, PathBuf)>, String> {
+    let prefix = format!("a/{worker}");
     let read_json = |name: &str| -> Result<Option<serde_json::Value>, String> {
         match std::fs::read(dir.join(name)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1509,7 +1511,8 @@ fn runtime_extras(
     };
     runtime.d1 = read_json("d1.json")?;
     runtime.assets = read_json("assets.json")?;
-    let mut files = Vec::new();
+    runtime.populate = read_json("populate.json")?;
+    let mut files = populate_files(dir, runtime.populate.as_ref(), worker)?;
     let Some(assets) = &runtime.assets else {
         return Ok(files);
     };
@@ -1531,6 +1534,39 @@ fn runtime_extras(
             return Err(format!("asset {path}: not in the bundle"));
         }
         files.push((format!("{prefix}/{relative}"), source));
+    }
+    Ok(files)
+}
+
+/// The value files of a Next.js cache to populate (`/opngw/populate/<n>`, named by
+/// `/opngw/populate.json`) for the host's archive under `p/<worker>`.
+fn populate_files(
+    dir: &std::path::Path,
+    populate: Option<&serde_json::Value>,
+    worker: &str,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files = Vec::new();
+    let Some(populate) = populate else {
+        return Ok(files);
+    };
+    for store in ["kv", "r2"] {
+        let entries = populate
+            .get(store)
+            .and_then(|s| s.get("entries"))
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for entry in entries {
+            let file = entry
+                .get("file")
+                .and_then(serde_json::Value::as_str)
+                .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or("bundle /opngw/populate.json names an unusable file")?;
+            let source = dir.join("populate").join(file);
+            if !source.is_file() {
+                return Err(format!("populate value {file}: not in the bundle"));
+            }
+            files.push((format!("p/{worker}/{file}"), source));
+        }
     }
     Ok(files)
 }

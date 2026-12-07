@@ -73,6 +73,9 @@ pub struct Runtime {
     pub assets: Option<Value>,
     /// `/opngw/d1.json`: D1 migrations per binding.
     pub d1: Option<Value>,
+    /// `/opngw/populate.json`: a Next.js cache to write before the first request (opngw
+    /// ADR-0122 addendum 2026-12-07); its values are files in [`Layout::populate_dir`].
+    pub populate: Option<Value>,
     /// `OPNGW_WORKFLOW_CLASS`: the `WorkflowEntrypoint` class a workflow component runs.
     pub workflow: Option<String>,
     /// `OPNGW_JSON_VARS`: variables whose text is a JSON value (`json` bindings).
@@ -309,6 +312,7 @@ impl Runtime {
         serde_json::json!({
             "assets": assets,
             "d1": self.d1,
+            "populate": self.populate,
             "workflow": self.workflow,
             "images": self.images,
             "version": self.version_metadata,
@@ -776,6 +780,9 @@ impl Host {
 pub struct Layout {
     /// Directory of the isolates' static assets, one subdirectory per worker.
     pub assets_dir: String,
+    /// Directory of the values of the isolates' Next.js caches to populate, one subdirectory
+    /// per worker.
+    pub populate_dir: String,
     /// Directory of the environments' bindings sockets ([`Worker::socket`] is relative to it);
     /// `None`: [`Worker::socket`] is the bindings endpoint's address (`127.0.0.1:<port>`).
     pub sockets_dir: Option<String>,
@@ -795,6 +802,7 @@ impl Layout {
     pub fn container() -> Self {
         Self {
             assets_dir: format!("{CONFIG_DIR}/a"),
+            populate_dir: format!("{CONFIG_DIR}/p"),
             sockets_dir: Some(SOCKETS_DIR.to_owned()),
             objects_dir: OBJECTS_DIR.to_owned(),
             listen: "*".to_owned(),
@@ -811,6 +819,7 @@ impl Layout {
         let dir = dir.to_string_lossy().replace('\\', "/");
         Self {
             assets_dir: format!("{dir}/assets"),
+            populate_dir: format!("{dir}/populate"),
             sockets_dir: None,
             objects_dir: format!("{dir}/objects"),
             listen: "127.0.0.1".to_owned(),
@@ -1014,6 +1023,26 @@ fn assets_files_service(worker: &str) -> String {
     format!("opngw-assets-files-{worker}")
 }
 
+/// The binding through which the entry module reads the values of a Next.js cache to populate;
+/// the entry module keeps it from the Worker's `env`.
+pub const POPULATE_BINDING: &str = "OPNGW_POPULATE";
+
+fn populate_service(worker: &str) -> String {
+    format!("opngw-populate-{worker}")
+}
+
+/// The read-only disk with the values of a worker's Next.js cache to populate.
+fn populate_services(worker: &Worker, layout: &Layout) -> Vec<String> {
+    if worker.runtime.populate.is_none() {
+        return Vec::new();
+    }
+    vec![format!(
+        "(name = {}, disk = (path = {}, writable = false))",
+        quote(&populate_service(&worker.name)),
+        quote(&format!("{}/{}", layout.populate_dir, worker.name))
+    )]
+}
+
 const HEALTH_WORKER: &str = "export default { fetch() { return new Response(\"ok\") } }";
 
 /// A worker's modules in its config: the generated entry module first, which imports the main
@@ -1061,6 +1090,13 @@ fn worker_service(worker: &Worker, objects: bool) -> String {
             "(name = {}, service = {})",
             quote(&binding),
             quote(&assets_service(&worker.name))
+        ));
+    }
+    if worker.runtime.populate.is_some() {
+        bindings.push(format!(
+            "(name = {}, service = {})",
+            quote(POPULATE_BINDING),
+            quote(&populate_service(&worker.name))
         ));
     }
     for binding in worker.runtime.mtls.keys() {
@@ -1283,6 +1319,7 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
         .collect();
     for worker in &host.workers {
         services.extend(assets_services(worker, layout));
+        services.extend(populate_services(worker, layout));
         services.extend(mtls_services(worker, layout));
         services.extend(tails_services(worker));
         services.push(worker_service(worker, host.objects));

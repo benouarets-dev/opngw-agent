@@ -641,7 +641,7 @@ function withRuntime(env, ctx) {
       return v !== null && typeof v === "object" && v[mark] === true;
     });
   }
-  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch || OPNGW.pipelines || DATASETS.length);
+  const extra = !!(IMAGES || OPNGW.version || OPNGW.ratelimits || OPNGW.secrets_store?.length || OPNGW.analytics || OPNGW.dispatch || OPNGW.pipelines || OPNGW.populate || DATASETS.length);
   if (!extra) return env;
   let base = BASE.get(env);
   if (!base) {
@@ -660,6 +660,8 @@ function withRuntime(env, ctx) {
     for (const [name, config] of Object.entries(OPNGW.pipelines ?? {})) added[name] = pipeline(config, env);
     base = Object.assign(Object.create(Object.getPrototypeOf(env)), env, added);
     for (const config of Object.values(OPNGW.analytics ?? {})) delete base[config.database];
+    // The values of the OpenNext cache to populate are the entry module's, not the Worker's.
+    if (OPNGW.populate) delete base.OPNGW_POPULATE;
     for (const config of Object.values(OPNGW.dispatch ?? {})) {
       delete base[config.kv];
       if (config.outbound) delete base[config.outbound];
@@ -1151,6 +1153,7 @@ export default {
         return problem(500, "migration_failed", text(error));
       }
     }
+    if (OPNGW.populate) await populate(env);
     const fetch = handler("fetch", env, ctx);
     const assets = OPNGW.assets ? env[OPNGW.assets.binding] : null;
     if (assets) {
@@ -1218,6 +1221,48 @@ function migrate(env) {
     throw error;
   });
   return migrated;
+}
+
+// An OpenNext cache (opngw ADR-0122 addendum 2026-12-07): what `opennextjs-cloudflare
+// populateCache` writes before a deploy, written once per isolate before the first request.
+// Only missing keys are written, never overwritten: the keys carry the build id (a new deploy
+// gets its own), and an entry the app revalidated since is newer than the build's copy. A failure
+// is logged and leaves the entries to the app's own rendering; the next isolate tries again.
+let populated = null;
+function populate(env) {
+  populated ??= (async () => {
+    const files = env.OPNGW_POPULATE;
+    const value = async (file) => {
+      const response = await files.fetch(`http://populate/${file}`);
+      if (!response.ok) throw new Error(`value ${file}: ${response.status}`);
+      return response;
+    };
+    const each = async (entries, write) => {
+      for (let i = 0; i < entries.length; i += 8) await Promise.all(entries.slice(i, i + 8).map(write));
+    };
+    const { kv, r2, d1 } = OPNGW.populate;
+    if (kv && env[kv.binding]) {
+      const store = env[kv.binding];
+      const present = new Set();
+      for (const prefix of new Set(kv.entries.map((e) => e.key.slice(0, e.key.lastIndexOf("/") + 1)))) {
+        let cursor;
+        do {
+          const page = await store.list({ prefix, cursor });
+          for (const key of page.keys) present.add(key.name);
+          cursor = page.list_complete ? undefined : page.cursor;
+        } while (cursor);
+      }
+      await each(kv.entries.filter((e) => !present.has(e.key)), async (e) => store.put(e.key, await (await value(e.file)).text()));
+    }
+    if (r2 && env[r2.binding]) {
+      const bucket = env[r2.binding];
+      await each(r2.entries, async (e) => {
+        if ((await bucket.head(e.key)) === null) await bucket.put(e.key, await (await value(e.file)).arrayBuffer());
+      });
+    }
+    if (d1 && env[d1.binding]) await env[d1.binding].exec(d1.sql);
+  })().catch((error) => console.error(`opngw: populating the OpenNext cache: ${text(error)}`));
+  return populated;
 }
 
 // A Cloudflare `WorkflowEntrypoint` class run with the engine's replay protocol (opngw ADR-0087

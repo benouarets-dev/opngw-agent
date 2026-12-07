@@ -2964,3 +2964,184 @@ async fn workerd_gives_container_classes_ctx_container() {
     child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Next.js cache to populate (opngw ADR-0122 addendum 2026-12-07): before the first request
+/// the entry module writes the missing keys from the populate disk, keeps a key the app already
+/// wrote, and keeps the disk's binding out of the Worker's `env`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workerd_populates_an_open_next_cache_before_the_first_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(binary) = std::env::var_os("OPNGW_TEST_WORKERD") else {
+        eprintln!("skipped: set OPNGW_TEST_WORKERD to a workerd binary");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("opngw-workerd-populate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("w/site")).unwrap();
+    std::fs::create_dir_all(dir.join("p/site")).unwrap();
+    std::fs::write(
+        dir.join("w/site/index.js"),
+        "export default { fetch(request, env) { return Response.json(Object.keys(env).sort()); } };",
+    )
+    .unwrap();
+    std::fs::write(dir.join(CLOUDFLARE_FILE), CLOUDFLARE_JS).unwrap();
+    std::fs::write(dir.join(BINDINGS_FILE), BINDINGS_JS).unwrap();
+    std::fs::write(dir.join("p/site/0"), "build copy of a").unwrap();
+    std::fs::write(dir.join("p/site/1"), "build copy of b").unwrap();
+    let (a, b) = (
+        "incremental-cache/B1/aaa.cache",
+        "incremental-cache/B1/bbb.cache",
+    );
+    let values = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from([(
+        a.to_owned(),
+        "revalidated".to_owned(),
+    )])));
+    // The bindings proxy: KV keys and values of the namespace `site-cache`.
+    let socket = dir.join("app-prod.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let store = values.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (head, at) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&data[..at]).into_owned(), at + 4);
+                    }
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while data.len() < at + length {
+                    let n = stream.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                }
+                let body = String::from_utf8_lossy(&data[at..]).into_owned();
+                let mut parts = head.split(' ');
+                let (method, path) = (
+                    parts.next().unwrap_or_default().to_owned(),
+                    parts.next().unwrap_or_default().to_owned(),
+                );
+                let answer = if let Some(query) = path.strip_prefix("/v1/kv/site-cache/keys") {
+                    let prefix = query
+                        .trim_start_matches('?')
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("prefix="))
+                        .unwrap_or_default()
+                        .replace("%2F", "/");
+                    let keys: Vec<serde_json::Value> = store
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .map(|k| serde_json::json!({ "name": k }))
+                        .collect();
+                    serde_json::json!({ "keys": keys, "list_complete": true }).to_string()
+                } else if let Some(key) = path.strip_prefix("/v1/kv/site-cache/values/")
+                    && method == "PUT"
+                {
+                    let key = key
+                        .split('?')
+                        .next()
+                        .unwrap_or_default()
+                        .replace("%2F", "/");
+                    store.lock().unwrap().insert(key, body);
+                    String::new()
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (health, port) = (free(), free());
+    let mut site = worker("site", port, "app-prod", &[("CACHE", "kv\nsite-cache")]);
+    site.runtime.populate = Some(serde_json::json!({
+        "kv": { "binding": "CACHE", "entries": [{ "key": a, "file": "0" }, { "key": b, "file": "1" }] },
+    }));
+    let config = render(&Host {
+        workers: vec![site],
+        objects: false,
+        heap_mib: None,
+    })
+    .replace("*:", "127.0.0.1:")
+    .replace(CONFIG_DIR, &dir.to_string_lossy());
+    std::fs::write(dir.join("config.capnp"), config).unwrap();
+    let mut child = tokio::process::Command::new(binary)
+        .arg("serve")
+        .arg(dir.join("config.capnp"))
+        .arg(format!("--socket-addr=opngw-health=127.0.0.1:{health}"))
+        .arg(format!(
+            "--external-addr=opngw-bindings-app-prod=unix:{}",
+            socket.display()
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let get = || async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(b"GET / HTTP/1.0\r\nhost: site\r\n\r\n")
+            .await
+            .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.ok()?;
+        out.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
+    };
+    let mut body = None;
+    for _ in 0..100 {
+        body = get().await;
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let env: Vec<String> = serde_json::from_str(&body.expect("workerd did not start")).unwrap();
+    assert!(env.contains(&"CACHE".to_owned()), "{env:?}");
+    assert!(
+        !env.iter().any(|k| k.starts_with("OPNGW_POPULATE")),
+        "{env:?}"
+    );
+    let stored = values.lock().unwrap().clone();
+    assert_eq!(stored[a], "revalidated");
+    assert_eq!(stored[b], "build copy of b");
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

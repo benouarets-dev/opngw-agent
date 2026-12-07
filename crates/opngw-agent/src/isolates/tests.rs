@@ -780,3 +780,43 @@ async fn previous_generations_drain_for_a_bounded_time() {
         .insert("new".into(), health(None, Some(long_ago)));
     assert!(hosts.retire(&old, &generations, &current), "bounded");
 }
+
+#[test]
+fn open_next_populate_values_go_to_the_archive_under_their_worker() {
+    let dir = std::env::temp_dir().join(format!("opngw-populate-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("populate")).unwrap();
+    std::fs::write(dir.join("populate/0"), "a").unwrap();
+    std::fs::write(dir.join("populate/1"), "b").unwrap();
+    std::fs::write(
+        dir.join("populate.json"),
+        r#"{"kv":{"binding":"CACHE","entries":[{"key":"k/a","file":"0"}]},"r2":{"binding":"B","entries":[{"key":"k/b","file":"1"}]}}"#,
+    )
+    .unwrap();
+    let mut runtime = workerd::Runtime::default();
+    let files = runtime_extras(&dir, &mut runtime, "w1").unwrap();
+    assert!(runtime.populate.is_some());
+    assert_eq!(
+        files,
+        vec![
+            ("p/w1/0".to_owned(), dir.join("populate/0")),
+            ("p/w1/1".to_owned(), dir.join("populate/1")),
+        ]
+    );
+    // Names other than the pack's numbers, and values the bundle lacks, are refused.
+    for entries in [
+        r#"[{"key":"k","file":"../x"}]"#,
+        r#"[{"key":"k","file":"7"}]"#,
+    ] {
+        std::fs::write(
+            dir.join("populate.json"),
+            format!(r#"{{"kv":{{"binding":"CACHE","entries":{entries}}}}}"#),
+        )
+        .unwrap();
+        assert!(
+            runtime_extras(&dir, &mut runtime, "w1").is_err(),
+            "{entries}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
