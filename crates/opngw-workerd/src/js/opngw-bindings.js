@@ -1308,6 +1308,18 @@ var BindingsRpc = class {
    * `method /v1/stream/{name}/{path}`: the successful answer; a failure throws Cloudflare's
    * stream error for its code (see {@link streamError}).
    */
+  /** `POST /v1/analytics_engine/{name}/write` with up to 250 data points (ADR-0140); `204`. */
+  async analyticsEngineWrite(name, points) {
+    const ctx = `analytics engine ${name}`;
+    const init = {
+      method: "POST",
+      body: JSON.stringify({ data_points: points }),
+      headers: { "content-type": "application/json" }
+    };
+    const url = `${this.baseUrl}/v1/analytics_engine/${encodeURIComponent(name)}/write`;
+    const res = await this.expectOk(await this.call(url, init, ctx), ctx);
+    await res.body?.cancel();
+  }
   /** `{method} /v1/realtime/{name}/{path}` with the call's JSON; the answer's JSON (ADR-0156). */
   async realtimeCall(name, method, path, body) {
     const ctx = `realtime ${name}`;
@@ -1724,9 +1736,9 @@ var BucketBinding = class {
   }
   /** Deletes one or more objects; missing objects are not an error. */
   async delete(keys) {
-    const list = Array.isArray(keys) ? keys : [keys];
-    list.forEach(validateKey);
-    await Promise.all(list.map((k) => this.backend.delete(k)));
+    const list2 = Array.isArray(keys) ? keys : [keys];
+    list2.forEach(validateKey);
+    await Promise.all(list2.map((k) => this.backend.delete(k)));
   }
   /**
    * Removes one version of an object for good (opngw ADR-0107); the newest remaining version
@@ -2371,15 +2383,15 @@ function invalid(name, message) {
   return new InvalidRequestError("invalid", `vectorize ${name}: ${message}`);
 }
 function values(name, input, what) {
-  const list = input instanceof Float32Array || input instanceof Float64Array ? Array.from(input) : Array.isArray(input) ? input : void 0;
-  if (!list) throw invalid(name, `${what} are a list of numbers`);
-  if (list.length === 0 || list.length > VECTORIZE_MAX_DIMENSIONS)
+  const list2 = input instanceof Float32Array || input instanceof Float64Array ? Array.from(input) : Array.isArray(input) ? input : void 0;
+  if (!list2) throw invalid(name, `${what} are a list of numbers`);
+  if (list2.length === 0 || list2.length > VECTORIZE_MAX_DIMENSIONS)
     throw invalid(name, `${what}: 1\u2013${VECTORIZE_MAX_DIMENSIONS} values`);
-  for (const v of list) {
+  for (const v of list2) {
     if (typeof v !== "number" || !Number.isFinite(v))
       throw invalid(name, `${what} are finite numbers`);
   }
-  return list;
+  return list2;
 }
 function checkId(name, id) {
   if (typeof id !== "string" || id.length === 0 || bytes(id) > VECTORIZE_MAX_ID)
@@ -2447,14 +2459,14 @@ function vector(v) {
 }
 function matches(answer) {
   const wire = answer;
-  const list = (wire.matches ?? []).map((m) => {
+  const list2 = (wire.matches ?? []).map((m) => {
     const out = { id: m.id, score: m.score ?? 0 };
     if (m.values !== void 0) out.values = m.values;
     if (m.namespace !== void 0 && m.namespace !== null) out.namespace = m.namespace;
     if (m.metadata !== void 0 && m.metadata !== null) out.metadata = m.metadata;
     return out;
   });
-  return { matches: list, count: wire.count ?? list.length };
+  return { matches: list2, count: wire.count ?? list2.length };
 }
 function mutation(answer) {
   const wire = answer;
@@ -2594,6 +2606,119 @@ var RealtimeBinding = class {
       "POST",
       `meetings/${seg(meetingId)}/participants/${seg(participantId)}/token`
     );
+  }
+};
+
+// src/analytics-engine.ts
+var MARK = Symbol.for("opngw.analytics_engine");
+var MAX_BLOBS = 20;
+var MAX_DOUBLES = 20;
+var MAX_INDEXES = 1;
+var MAX_BLOB_BYTES = 16e3;
+var MAX_INDEX_BYTES = 96;
+var MAX_POINTS = 250;
+var utf82 = new TextEncoder();
+function fail(message) {
+  throw new TypeError(`writeDataPoint(): ${message}`);
+}
+function list(point, key) {
+  const value = point[key];
+  if (value === void 0 || value === null) return [];
+  if (!Array.isArray(value)) fail(`${key} is an array`);
+  return value;
+}
+function wireValue(value, what) {
+  if (value === null || value === void 0) return [null, 0];
+  if (typeof value === "string") return [value, utf82.encode(value).length];
+  let bytes2;
+  if (value instanceof ArrayBuffer) bytes2 = new Uint8Array(value);
+  else if (ArrayBuffer.isView(value))
+    bytes2 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (!bytes2) fail(`${what} is a string, an ArrayBuffer or null`);
+  return [{ base64: encodeBase64(bytes2) }, bytes2.length];
+}
+function encodeDataPoint(point = {}) {
+  if (typeof point !== "object" || point === null) fail("a data point is an object");
+  const blobs = list(point, "blobs");
+  const doubles = list(point, "doubles");
+  const indexes = list(point, "indexes");
+  if (doubles.length > MAX_DOUBLES) fail(`Maximum of ${MAX_DOUBLES} doubles supported.`);
+  if (blobs.length > MAX_BLOBS) fail(`Maximum of ${MAX_BLOBS} blobs supported.`);
+  if (indexes.length > MAX_INDEXES) fail(`Maximum of ${MAX_INDEXES} indexes supported.`);
+  let size = 0;
+  const wireBlobs = blobs.map((b) => {
+    const [v, n] = wireValue(b, "a blob");
+    size += n;
+    return v;
+  });
+  if (size > MAX_BLOB_BYTES) fail(`Cumulative size of blobs exceeds ${MAX_BLOB_BYTES} bytes).`);
+  const wireIndexes = indexes.map((i) => {
+    const [v, n] = wireValue(i, "an index");
+    if (n > MAX_INDEX_BYTES) fail(`Size of indexes[0] exceeds ${MAX_INDEX_BYTES} bytes).`);
+    return v;
+  });
+  for (const d of doubles) {
+    if (typeof d !== "number" || !Number.isFinite(d)) fail("doubles are finite numbers");
+  }
+  const out = {};
+  if (point.blobs != null) out.blobs = wireBlobs;
+  if (point.doubles != null) out.doubles = doubles;
+  if (point.indexes != null) out.indexes = wireIndexes;
+  return out;
+}
+var AnalyticsEngineDataset = class _AnalyticsEngineDataset {
+  constructor(name, backend, ctx) {
+    this.name = name;
+    this.backend = backend;
+    this.ctx = ctx;
+  }
+  kind = "analytics_engine";
+  [MARK] = true;
+  pending = [];
+  scheduled = false;
+  written = 0;
+  inflight = /* @__PURE__ */ new Set();
+  /**
+   * Checks the point (throws a `TypeError` with Cloudflare's message) and sends it in the
+   * background with the other points of this turn.
+   */
+  writeDataPoint(point) {
+    const wire = encodeDataPoint(point);
+    if (this.ctx) {
+      if (this.written >= MAX_POINTS) {
+        console.warn(
+          `analytics engine ${this.name}: more than ${MAX_POINTS} data points in one invocation; the point is dropped`
+        );
+        return;
+      }
+      this.written++;
+    }
+    this.pending.push(wire);
+    if (!this.scheduled) {
+      this.scheduled = true;
+      queueMicrotask(() => this.send());
+    }
+  }
+  /** Waits until everything written so far is sent (opngw's; Cloudflare has none). */
+  async flush() {
+    this.send();
+    while (this.inflight.size > 0) await Promise.all([...this.inflight]);
+  }
+  /** The dataset of one invocation: its sends go to `ctx.waitUntil`, at most 250 points. */
+  withContext(ctx) {
+    return new _AnalyticsEngineDataset(this.name, this.backend, ctx);
+  }
+  send() {
+    this.scheduled = false;
+    const points = this.pending;
+    this.pending = [];
+    for (let i = 0; i < points.length; i += MAX_POINTS) {
+      const sent = this.backend.write(points.slice(i, i + MAX_POINTS)).catch((err) => {
+        console.error(`analytics engine ${this.name}: writing data points failed:`, err);
+      }).finally(() => this.inflight.delete(sent));
+      this.inflight.add(sent);
+      this.ctx?.waitUntil(sent);
+    }
   }
 };
 
@@ -3323,6 +3448,12 @@ function realtime(env) {
     call: (method, path, body) => rpc.realtimeCall(env.name, method, path, body)
   });
 }
+function analytics_engine(env) {
+  const rpc = rpcOf(env);
+  return new AnalyticsEngineDataset(env.name, {
+    write: (points) => rpc.analyticsEngineWrite(env.name, points)
+  });
+}
 function queue(env) {
   const rpc = rpcOf(env);
   return new QueueBinding(env.name, {
@@ -3386,6 +3517,7 @@ function postgres(env) {
   });
 }
 export {
+  analytics_engine,
   browser,
   bucket,
   durable_object,

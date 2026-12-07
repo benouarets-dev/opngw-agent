@@ -387,3 +387,10 @@ export function media(env) {
 export function realtime(env) {
   return sdk.realtime(env);
 }
+
+// Analytics Engine (opngw ADR-0140): writeDataPoint with Cloudflare's limits and errors over the
+// bindings RPC; the entry module gives each invocation its own dataset whose writes go out
+// together after the response (ctx.waitUntil).
+export function analytics_engine(env) {
+  return sdk.analytics_engine(env);
+}
