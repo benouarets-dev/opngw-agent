@@ -346,16 +346,16 @@ fn data_channels_fan_out_and_close_with_the_publisher() {
     assert!(publisher.connected && subscriber.connected);
 
     // Publish "chat", subscribe to it: both sides open the channel with the SFU's id.
-    let published = sfu.call(
+    let publish_answer = sfu.call(
         now,
         app,
         "datachannels/new",
         "s-pub",
         &json!({ "dataChannels": [{ "location": "local", "dataChannelName": "chat" }] }),
     );
-    assert_eq!(published.status, 200, "{}", published.body);
-    let pub_id = u16::try_from(published.body["dataChannels"][0]["id"].as_u64().unwrap()).unwrap();
-    let subscribed = sfu.call(
+    assert_eq!(publish_answer.status, 200, "{}", publish_answer.body);
+    let pub_id = u16::try_from(publish_answer.body["dataChannels"][0]["id"].as_u64().unwrap()).unwrap();
+    let subscribe_answer = sfu.call(
         now,
         app,
         "datachannels/new",
@@ -365,7 +365,7 @@ fn data_channels_fan_out_and_close_with_the_publisher() {
             { "location": "remote", "sessionId": "s-pub", "dataChannelName": "nope" },
         ] }),
     );
-    let channels = &subscribed.body["dataChannels"];
+    let channels = &subscribe_answer.body["dataChannels"];
     assert_eq!(channels[1]["errorCode"], "not_found");
     let sub_id = u16::try_from(channels[0]["id"].as_u64().unwrap()).unwrap();
     let negotiated = |id| ChannelConfig {
