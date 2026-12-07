@@ -98,6 +98,8 @@ struct Instance {
 
 struct Pool {
     docker: Docker,
+    /// The runner's registry logins: an image built by opngw is in its private registry.
+    auth: BTreeMap<String, Value>,
     instances: Mutex<HashMap<String, Instance>>,
     /// Starts in flight, so one object never gets two containers.
     starting: tokio::sync::Mutex<()>,
@@ -143,7 +145,7 @@ fn container_config(settings: &Settings, start: &Start, key: &str, network: &str
 
 /// Serves the proxy on `<dir>/containers.sock` until the process ends; removes the instances a
 /// previous run left behind first, and every minute those of environments no longer here.
-pub async fn run(dir: PathBuf, docker: Docker) {
+pub async fn run(dir: PathBuf, docker: Docker, auth: BTreeMap<String, Value>) {
     let path = dir.join(SOCKET);
     let _ = std::fs::remove_file(&path);
     let listener = match tokio::net::UnixListener::bind(&path) {
@@ -164,6 +166,7 @@ pub async fn run(dir: PathBuf, docker: Docker) {
     }
     let pool = Arc::new(Pool {
         docker,
+        auth,
         instances: Mutex::new(HashMap::new()),
         starting: tokio::sync::Mutex::new(()),
     });
@@ -354,7 +357,10 @@ impl Pool {
             .map_err(failed)?
         {
             self.docker
-                .pull(&settings.image, None)
+                .pull(
+                    &settings.image,
+                    crate::run::registry_login(&self.auth, &settings.image).as_ref(),
+                )
                 .await
                 .map_err(failed)?;
         }
@@ -487,7 +493,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("opngw-containers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        tokio::spawn(run(dir.clone(), Docker::new(std::path::Path::new(&socket))));
+        tokio::spawn(run(
+            dir.clone(),
+            Docker::new(std::path::Path::new(&socket)),
+            BTreeMap::new(),
+        ));
         let sock = dir.join(SOCKET);
         for _ in 0..50 {
             if sock.exists() {

@@ -120,6 +120,20 @@ impl Verifier {
     }
 }
 
+/// The Docker Engine's credentials for pulling `image`: the runner's login to its registry
+/// (`--registry-auth`), if any.
+pub(crate) fn registry_login(auth: &BTreeMap<String, Value>, image: &str) -> Option<Value> {
+    let repository = repository(image);
+    let registry = repository.split('/').next().unwrap_or_default();
+    auth.get(registry).map(|login| {
+        json!({
+            "username": login["username"],
+            "password": login["password"],
+            "serveraddress": registry,
+        })
+    })
+}
+
 /// Whether `image` comes from one of the allowed repositories.
 fn allowed(image: &str, prefixes: &[String]) -> bool {
     let repository = repository(image);
@@ -284,6 +298,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         tokio::spawn(crate::containers::run(
             proxy.dir.clone(),
             Docker::new(&options.docker_socket),
+            auth.clone(),
         ));
         // Binding calls of `opngw dev --remote` (opngw ADR-0124 §10).
         tokio::spawn(crate::binding_calls::run(
@@ -1161,18 +1176,7 @@ impl Runner {
                 .await?;
         }
         if !self.docker.has_image(&workload.image).await? {
-            let registry = repository(&workload.image)
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            let auth = self.auth.get(&registry).map(|login| {
-                json!({
-                    "username": login["username"],
-                    "password": login["password"],
-                    "serveraddress": registry,
-                })
-            });
+            let auth = registry_login(&self.auth, &workload.image);
             self.pulls
                 .ensure(&self.docker, &workload.image, auth, "container")
                 .await?;
@@ -1390,6 +1394,21 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulls_log_in_to_the_images_registry() {
+        let auth = BTreeMap::from([(
+            "registry.opngw.test".to_owned(),
+            json!({ "username": "runner", "password": "p" }),
+        )]);
+        assert_eq!(
+            registry_login(&auth, "registry.opngw.test/t/app/container-a@sha256:ab"),
+            Some(
+                json!({ "username": "runner", "password": "p", "serveraddress": "registry.opngw.test" })
+            )
+        );
+        assert_eq!(registry_login(&auth, "ghcr.io/acme/app:1"), None);
+    }
 
     #[test]
     fn the_pass_after_creating_containers_comes_fast() {
