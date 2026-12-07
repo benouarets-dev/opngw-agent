@@ -13,8 +13,8 @@ publish = false
 [workspace.dependencies]
 containerd-client = "0.9"
 opngw-core = { git = "https://github.com/benouarets-dev/opngw", tag = "v0.1.0" }
-opngw-proto = { git = "https://github.com/benouarets-dev/opngw", tag = "proto-v0.2.0-dev.3" }
-opngw-storage = { git = "https://github.com/benouarets-dev/opngw-storage", tag = "v0.2.0-dev.1" }
+opngw-proto = { git = "https://github.com/benouarets-dev/opngw", tag = "proto-v0.2.0-dev.4" }
+opngw-storage = { git = "https://github.com/benouarets-dev/opngw-storage", tag = "v0.3.0-dev.1" }
 opngw-database = { git = "https://github.com/benouarets-dev/opngw-database", tag = "v0.1.1" }
 opngw-workerd = { path = "crates/opngw-workerd" }
 

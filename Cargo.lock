@@ -924,6 +924,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fastcdc"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0431c3132902a1bed6fe77dcfa5d03844e083f263b81288246a2d43dd7d4b2ad"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1952,7 +1958,7 @@ dependencies = [
 [[package]]
 name = "opngw-proto"
 version = "0.1.14"
-source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.3#ec2e1d7e762ca3d2bdd2ca56da598ec11e59164f"
+source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.4#76fb28c078a153eda623782114f3774a57d96927"
 dependencies = [
  "prost",
  "prost-build",
@@ -1988,11 +1994,12 @@ dependencies = [
 [[package]]
 name = "opngw-storage"
 version = "0.2.0"
-source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.2.0-dev.1#fb6d69352ca0329cfccb4ac8893ef2c3f2a473e9"
+source = "git+https://github.com/benouarets-dev/opngw-storage?tag=v0.3.0-dev.1#fee7bb01fdd35e696c70ae1592653f8160dc3f62"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "fastcdc",
  "http",
  "http-body-util",
  "hyper",

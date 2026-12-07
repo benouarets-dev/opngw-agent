@@ -58,12 +58,16 @@ async fn setup_at(address: &str) -> Setup {
                     name: "shop-production-files".into(),
                     tenant,
                     key: [7; 32],
+                    chunk_key: [7; 32],
+                    chunks: true,
                 },
                 opngw_storage::Bucket {
                     id: Uuid::new_v4(),
                     name: "shop-production-archive".into(),
                     tenant,
                     key: [8; 32],
+                    chunk_key: [8; 32],
+                    chunks: true,
                 },
             ],
             vec![opngw_storage::AccessKey {

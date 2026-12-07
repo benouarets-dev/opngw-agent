@@ -46,6 +46,8 @@ pub struct Options {
     /// The URL of the replication API for other storage nodes (default: the advertised host
     /// with the replication port).
     pub replication_advertise: Option<String>,
+    /// How long one scrub pass over every chunk takes (opngw ADR-0161 §3).
+    pub scrub_pass: Duration,
 }
 
 /// The replication URL: given, or the advertised S3 URL's host with the replication port.
@@ -86,6 +88,10 @@ pub async fn run(options: Options) -> Result<(), String> {
         .await
         .map_err(|e| format!("{}: {e}", options.listen))?;
     tracing::info!(listen = %options.listen, data = %options.data_dir.display(), "serving the S3 API");
+    // Before anything that starts the scrub; buckets still in the node database move into their
+    // own shards in the background (opngw ADR-0161 §1).
+    storage.set_scrub_pass(options.scrub_pass);
+    tokio::spawn(Arc::clone(&storage).split_remaining());
     tokio::spawn(crate::run::rotate(
         channel.clone(),
         Arc::clone(&token),
@@ -158,8 +164,13 @@ async fn report(
             s3_url: s3_url.clone(),
             replication_url: replication_url.clone(),
             software_version: crate::VERSION.to_owned(),
+            capabilities: opngw_storage::replication::CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
             buckets: storage
-                .replication_health()
+                .replica_report()
+                .await
                 .into_iter()
                 .map(|h| BucketReport {
                     bucket: h.bucket,
@@ -175,6 +186,9 @@ async fn report(
                             last_contact_ms: r.last_contact_ms,
                         })
                         .collect(),
+                    stored_bytes: h.stored_bytes,
+                    scrub_repaired: h.scrub_repaired,
+                    scrub_failed: h.scrub_failed,
                 })
                 .collect(),
         };
@@ -260,6 +274,10 @@ fn convert(state: opngw_proto::storage::StorageState) -> Result<EngineState, Str
                     .as_slice()
                     .try_into()
                     .map_err(|_| format!("invalid data key of bucket {}", b.name))?,
+                // A control plane before opngw ADR-0161 sends no chunk id key: the bucket keeps
+                // writing blobs.
+                chunks: b.chunks && b.chunk_key.len() == 32,
+                chunk_key: b.chunk_key.as_slice().try_into().unwrap_or([0; 32]),
                 name: b.name,
             })
         })
@@ -383,6 +401,8 @@ mod tests {
             name: "media".into(),
             tenant: tenant.clone(),
             data_key: vec![7; 32],
+            chunk_key: vec![9; 32],
+            chunks: true,
             placement: Some(opngw_proto::storage::Placement {
                 epoch: 2,
                 replicas: vec![opngw_proto::storage::PlacementReplica {
@@ -421,6 +441,8 @@ mod tests {
         assert_eq!(placements["media"].epoch, 2);
         assert_eq!(quotas.get(&Uuid::nil()), Some(&5));
         assert_eq!(buckets[0].key, [7; 32]);
+        assert_eq!(buckets[0].chunk_key, [9; 32]);
+        assert!(buckets[0].chunks);
         assert_eq!(keys.len(), 2, "a restricted key without buckets is dropped");
         assert_eq!(keys[0].buckets, ["media"]);
         assert_eq!(keys[1].buckets, Vec::<String>::new());

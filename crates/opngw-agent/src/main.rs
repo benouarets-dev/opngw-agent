@@ -392,6 +392,10 @@ struct ServiceArgs {
     /// host of `--advertise-url` with the replication port.
     #[arg(long, env = "OPNGW_REPLICATION_ADVERTISE_URL")]
     replication_advertise_url: Option<String>,
+    /// Storage nodes: days the scrub takes for one pass over every chunk, checking each one and
+    /// fetching damaged or missing ones again from a replica (opngw ADR-0161).
+    #[arg(long, env = "OPNGW_SCRUB_DAYS", default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=365))]
+    scrub_days: u16,
     /// Log in a human-readable format instead of JSON.
     #[arg(long)]
     pretty: bool,
@@ -933,6 +937,7 @@ async fn storage_command(options: ServiceArgs) -> Result<(), String> {
         advertise: given(options.advertise_url),
         replication_listen,
         replication_advertise: given(options.replication_advertise_url),
+        scrub_pass: std::time::Duration::from_hours(24 * u64::from(options.scrub_days)),
     })
     .await
 }
