@@ -2,8 +2,12 @@
 //! hardened container, with every isolate of the tenant's assigned environments.
 //!
 //! A change to a tenant's isolates (deployment, secret, sleep, wake) makes a new generation: a
-//! new container with the new config. It serves once its health socket answers; the previous
-//! generation stays until the new one has been ready for [`DRAIN`] and is removed then. A
+//! new container with the new config, created in the background (its archive can take long on a
+//! stalling disk, and the runner keeps probing and reporting meanwhile). It serves once its health
+//! socket answers and every isolate's socket accepts connections; the previous generation serves
+//! until then, stays until the new one has been ready for [`DRAIN`] and is removed then (stopped
+//! with a grace period). When the new generation fails, the previous one keeps serving the
+//! previous versions and the new ones are reported failed. A
 //! serving generation whose health socket stops answering for [`WATCHDOG`] (a runaway request
 //! blocks workerd's event loop) is replaced.
 //!
@@ -58,6 +62,9 @@ const WATCHDOG: Duration = Duration::from_secs(10);
 const PROBE: Duration = Duration::from_secs(2);
 const PROBE_FAST: Duration = Duration::from_millis(250);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A host whose creation failed is created again after this (its isolates are reported failed
+/// meanwhile).
+const CREATE_RETRY: Duration = Duration::from_secs(30);
 
 /// How tenants share workerd processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -274,6 +281,16 @@ pub struct Hosts {
     )>,
     /// Restores that failed, by id: when and why; tried again after [`RESTORE_RETRY`].
     restore_failed: HashMap<String, (Instant, String)>,
+    /// Generations being created in the background, by group.
+    creating: HashMap<String, Creating>,
+    /// The last failed creation of each group: its spec, why and when.
+    create_failed: HashMap<String, (String, String, Instant)>,
+}
+
+/// A generation being created in the background.
+struct Creating {
+    spec: String,
+    task: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -311,6 +328,8 @@ impl Hosts {
             asleep_since: HashMap::new(),
             backups: None,
             restore_failed: HashMap::new(),
+            creating: HashMap::new(),
+            create_failed: HashMap::new(),
         }
     }
 
@@ -330,7 +349,73 @@ impl Hosts {
     /// Whether a generation waits for its first answer (the runner then passes faster).
     #[must_use]
     pub fn is_starting(&self) -> bool {
-        starting(self.created, &self.health)
+        starting(self.created, &self.health) || !self.creating.is_empty()
+    }
+
+    /// Whether the group's generation waits for its background creation: one in flight for
+    /// this spec (its container may be listed, not started yet), or a failed one within
+    /// [`CREATE_RETRY`] (its isolates are reported failed). A creation in flight for an older
+    /// spec is given up; its container, if any, goes as an older one that never ran.
+    fn creation_waits(
+        &mut self,
+        group: &str,
+        plan: &Plan,
+        missing: bool,
+        failed: &mut BTreeMap<String, String>,
+    ) -> bool {
+        if let Some(creating) = self.creating.get(group) {
+            if creating.spec == plan.spec {
+                return true;
+            }
+            if let Some(creating) = self.creating.remove(group) {
+                creating.task.abort();
+                let _ = std::fs::remove_file(
+                    self.state_dir
+                        .join(format!(".isolates-{}.tar", creating.spec)),
+                );
+            }
+        }
+        if missing
+            && let Some((spec, error, at)) = self.create_failed.get(group)
+            && *spec == plan.spec
+        {
+            for workload in plan.serves.keys() {
+                failed.entry(workload.clone()).or_insert(error.clone());
+            }
+            return at.elapsed() < CREATE_RETRY;
+        }
+        false
+    }
+
+    /// Takes the outcomes of the background creations that ended.
+    async fn finished_creations(&mut self) {
+        let ended: Vec<String> = self
+            .creating
+            .iter()
+            .filter(|(_, c)| c.task.is_finished())
+            .map(|(group, _)| group.clone())
+            .collect();
+        for group in ended {
+            let Some(creating) = self.creating.remove(&group) else {
+                continue;
+            };
+            match creating
+                .task
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            {
+                Ok(()) => {
+                    self.created = true;
+                    self.create_failed.remove(&group);
+                }
+                Err(error) => {
+                    tracing::warn!(group, %error, "isolate host not created");
+                    self.create_failed
+                        .insert(group, (creating.spec, error, Instant::now()));
+                }
+            }
+        }
     }
 
     /// One pass: probe, plan, create and remove generations; the report entries of the isolate
@@ -344,6 +429,7 @@ impl Hosts {
         let generations: Vec<Generation> = listed.iter().filter_map(generation).collect();
         self.created = false;
         self.probe(&generations).await;
+        self.finished_creations().await;
         let mut failed: BTreeMap<String, String> = BTreeMap::new();
         let groups = self.groups(desired);
         let mut current: BTreeMap<String, String> = BTreeMap::new();
@@ -379,13 +465,16 @@ impl Hosts {
             let existing = generations
                 .iter()
                 .find(|g| g.group == *name && g.spec == plan.spec);
+            if self.creation_waits(name, &plan, existing.is_none(), &mut failed) {
+                continue;
+            }
             if existing.is_none() && plan.objects.is_some() {
                 self.stop_object_host(name, &generations, &mut stopped, &mut errors)
                     .await;
             }
             match existing {
                 None => match self.create(name, &plan).await {
-                    Ok(()) => self.created = true,
+                    Ok(()) => {}
                     Err(error) => {
                         errors.push(format!("isolate host {name}: {error}"));
                         for workload in plan.serves.keys() {
@@ -594,9 +683,20 @@ impl Hosts {
                 continue;
             };
             let address = format!("{}:{port}", self.publish);
-            let ok = crate::docker::probe(&address, "/", PROBE_TIMEOUT)
+            let mut ok = crate::docker::probe(&address, "/", PROBE_TIMEOUT)
                 .await
                 .is_ok();
+            // Ready once every isolate's socket accepts connections as well, not only the
+            // health socket: the generation takes over all of them at once.
+            for isolate in g.serves.values() {
+                if !ok {
+                    break;
+                }
+                let address = format!("{}:{isolate}", self.publish);
+                ok = tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(&address))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+            }
             let entry = self.health.get_mut(&g.id).unwrap_or_else(|| unreachable!());
             entry.checked = Instant::now();
             if ok {
@@ -1078,16 +1178,14 @@ impl Hosts {
         Ok(dir)
     }
 
+    /// Prepares a group's next generation (its Durable Objects restored first) and creates and
+    /// starts its container in the background ([`Self::finished_creations`] takes the outcome).
     async fn create(&mut self, group: &str, plan: &Plan) -> Result<(), String> {
         let image = self
             .settings
             .image
             .clone()
             .ok_or("this runner has no workerd image (--workerd-image)")?;
-        if !self.docker.has_image(&image).await? {
-            tracing::info!(image, "pulling workerd");
-            self.docker.pull(&image, None).await?;
-        }
         if let (Some(subdir), Some(sockets)) = (&plan.sockets, &self.settings.sockets)
             && !subdir.is_empty()
         {
@@ -1121,37 +1219,23 @@ impl Hosts {
         );
         // The shared view of the internal resolver (opngw ADR-0118 addendum 2026-12-06).
         crate::internal_dns::configure_shared(&mut config);
-        let name = format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]);
-        let id = self.docker.create(&name, &config).await?;
-        let archive = self.state_dir.join(format!(".isolates-{}.tar", plan.spec));
-        let written = {
-            let (content, path) = (plan.archive.clone(), archive.clone());
-            tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                let mut out = content.write(std::io::BufWriter::new(file))?;
-                std::io::Write::flush(&mut out).map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
+        let build = HostBuild {
+            docker: self.docker.clone(),
+            image,
+            name: format!("opngw-isolates-{}-{}", short(group), &plan.spec[..12]),
+            config,
+            archive: plan.archive.clone(),
+            path: self.state_dir.join(format!(".isolates-{}.tar", plan.spec)),
+            group: group.to_owned(),
+            spec: plan.spec.clone(),
+            isolates: plan.serves.len(),
         };
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&archive);
-            let _ = self.docker.remove(&id).await;
-            return Err(error);
-        }
-        let copied = self.docker.put_archive(&id, "/etc", &archive).await;
-        let _ = std::fs::remove_file(&archive);
-        if let Err(error) = copied {
-            let _ = self.docker.remove(&id).await;
-            return Err(error);
-        }
-        self.docker.start(&id).await?;
-        tracing::info!(
-            group,
-            spec = plan.spec,
-            isolates = plan.serves.len(),
-            "isolate host started"
+        self.creating.insert(
+            group.to_owned(),
+            Creating {
+                spec: plan.spec.clone(),
+                task: tokio::spawn(build.run()),
+            },
         );
         Ok(())
     }
@@ -1283,6 +1367,15 @@ impl Hosts {
                     String::new(),
                     message.chars().take(512).collect(),
                 ));
+                // The previous version keeps serving from its generation: a second entry, so
+                // its address stays routed while the deployment is judged by the new version.
+                if let Some((port, version)) = served {
+                    out.push(Container {
+                        replica: 1,
+                        fingerprint: version,
+                        ..entry("healthy", format!("{}:{port}", self.publish), String::new())
+                    });
+                }
             } else if let Some((port, version)) = served {
                 out.push(Container {
                     fingerprint: version,
@@ -1334,6 +1427,69 @@ pub async fn logs(
 }
 
 /// The first 12 characters of a group (a tenant id), for container names.
+/// A generation's container to create and start, apart from the runner's pass.
+struct HostBuild {
+    docker: Docker,
+    image: String,
+    name: String,
+    config: Value,
+    archive: Archive,
+    /// Where the archive is written before it is copied into the container.
+    path: PathBuf,
+    group: String,
+    spec: String,
+    isolates: usize,
+}
+
+impl HostBuild {
+    async fn run(self) -> Result<(), String> {
+        let Self {
+            docker,
+            image,
+            name,
+            config,
+            archive,
+            path,
+            group,
+            spec,
+            isolates,
+        } = self;
+        if !docker.has_image(&image).await? {
+            tracing::info!(image, "pulling workerd");
+            docker.pull(&image, None).await?;
+        }
+        let id = docker.create(&name, &config).await?;
+        let written = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+                let mut out = archive.write(std::io::BufWriter::new(file))?;
+                std::io::Write::flush(&mut out).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        };
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&path);
+            let _ = docker.remove(&id).await;
+            return Err(error);
+        }
+        let copied = docker.put_archive(&id, "/etc", &path).await;
+        let _ = std::fs::remove_file(&path);
+        if let Err(error) = copied {
+            let _ = docker.remove(&id).await;
+            return Err(error);
+        }
+        if let Err(error) = docker.start(&id).await {
+            let _ = docker.remove(&id).await;
+            return Err(error);
+        }
+        tracing::info!(group, spec, isolates, "isolate host started");
+        Ok(())
+    }
+}
+
 fn short(group: &str) -> String {
     group
         .chars()

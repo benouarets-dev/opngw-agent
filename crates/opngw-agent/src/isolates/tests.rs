@@ -820,3 +820,348 @@ fn open_next_populate_values_go_to_the_archive_under_their_worker() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Docker Engine API for isolate hosts, enough for [`Hosts::reconcile`]: containers by label,
+/// published ports that answer HTTP once their container started, and an archive copy that takes
+/// `slow` (a disk that stalls, as on TST on 2026-12-07).
+#[derive(Default)]
+struct FakeDocker {
+    containers: std::sync::Mutex<Vec<FakeContainer>>,
+    slow: std::sync::Mutex<Duration>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+struct FakeContainer {
+    id: String,
+    labels: Value,
+    state: String,
+    /// Container port → host port.
+    ports: Vec<(u16, u16)>,
+    listeners: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl FakeDocker {
+    /// Serves the API on a Unix socket in `dir`; returns the client.
+    fn serve(self: &Arc<Self>, dir: &std::path::Path) -> Docker {
+        let socket = dir.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fake = Arc::clone(self);
+        let router = axum::Router::new()
+            .fallback(
+                |axum::extract::State(fake): axum::extract::State<Arc<Self>>,
+                 method: axum::http::Method,
+                 uri: axum::http::Uri,
+                 body: axum::body::Bytes| async move {
+                    fake.handle(&method, &uri, &body).await
+                },
+            )
+            .with_state(fake);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Docker::new(&socket)
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per endpoint
+    async fn handle(
+        &self,
+        method: &axum::http::Method,
+        uri: &axum::http::Uri,
+        body: &[u8],
+    ) -> (axum::http::StatusCode, String) {
+        use axum::http::{Method, StatusCode};
+        let path = uri.path();
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let ok = |body: String| (StatusCode::OK, body);
+        match (method, segments.as_slice()) {
+            (&Method::GET, ["containers", "json"]) => {
+                let listed: Vec<Value> = self
+                    .containers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let ports: Vec<Value> = c
+                            .ports
+                            .iter()
+                            .filter(|_| c.state == "running")
+                            .map(|(private, public)| {
+                                json!({ "PrivatePort": private, "PublicPort": public })
+                            })
+                            .collect();
+                        json!({ "Id": c.id, "Labels": c.labels, "State": c.state, "Ports": ports })
+                    })
+                    .collect();
+                ok(Value::Array(listed).to_string())
+            }
+            (&Method::GET, ["networks", _] | ["images", .., "json"]) => ok("{}".into()),
+            (&Method::POST, ["containers", "create"]) => {
+                let config: Value = serde_json::from_slice(body).unwrap();
+                let ports = config["ExposedPorts"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|p| {
+                        let private: u16 = p.trim_end_matches("/tcp").parse().unwrap();
+                        let public = std::net::TcpListener::bind("127.0.0.1:0")
+                            .unwrap()
+                            .local_addr()
+                            .unwrap()
+                            .port();
+                        (private, public)
+                    })
+                    .collect();
+                let id = format!(
+                    "c{}",
+                    self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                self.containers.lock().unwrap().push(FakeContainer {
+                    id: id.clone(),
+                    labels: config["Labels"].clone(),
+                    state: "created".into(),
+                    ports,
+                    listeners: Vec::new(),
+                });
+                (StatusCode::CREATED, json!({ "Id": id }).to_string())
+            }
+            (&Method::PUT, ["containers", _, "archive"]) => {
+                let slow = *self.slow.lock().unwrap();
+                tokio::time::sleep(slow).await;
+                ok(String::new())
+            }
+            (&Method::POST, ["containers", id, "start"]) => {
+                let mut containers = self.containers.lock().unwrap();
+                let Some(c) = containers.iter_mut().find(|c| c.id == *id) else {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        r#"{"message":"no such container"}"#.into(),
+                    );
+                };
+                c.state = "running".into();
+                for (_, public) in &c.ports {
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", *public)).unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    c.listeners.push(tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        while let Ok((mut stream, _)) = listener.accept().await {
+                            tokio::spawn(async move {
+                                let mut buffer = [0u8; 1024];
+                                let _ = stream.read(&mut buffer).await;
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                                    )
+                                    .await;
+                            });
+                        }
+                    }));
+                }
+                (StatusCode::NO_CONTENT, String::new())
+            }
+            (&Method::POST, ["containers", id, "stop"]) | (&Method::DELETE, ["containers", id]) => {
+                let mut containers = self.containers.lock().unwrap();
+                for c in containers.iter_mut().filter(|c| c.id == *id) {
+                    c.state = "exited".into();
+                    for listener in c.listeners.drain(..) {
+                        listener.abort();
+                    }
+                }
+                if *method == Method::DELETE {
+                    containers.retain(|c| c.id != *id);
+                }
+                (StatusCode::NO_CONTENT, String::new())
+            }
+            _ => (
+                StatusCode::NOT_FOUND,
+                json!({ "message": format!("{method} {path}") }).to_string(),
+            ),
+        }
+    }
+}
+
+/// opngw ADR-0086 addendum 2026-12-07 (504 on TST while a deployment's host was created): a
+/// generation whose creation takes 40 s (its archive on a stalling disk) blocks neither the
+/// probes nor the reports, the isolate whose version did not change keeps answering at its
+/// address with no error the whole time, the changed one keeps serving its previous version, and
+/// the new generation takes over all isolates at once when it is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn a_slow_host_creation_blocks_neither_probes_nor_reports() {
+    let dir = std::env::temp_dir().join(format!("opngw-slow-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let digest = "ab".repeat(32);
+    let bundle = dir.join("bundles").join(&digest);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::create_dir_all(dir.join("bundles").join(format!("{digest}.opngw"))).unwrap();
+    std::fs::write(
+        bundle.join("index.js"),
+        "export default { fetch() { return new Response('hi'); } };",
+    )
+    .unwrap();
+    let fake = Arc::new(FakeDocker::default());
+    let docker = fake.serve(&dir);
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+    let mut hosts = Hosts::new(
+        Settings {
+            image: Some("opngw-workerd@sha256:x".into()),
+            sharing: Sharing::Tenant,
+            sockets: None,
+            host_idle: Duration::from_secs(3600),
+            objects: None,
+        },
+        docker,
+        "127.0.0.1".into(),
+        dir.clone(),
+        BTreeMap::new(),
+        RunnerClient::new(channel),
+        Arc::new(RwLock::new(String::new())),
+    );
+    let desired = |greeting: &str| {
+        ["t1-a", "t1-b"]
+            .into_iter()
+            .map(|id| Desired {
+                workload: Workload {
+                    id: id.into(),
+                    tenant: "t1".into(),
+                    application: id.into(),
+                    environment: "production".into(),
+                    component: "worker".into(),
+                    image: format!("localhost/site@sha256:{digest}"),
+                    env: BTreeMap::from([(
+                        "GREETING".to_owned(),
+                        if id == "t1-b" { greeting } else { "a" }.to_owned(),
+                    )]),
+                    publish: true,
+                    replicas: 1,
+                    network: format!("{id}-net"),
+                    ..Workload::default()
+                },
+                isolate: Isolate {
+                    main: "index.js".into(),
+                    compatibility_date: "2026-11-01".into(),
+                    compatibility_flags: Vec::new(),
+                    asleep: false,
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+    let healthy =
+        |report: &[Container]| report.len() == 2 && report.iter().all(|c| c.state == "healthy");
+    // The first generation.
+    let started = Instant::now();
+    let first = loop {
+        let (report, errors) = hosts.reconcile(&desired("v1")).await;
+        if healthy(&report) {
+            break report;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{report:?} {errors:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (a_before, b_before) = (first[0].clone(), first[1].clone());
+    // The second one (t1-b changed) takes 40 s to create.
+    *fake.slow.lock().unwrap() = Duration::from_secs(40);
+    let v2 = desired("v2");
+    let changed = Instant::now();
+    let (mut passes, mut longest, mut errors_a) = (0, Duration::ZERO, 0);
+    let mut probed_old = Vec::new();
+    while changed.elapsed() < Duration::from_secs(38) {
+        let pass = Instant::now();
+        let (report, errors) = hosts.reconcile(&v2).await;
+        longest = longest.max(pass.elapsed());
+        passes += 1;
+        assert!(
+            hosts.is_starting(),
+            "the runner passes fast while a host is created"
+        );
+        assert!(healthy(&report), "{report:?} {errors:?}");
+        assert_eq!(
+            report[0], a_before,
+            "t1-a is served by the previous generation"
+        );
+        assert_eq!(
+            report[1], b_before,
+            "t1-b keeps its previous version meanwhile"
+        );
+        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1))
+            .await
+            .is_err()
+        {
+            errors_a += 1;
+        }
+        probed_old.extend(hosts.health.values().map(|h| h.checked));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        errors_a, 0,
+        "requests to t1-a failed while t1-b's host was created"
+    );
+    assert!(passes >= 60, "{passes} passes in 38 s");
+    assert!(longest < Duration::from_secs(2), "a pass took {longest:?}");
+    let last_probe = probed_old.iter().max().unwrap();
+    assert!(
+        last_probe.duration_since(changed) >= Duration::from_secs(35),
+        "the previous generation was probed during the creation"
+    );
+    // The new generation takes over both isolates once it answers.
+    let taken = loop {
+        let (report, errors) = hosts.reconcile(&v2).await;
+        if healthy(&report) && report[1].fingerprint != b_before.fingerprint {
+            break report;
+        }
+        assert!(
+            changed.elapsed() < Duration::from_secs(60),
+            "{report:?} {errors:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_ne!(
+        taken[0].address, a_before.address,
+        "t1-a moved with the generation"
+    );
+    assert_eq!(taken[0].fingerprint, a_before.fingerprint);
+    assert_eq!(
+        fake.containers.lock().unwrap().len(),
+        2,
+        "the previous generation drains"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new generation that fails leaves the previous version routed: the failure is reported for
+/// the new version, the previous generation's address as a second, healthy entry.
+#[tokio::test]
+async fn a_failed_generation_leaves_the_previous_version_serving() {
+    let mut hosts = hosts(Duration::from_secs(3600));
+    let now = Instant::now();
+    hosts.health.insert(
+        "old".into(),
+        Health {
+            checked: now,
+            ready_since: Some(now),
+            last_ok: Some(now),
+            first_ok: Some(now),
+            served: true,
+            running: true,
+        },
+    );
+    let old = Generation {
+        fingerprints: BTreeMap::from([
+            ("t1-a".to_owned(), "a-v1".to_owned()),
+            ("t1-b".to_owned(), "b-v1".to_owned()),
+        ]),
+        ..host("old", "running")
+    };
+    let desired = [sleeper("t1-a", false), sleeper("t1-b", false)];
+    let current = BTreeMap::from([("t1".to_owned(), "fedcba9876543210".to_owned())]);
+    let failed = BTreeMap::from([("t1-b".to_owned(), "workerd exited".to_owned())]);
+    let report = hosts.report(&desired, &[old], &current, &failed);
+    let b: Vec<_> = report.iter().filter(|c| c.workload == "t1-b").collect();
+    assert_eq!(b.len(), 2, "{report:?}");
+    assert_eq!((b[0].state.as_str(), b[0].replica), ("failed", 0));
+    assert_eq!(b[0].address, "");
+    assert_eq!((b[1].state.as_str(), b[1].replica), ("healthy", 1));
+    assert_eq!(b[1].address, "10.0.0.5:32769");
+    assert_eq!(b[1].fingerprint, "b-v1");
+}
