@@ -16,8 +16,8 @@ use base64::engine::general_purpose::STANDARD;
 use opngw_core::workload::{Assignment, Workload, WorkloadKind, repository};
 use opngw_proto::runner::runner_client::RunnerClient;
 use opngw_proto::runner::{
-    BuildJob, BuildReport, BuildsRequest, Container, LogAnswer, LogLine, LogQuery, RunnerReport,
-    SecretsRequest, WatchRequest,
+    BuildJob, BuildReport, BuildsRequest, Container, LogAnswer, LogLine, LogQuery,
+    PullLoginRequest, RunnerReport, SecretsRequest, WatchRequest,
 };
 use opngw_proto::sync::RotateRequest;
 use opngw_proto::sync::sync_client::SyncClient;
@@ -615,6 +615,58 @@ async fn watch_assignments(
     }
 }
 
+/// Options of a builder node (opngw ADR-0167).
+pub struct BuildOptions {
+    pub endpoint: String,
+    pub ca: PathBuf,
+    pub state_dir: PathBuf,
+    /// The node's own registry logins (the installation's registry).
+    pub registry_auth: Option<PathBuf>,
+    pub builder: crate::build::Builder,
+}
+
+/// Runs a builder node: token rotation and the build stream, nothing else (opngw ADR-0167).
+///
+/// # Errors
+///
+/// The state directory, the CA or the registry logins cannot be read.
+pub async fn build(options: BuildOptions) -> Result<(), String> {
+    let token = Arc::new(RwLock::new(read_trimmed(
+        &options.state_dir.join("node.token"),
+    )?));
+    let auth: BTreeMap<String, Value> = match &options.registry_auth {
+        Some(path) => serde_json::from_str(
+            &std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?,
+        None => BTreeMap::new(),
+    };
+    write_docker_config(&options.builder.docker_config, &auth)?;
+    // Logins a killed process left behind go first.
+    crate::build::clean_secrets(&options.builder.secrets_dir);
+    let ca = std::fs::read(&options.ca).map_err(|e| format!("{}: {e}", options.ca.display()))?;
+    let channel = Endpoint::from_shared(options.endpoint.clone())
+        .map_err(|e| format!("invalid endpoint: {e}"))?
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .map_err(|e| format!("invalid TLS configuration: {e}"))?
+        .connect_timeout(Duration::from_secs(10))
+        .connect_lazy();
+    tracing::info!(buildkit = options.builder.address, "builder node started");
+    tokio::spawn(rotate(
+        channel.clone(),
+        Arc::clone(&token),
+        options.state_dir.clone(),
+    ));
+    take_builds(
+        channel,
+        token,
+        options.builder,
+        options.state_dir.join("builds"),
+    )
+    .await;
+    Err("the node token cannot be sent".into())
+}
+
 /// Token rotation, log answers and (with `BuildKit`) builds, next to the reconcile loop.
 fn spawn_side_tasks(
     channel: &Channel,
@@ -635,6 +687,7 @@ fn spawn_side_tasks(
     ));
     if let Some(builder) = options.builder.clone() {
         write_docker_config(&builder.docker_config, auth)?;
+        crate::build::clean_secrets(&builder.secrets_dir);
         tokio::spawn(take_builds(
             channel.clone(),
             Arc::clone(token),
@@ -721,7 +774,10 @@ async fn log_answer(docker: &Engine, query: LogQuery) -> LogAnswer {
 }
 
 /// Docker `config.json` with the registry logins, for pushes by `buildctl`.
-fn write_docker_config(dir: &Path, auth: &BTreeMap<String, Value>) -> Result<(), String> {
+pub(crate) fn write_docker_config(
+    dir: &Path,
+    auth: &BTreeMap<String, Value>,
+) -> Result<(), String> {
     let auths: serde_json::Map<String, Value> = auth
         .iter()
         .map(|(registry, login)| {
@@ -740,8 +796,9 @@ fn write_docker_config(dir: &Path, auth: &BTreeMap<String, Value>) -> Result<(),
     )
 }
 
-/// Takes builds from the control plane one at a time and reports each result.
-async fn take_builds(
+/// Takes builds from the control plane one at a time and reports each result (runners with
+/// `BuildKit`, and builder nodes, opngw ADR-0167).
+pub(crate) async fn take_builds(
     channel: Channel,
     token: Arc<RwLock<String>>,
     builder: crate::build::Builder,
@@ -750,7 +807,10 @@ async fn take_builds(
     let mut backoff = Duration::from_secs(1);
     loop {
         let mut client = RunnerClient::new(channel.clone());
-        let Ok(request) = authorized(BuildsRequest {}, &token.read().await) else {
+        let request = BuildsRequest {
+            software_version: crate::VERSION.to_owned(),
+        };
+        let Ok(request) = authorized(request, &token.read().await) else {
             return;
         };
         match client.builds(request).await {
@@ -795,6 +855,16 @@ async fn build_one(
         args: job.args.into_iter().collect(),
         image: job.image,
         git_token: Some(job.git_token).filter(|t| !t.is_empty()),
+        registry: job
+            .registry
+            .filter(|login| !login.host.is_empty())
+            .map(|login| crate::build::RegistryLogin {
+                host: login.host,
+                username: login.username,
+                password: login.password,
+            }),
+        timeout: (job.timeout_seconds > 0)
+            .then(|| Duration::from_secs(u64::from(job.timeout_seconds))),
     };
     let (sink, live) = live.unzip();
     let outcome = builder.build(&spec, work, sink).await;
@@ -1329,6 +1399,40 @@ impl Runner {
         }
     }
 
+    /// The login of the workload's tenant for the image's external registry (opngw ADR-0167),
+    /// for this one pull; `None` without one or from a control plane without `PullLogin`.
+    async fn pull_login(&self, workload: &Workload) -> Option<Value> {
+        let request = PullLoginRequest {
+            workload: workload.id.clone(),
+        };
+        let request = authorized(request, &self.token.read().await).ok()?;
+        let login = match self.control.clone().pull_login(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                if status.code() != tonic::Code::Unimplemented {
+                    tracing::warn!(
+                        workload = workload.id,
+                        error = status.message(),
+                        "cannot get a pull login"
+                    );
+                }
+                return None;
+            }
+        };
+        let registry = repository(&workload.image)
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        (!login.host.is_empty() && login.host == registry).then(|| {
+            json!({
+                "username": login.username,
+                "password": login.password,
+                "serveraddress": registry,
+            })
+        })
+    }
+
     async fn create(&self, workload: &Workload, replica: u32) -> Result<(), String> {
         self.docker
             .ensure_network(&reconcile::network_name(workload), &self.subnets)
@@ -1339,7 +1443,10 @@ impl Runner {
                 .await?;
         }
         if !self.docker.has_image(&workload.image).await? {
-            let auth = registry_login(&self.auth, &workload.image);
+            let auth = match registry_login(&self.auth, &workload.image) {
+                Some(auth) => Some(auth),
+                None => self.pull_login(workload).await,
+            };
             self.pulls
                 .ensure(&self.docker, &workload.image, auth, "container")
                 .await?;

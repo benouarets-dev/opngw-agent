@@ -2,6 +2,11 @@
 //! installation with `buildctl`. `BuildKit` clones the repository itself (Git context); a token for
 //! private repositories is passed as a build secret, so it never lands in a file or an image.
 //! The image is pushed to the internal registry and the digest reported back.
+//!
+//! A build for a tenant's external registry (opngw ADR-0167) carries that registry's login: it is
+//! written to a Docker `config.json` in a fresh directory below the secrets directory (tmpfs),
+//! handed to `buildctl` as `DOCKER_CONFIG` only, and removed when the build ends, fails or times
+//! out. Directories a killed agent left behind are removed at start ([`clean_secrets`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,8 +14,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-/// Longest a single build may take.
+/// Longest a single build may take when the job sets no timeout.
 const BUILD_TIMEOUT: Duration = Duration::from_mins(45);
+/// Longest timeout a job may set.
+const MAX_TIMEOUT: Duration = Duration::from_hours(2);
 /// Kept from the end of the build output for the report.
 const LOG_TAIL: usize = 64 * 1024;
 
@@ -25,10 +32,28 @@ pub struct Builder {
     pub certs: PathBuf,
     /// Directory with a Docker `config.json` that logs in to the push registry.
     pub docker_config: PathBuf,
+    /// Directory on tmpfs for the registry logins of single builds (opngw ADR-0167).
+    pub secrets_dir: PathBuf,
+}
+
+/// The login of a tenant's external registry for one build (opngw ADR-0167).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistryLogin {
+    pub host: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for RegistryLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryLogin")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One build job as received from the control plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Job {
     /// Git repository (HTTPS URL).
     pub repository: String,
@@ -46,6 +71,78 @@ pub struct Job {
     pub image: String,
     /// Token for private repositories (passed as the `GIT_AUTH_TOKEN` build secret).
     pub git_token: Option<String>,
+    /// Login of the external registry `image` goes to; `None`: the node's own registry login.
+    pub registry: Option<RegistryLogin>,
+    /// Longest the build may take; `None`: 45 minutes.
+    pub timeout: Option<Duration>,
+}
+
+/// Secrets stay out of debug output (and so out of every log line).
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("repository", &self.repository)
+            .field("reference", &self.reference)
+            .field("image", &self.image)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Removes the registry logins of builds a killed agent left in `dir` (opngw ADR-0167).
+pub fn clean_secrets(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// A build's own `DOCKER_CONFIG` directory with the registry login; removed when dropped, also
+/// when the build fails, times out or is cancelled.
+struct Login(PathBuf);
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Login {
+    /// Writes `config.json` with the node's logins (`base`, the push registry) and the job's.
+    fn write(dir: PathBuf, base: &Path, login: &RegistryLogin) -> Result<Self, String> {
+        use base64::Engine;
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| format!("cannot create the build's login directory: {e}"))?;
+        let guard = Self(dir);
+        let mut config: serde_json::Value = std::fs::read(base.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({ "auths": {} }));
+        if !config["auths"].is_object() {
+            config["auths"] = serde_json::json!({});
+        }
+        let pair = format!("{}:{}", login.username, login.password);
+        config["auths"][&login.host] = serde_json::json!({
+            "auth": base64::engine::general_purpose::STANDARD.encode(pair),
+        });
+        crate::write_secret(&guard.0.join("config.json"), config.to_string().as_bytes())
+            .map_err(|e| format!("cannot write the build's registry login: {e}"))?;
+        Ok(guard)
+    }
 }
 
 /// Outcome of a build.
@@ -201,6 +298,20 @@ impl Builder {
             Some(path)
         };
         let metadata = dir.join("metadata.json");
+        // The external registry's login lives only as long as this build (opngw ADR-0167).
+        let login = match &job.registry {
+            Some(registry) => {
+                let name = dir
+                    .file_name()
+                    .map_or_else(|| "build".into(), |n| n.to_string_lossy().into_owned());
+                match Login::write(self.secrets_dir.join(name), &self.docker_config, registry) {
+                    Ok(login) => Some(login),
+                    Err(error) => return fail(error),
+                }
+            }
+            None => None,
+        };
+        let docker_config = login.as_ref().map_or(&self.docker_config, |l| &l.0);
         let mut command = tokio::process::Command::new(&self.buildctl);
         command
             .arg(format!("--addr={}", self.address))
@@ -219,7 +330,7 @@ impl Builder {
             .arg("--tlsservername=buildkit")
             .args(arguments(job, dockerfile_dir.as_deref(), &metadata))
             .env_clear()
-            .env("DOCKER_CONFIG", &self.docker_config)
+            .env("DOCKER_CONFIG", docker_config)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -262,13 +373,22 @@ impl Builder {
             }
             log
         };
-        let Ok((status, log)) = tokio::time::timeout(BUILD_TIMEOUT, async {
+        let timeout = job.timeout.unwrap_or(BUILD_TIMEOUT).min(MAX_TIMEOUT);
+        let result = tokio::time::timeout(timeout, async {
             let log = collect.await;
             (child.wait().await, log)
         })
-        .await
-        else {
-            return fail("the build took longer than 45 minutes".into());
+        .await;
+        if result.is_err() {
+            // A timed-out build stops before its login goes away.
+            let _ = child.kill().await;
+        }
+        drop(login);
+        let Ok((status, log)) = result else {
+            return fail(format!(
+                "the build timed out after {} minutes",
+                timeout.as_secs().div_ceil(60)
+            ));
         };
         outcome(status, tail(log), &metadata)
     }
@@ -288,6 +408,8 @@ mod tests {
             args: vec![("VERSION".into(), "1.2".into())],
             image: "registry:5000/t/shop/api:b1".into(),
             git_token: None,
+            registry: None,
+            timeout: None,
         }
     }
 
@@ -332,5 +454,121 @@ mod tests {
         let meta = br#"{"containerimage.digest":"sha256:abc","image.name":"x"}"#;
         assert_eq!(digest(meta).as_deref(), Some("sha256:abc"));
         assert_eq!(digest(b"{}"), None);
+    }
+
+    /// A fresh directory for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opngw-build-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `buildctl` stand-in: a shell script with this body.
+    #[cfg(unix)]
+    fn fake_buildctl(dir: &Path, body: &str) -> Builder {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("buildctl");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let docker_config = dir.join("docker");
+        std::fs::create_dir_all(&docker_config).unwrap();
+        std::fs::write(
+            docker_config.join("config.json"),
+            r#"{"auths":{"registry:5000":{"auth":"bm9kZTpub2Rl"}}}"#,
+        )
+        .unwrap();
+        Builder {
+            buildctl: path,
+            address: "tcp://buildkit:1234".into(),
+            certs: dir.join("certs"),
+            docker_config,
+            secrets_dir: dir.join("secrets"),
+        }
+    }
+
+    const PASSWORD: &str = "ghp_external_push_secret";
+
+    fn external() -> Job {
+        Job {
+            image: "ghcr.io/acme/shop-api:b1".into(),
+            registry: Some(RegistryLogin {
+                host: "ghcr.io".into(),
+                username: "acme-bot".into(),
+                password: PASSWORD.into(),
+            }),
+            ..job()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_logins_stay_out_of_arguments_logs_and_disk() {
+        use base64::Engine;
+        let dir = scratch("login");
+        // Prints its arguments and environment into the build log, keeps a copy of the login it
+        // was given, and fails.
+        let builder = fake_buildctl(
+            &dir,
+            &format!(
+                "echo \"args: $*\" >&2\nenv >&2\ncp \"$DOCKER_CONFIG/config.json\" {}\nexit 1",
+                dir.join("seen.json").display()
+            ),
+        );
+        let outcome = builder.build(&external(), &dir.join("work"), None).await;
+        assert!(outcome.error.is_some());
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("acme-bot:{PASSWORD}"));
+        let log = &outcome.log;
+        assert!(log.contains("args: --addr=tcp://buildkit:1234"), "{log}");
+        assert!(log.contains("DOCKER_CONFIG="), "{log}");
+        assert!(!log.contains(PASSWORD) && !log.contains(&encoded), "{log}");
+        assert!(!format!("{outcome:?}{:?}", external()).contains(PASSWORD));
+        // buildctl had both logins, the node's and the external one, in its own directory.
+        let seen: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("seen.json")).unwrap()).unwrap();
+        assert_eq!(seen["auths"]["ghcr.io"]["auth"], encoded.as_str());
+        assert_eq!(seen["auths"]["registry:5000"]["auth"], "bm9kZTpub2Rl");
+        // Nothing is left on disk after the build, and the node's own login is untouched.
+        assert_eq!(std::fs::read_dir(&builder.secrets_dir).unwrap().count(), 0);
+        let node = std::fs::read_to_string(builder.docker_config.join("config.json")).unwrap();
+        assert!(!node.contains("ghcr.io"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeouts_stop_the_build_and_remove_the_login() {
+        let dir = scratch("timeout");
+        let builder = fake_buildctl(&dir, "sleep 30");
+        let job = Job {
+            timeout: Some(Duration::from_secs(1)),
+            ..external()
+        };
+        let started = std::time::Instant::now();
+        let outcome = builder.build(&job, &dir.join("work"), None).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let error = outcome.error.unwrap();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(std::fs::read_dir(&builder.secrets_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logins_left_by_a_killed_agent_are_removed() {
+        let dir = scratch("clean");
+        std::fs::create_dir_all(dir.join("build-1")).unwrap();
+        std::fs::write(dir.join("build-1/config.json"), PASSWORD).unwrap();
+        std::fs::write(dir.join("stray"), PASSWORD).unwrap();
+        clean_secrets(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        clean_secrets(&dir.join("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
