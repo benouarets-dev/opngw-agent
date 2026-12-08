@@ -792,7 +792,7 @@ impl Hosts {
                 continue;
             };
             let address = format!("{}:{port}", self.publish);
-            let mut ok = crate::docker::probe(&address, "/", PROBE_TIMEOUT)
+            let mut ok = crate::docker::probe(&address, "/", PROBE_TIMEOUT, None)
                 .await
                 .is_ok();
             // Ready once every isolate's socket accepts connections as well, not only the

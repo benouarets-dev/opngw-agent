@@ -673,12 +673,43 @@ fn engine_error(status: StatusCode, body: &[u8]) -> String {
     format!("Docker API {status}: {message}")
 }
 
-/// HTTP GET against a published port; `Ok` for a 2xx or 3xx answer.
-pub async fn probe(address: &str, path: &str, timeout: Duration) -> Result<(), String> {
+/// HTTP GET against a published port; `Ok` for a 2xx or 3xx answer. With `tls`, over TLS with
+/// that configuration and server name: a component with `mtls` (opngw ADR-0162 §3), checked with
+/// its own identity.
+pub async fn probe(
+    address: &str,
+    path: &str,
+    timeout: Duration,
+    tls: Option<(
+        std::sync::Arc<rustls::ClientConfig>,
+        rustls_pki_types::ServerName<'static>,
+    )>,
+) -> Result<(), String> {
     let exchange = async {
         let stream = tokio::net::TcpStream::connect(address)
             .await
             .map_err(|e| e.to_string())?;
+        match tls {
+            Some((config, name)) => {
+                let stream = tokio_rustls::TlsConnector::from(config)
+                    .connect(name, stream)
+                    .await
+                    .map_err(|e| format!("TLS: {e}"))?;
+                get(stream, address, path).await
+            }
+            None => get(stream, address, path).await,
+        }
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| "timed out".to_owned())?
+}
+
+async fn get<S>(stream: S, address: &str, path: &str) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| e.to_string())?;
@@ -700,10 +731,7 @@ pub async fn probe(address: &str, path: &str, timeout: Duration) -> Result<(), S
         } else {
             Err(format!("status {}", status.as_u16()))
         }
-    };
-    tokio::time::timeout(timeout, exchange)
-        .await
-        .map_err(|_| "timed out".to_owned())?
+    }
 }
 
 #[cfg(test)]

@@ -22,13 +22,18 @@ const POSTGRES_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SE
 /// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`, and the invocation token the
 /// SDKs check cron fires, queue batches, workflow calls, mail and object events against (opngw
 /// ADR-0087, ADR-0121), the other components of the environment (opngw ADR-0162 §1) and who may
-/// call the component (opngw ADR-0162 addendum 2026-12-08).
-const PASSED: [&str; 5] = [
+/// call the component (opngw ADR-0162 addendum 2026-12-08), whether it serves mutual TLS and the
+/// internal ACME server with its environment's key id (opngw ADR-0162 §3; the key itself is a
+/// secret).
+const PASSED: [&str; 8] = [
     "OPNGW_BINDINGS_URL",
     "OPNGW_BINDINGS",
     "OPNGW_INVOCATION_TOKEN",
     "OPNGW_COMPONENTS",
     "OPNGW_CALLERS",
+    "OPNGW_MTLS",
+    "OPNGW_ACME_DIRECTORY",
+    "OPNGW_ACME_EAB_KID",
 ];
 
 fn passed(key: &str) -> bool {
@@ -506,6 +511,9 @@ mod tests {
         assert!(passed("OPNGW_BINDINGS") && passed("OPNGW_BINDINGS_URL"));
         assert!(passed("OPNGW_COMPONENTS"));
         assert!(passed("OPNGW_CALLERS"));
+        assert!(
+            passed("OPNGW_MTLS") && passed("OPNGW_ACME_DIRECTORY") && passed("OPNGW_ACME_EAB_KID")
+        );
         assert!(host.get("ReadonlyRootfs").is_none());
         let mut db = workload("db", 1);
         db.postgres_backup = true;

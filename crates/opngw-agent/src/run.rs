@@ -30,6 +30,8 @@ use crate::docker::{FINGERPRINT, Listed, REPLICA, WORKLOAD};
 use crate::engine::Engine;
 use crate::reconcile::{self, Action, Observed};
 
+/// Set for a component that serves mutual TLS with its identity (opngw ADR-0162 §3).
+const MTLS_VARIABLE: &str = "OPNGW_MTLS";
 const ASSIGNMENT_FILE: &str = "assignment.json";
 const SIGNATURE_FILE: &str = "assignment.sig";
 /// How often containers are checked and reported without a new assignment.
@@ -1256,7 +1258,17 @@ impl Runner {
             } else {
                 timeout
             };
-            let ok = crate::docker::probe(&address, &health.path, timeout)
+            // A component with `mtls` serves TLS: checked with its own identity (opngw ADR-0162
+            // §3); not ready while it has none.
+            let tls = if workload.env.contains_key(MTLS_VARIABLE) {
+                match self.identities.probe_tls(&workload.id, &workload.component) {
+                    Some(tls) => Some(tls),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            let ok = crate::docker::probe(&address, &health.path, timeout, tls)
                 .await
                 .is_ok();
             if ok {

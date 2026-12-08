@@ -118,6 +118,42 @@ impl Identities {
         ])
     }
 
+    /// TLS to a component with `mtls` (opngw ADR-0162 §3) for its readiness check: its own
+    /// certificate as the client's, the installation's root as the only trust anchor, and its
+    /// component name as the server name. `None` without an identity.
+    #[must_use]
+    pub fn probe_tls(
+        &self,
+        workload: &str,
+        component: &str,
+    ) -> Option<(
+        std::sync::Arc<rustls::ClientConfig>,
+        rustls_pki_types::ServerName<'static>,
+    )> {
+        use rustls_pki_types::pem::PemObject;
+        let issued = self.issued.get(workload)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(issued.ca_pem.as_bytes()) {
+            roots.add(cert.ok()?).ok()?;
+        }
+        let chain = rustls_pki_types::CertificateDer::pem_slice_iter(issued.cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let key =
+            rustls_pki_types::PrivateKeyDer::from_pem_slice(issued.key_pem.as_bytes()).ok()?;
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .ok()?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = rustls_pki_types::ServerName::try_from(component.to_owned()).ok()?;
+        Some((std::sync::Arc::new(config), name))
+    }
+
     /// Workloads whose identity is missing or due for renewal.
     #[must_use]
     pub fn due<'a>(&self, workloads: impl IntoIterator<Item = &'a Workload>) -> Vec<String> {
@@ -237,6 +273,94 @@ impl Identities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A component with `mtls` (opngw ADR-0162 §3) is checked over TLS with its own identity:
+    /// its certificate as the client's, the root as trust, its name as the server's.
+    #[tokio::test]
+    async fn mtls_components_are_probed_with_their_own_identity() {
+        use rustls_pki_types::pem::PemObject;
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["api".to_owned()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let mut identities = Identities::default();
+        identities.issued.insert(
+            "w1".into(),
+            Issued {
+                key_pem: key.serialize_pem(),
+                cert_pem: leaf.pem(),
+                ca_pem: ca_cert.pem(),
+                not_after: i64::MAX,
+            },
+        );
+        assert!(identities.probe_tls("w2", "api").is_none());
+
+        // The component: TLS with the same certificate, client certificates of the root required.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls_pki_types::PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes())
+                    .unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(hyper::body::Bytes::new()),
+                        ))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        let tls = identities.probe_tls("w1", "api");
+        assert_eq!(
+            crate::docker::probe(&address, "/healthz", timeout, tls).await,
+            Ok(())
+        );
+        // Another name, and plain HTTP to a TLS listener: not ready.
+        let other = identities.probe_tls("w1", "web");
+        assert!(
+            crate::docker::probe(&address, "/healthz", timeout, other)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::docker::probe(&address, "/healthz", timeout, None)
+                .await
+                .is_err()
+        );
+    }
 
     fn workload(id: &str) -> Workload {
         Workload {

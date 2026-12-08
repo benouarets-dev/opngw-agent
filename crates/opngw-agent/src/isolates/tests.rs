@@ -1250,7 +1250,7 @@ async fn a_slow_host_creation_blocks_neither_probes_nor_reports() {
             report[1], b_before,
             "t1-b keeps its previous version meanwhile"
         );
-        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1))
+        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1), None)
             .await
             .is_err()
         {
@@ -1305,7 +1305,7 @@ async fn a_slow_host_creation_blocks_neither_probes_nor_reports() {
             2,
             "the previous one stays"
         );
-        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1))
+        if crate::docker::probe(&a_before.address, "/", Duration::from_secs(1), None)
             .await
             .is_err()
         {
@@ -1495,7 +1495,7 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
     assert_eq!(FakeDocker::count(&fake.creates), 1, "nothing created");
     assert_eq!(FakeDocker::count(&fake.archives), 1, "nothing copied again");
     assert!(
-        crate::docker::probe(&report.address, "/", Duration::from_secs(1))
+        crate::docker::probe(&report.address, "/", Duration::from_secs(1), None)
             .await
             .is_ok()
     );
