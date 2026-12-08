@@ -882,7 +882,10 @@ fn containers_starting(created: bool, starting: &HashMap<String, Instant>) -> bo
     created || starting.values().any(|since| since.elapsed() < STARTUP)
 }
 
-/// Networks no assigned workload uses and no environment with bindings needs.
+/// Networks no assigned workload uses and no environment with bindings needs. The isolate
+/// hosts' network is never one: a stopped host has nothing attached for a moment, and removing
+/// the network then keeps it from starting again in place (on TST on 2026-12-08 an out-of-memory
+/// kill became 108 s of 404 while each pass removed the network the isolate hosts had created).
 fn unused_networks(
     existing: &[String],
     desired: &[Workload],
@@ -891,7 +894,9 @@ fn unused_networks(
     let wanted: BTreeSet<String> = desired.iter().map(reconcile::network_name).collect();
     existing
         .iter()
-        .filter(|n| !wanted.contains(*n) && !bound.contains(*n))
+        .filter(|n| {
+            !wanted.contains(*n) && !bound.contains(*n) && n.as_str() != crate::isolates::NETWORK
+        })
         .cloned()
         .collect()
 }
@@ -1564,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn networks_of_sleeping_environments_with_bindings_stay() {
+    fn networks_of_sleeping_environments_with_bindings_and_isolate_hosts_stay() {
         let workload = |network: &str| Workload {
             network: network.into(),
             ..Workload::default()
@@ -1573,6 +1578,7 @@ mod tests {
             "opngw-a-production".to_owned(),
             "opngw-b-preview".to_owned(),
             "opngw-c-gone".to_owned(),
+            crate::isolates::NETWORK.to_owned(),
         ];
         let bound: BTreeSet<String> = ["opngw-b-preview".to_owned()].into();
         assert_eq!(
