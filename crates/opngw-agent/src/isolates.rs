@@ -37,7 +37,8 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
-use crate::docker::{Docker, HostContainer};
+use crate::docker::HostContainer;
+use crate::engine::Engine;
 use crate::workerd::{self, Isolate};
 
 /// Label of every isolate host container.
@@ -258,7 +259,7 @@ struct Plan {
 /// Runs the runner's isolate hosts.
 pub struct Hosts {
     pub settings: Settings,
-    pub docker: Docker,
+    pub docker: Engine,
     pub publish: String,
     pub state_dir: PathBuf,
     pub auth: BTreeMap<String, Value>,
@@ -317,7 +318,7 @@ impl Hosts {
     #[must_use]
     pub fn new(
         settings: Settings,
-        docker: Docker,
+        docker: Engine,
         publish: String,
         state_dir: PathBuf,
         auth: BTreeMap<String, Value>,
@@ -1110,15 +1111,7 @@ impl Hosts {
         let _ = self.docker.remove(&name).await;
         let id = self
             .docker
-            .create(
-                &name,
-                &json!({
-                    "Image": image,
-                    "Entrypoint": ["/opngw-never-runs"],
-                    "Labels": { "com.opngw.bundle": "true" },
-                    "NetworkDisabled": true,
-                }),
-            )
+            .create_config(&name, &bundle_config(image))
             .await?;
         let base = dir
             .file_name()
@@ -1469,7 +1462,7 @@ impl Hosts {
 
 /// The log lines of an isolate workload from the hosts that serve it (opngw ADR-0086).
 pub async fn logs(
-    docker: &Docker,
+    docker: &Engine,
     workload: &str,
     tail: u32,
 ) -> Result<Vec<opngw_proto::runner::LogLine>, String> {
@@ -1507,7 +1500,7 @@ pub async fn logs(
 /// The first 12 characters of a group (a tenant id), for container names.
 /// A generation's container to create and start, apart from the runner's pass.
 struct HostBuild {
-    docker: Docker,
+    docker: Engine,
     image: String,
     name: String,
     config: Value,
@@ -1536,7 +1529,7 @@ impl HostBuild {
             tracing::info!(image, "pulling workerd");
             docker.pull(&image, None).await?;
         }
-        let id = docker.create(&name, &config).await?;
+        let id = docker.create_config(&name, &config).await?;
         let written = {
             let path = path.clone();
             tokio::task::spawn_blocking(move || {
@@ -1578,6 +1571,16 @@ fn short(group: &str) -> String {
 
 /// The container of a generation: workerd as nobody without capabilities, its own network,
 /// limits for the sum of its isolates, the sockets of its tenant read-only.
+/// A container that never runs, to copy a bundle out of its image.
+fn bundle_config(image: &str) -> Value {
+    json!({
+        "Image": image,
+        "Entrypoint": ["/opngw-never-runs"],
+        "Labels": { "com.opngw.bundle": "true" },
+        "NetworkDisabled": true,
+    })
+}
+
 fn host_config(
     group: &str,
     plan: &Plan,

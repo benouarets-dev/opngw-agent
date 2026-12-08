@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::docker::Docker;
+use crate::engine::Engine;
 
 /// How often the runner checks networks and names.
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -270,7 +270,7 @@ fn environment_of<'a>(zone: &'a Zone, network: &str) -> Option<&'a ZoneEnvironme
 /// Points a new container at the resolver of its network (`HostConfig.Dns`), attaching the
 /// resolver first; leaves the configuration unchanged without internal DNS, before the resolver's
 /// file is written, or when that fails.
-pub async fn configure(docker: &Docker, network: &str, config: &mut Value) {
+pub async fn configure(docker: &Engine, network: &str, config: &mut Value) {
     let (Some(settings), Some(zone)) = (SETTINGS.get(), zone()) else {
         return;
     };
@@ -378,12 +378,12 @@ type AliasCache = HashMap<(String, String), Vec<String>>;
 
 /// Points new containers at the resolver from now on and keeps it attached to the zone's
 /// networks and its file current.
-pub fn start(settings: Settings, docker: Docker) {
+pub fn start(settings: Settings, docker: Engine) {
     let settings = SETTINGS.get_or_init(|| settings).clone();
     tokio::spawn(run(settings, docker));
 }
 
-async fn run(settings: Settings, docker: Docker) {
+async fn run(settings: Settings, docker: Engine) {
     let mut aliases = AliasCache::new();
     let mut written: Option<ResolverFile> = None;
     let mut warned = false;
@@ -426,7 +426,7 @@ fn write(settings: &Settings, file: &ResolverFile) -> Result<(), String> {
 /// One pass: attach and detach the resolver, read the names of the zone's networks.
 async fn pass(
     settings: &Settings,
-    docker: &Docker,
+    docker: &Engine,
     aliases: &mut AliasCache,
 ) -> Result<ResolverFile, String> {
     let zone = zone().unwrap_or_default();
@@ -530,7 +530,7 @@ fn zone_present() -> bool {
 /// (yet) is left out.
 async fn shared_networks(
     settings: &Settings,
-    docker: &Docker,
+    docker: &Engine,
     attached: &BTreeMap<String, (String, Vec<String>)>,
 ) -> Vec<SharedNetwork> {
     let mut shared = Vec::new();

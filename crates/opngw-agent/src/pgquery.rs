@@ -16,7 +16,8 @@ use tokio::sync::{RwLock, watch};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
-use crate::docker::{Docker, REPLICA, WORKLOAD};
+use crate::docker::{REPLICA, WORKLOAD};
+use crate::engine::Engine;
 use crate::run::authorized;
 
 pub use opngw_proto::runner::{
@@ -34,7 +35,7 @@ const MAX_SQL: usize = 64 * 1024;
 pub async fn run(
     channel: Channel,
     token: Arc<RwLock<String>>,
-    docker: Docker,
+    docker: Engine,
     assignment: watch::Receiver<Option<Arc<Assignment>>>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -106,7 +107,7 @@ pub async fn run(
     }
 }
 
-async fn one(docker: &Docker, assignment: Option<&Assignment>, query: Query) -> QueryAnswer {
+async fn one(docker: &Engine, assignment: Option<&Assignment>, query: Query) -> QueryAnswer {
     let id = query.id.clone();
     let started = Instant::now();
     let result = async {
@@ -492,7 +493,7 @@ mod tests {
         let Ok(socket) = std::env::var("OPNGW_TEST_DOCKER_SOCKET") else {
             return;
         };
-        let docker = Docker::new(std::path::Path::new(&socket));
+        let docker = crate::engine::docker(std::path::Path::new(&socket));
         let image = "postgres:18-alpine";
         docker
             .pull(image, None)
@@ -572,7 +573,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let id = docker
-            .create("opngw-pgedit-test", &config)
+            .create_config("opngw-pgedit-test", &config)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         docker.start(&id).await.unwrap_or_else(|e| panic!("{e}"));

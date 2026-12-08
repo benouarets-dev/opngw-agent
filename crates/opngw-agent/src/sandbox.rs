@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::docker::Docker;
+use crate::engine::Engine;
 
 pub use opngw_proto::runner::RuntimeInfo;
 
@@ -174,7 +174,7 @@ impl Sandbox {
     }
 
     /// Runs the probe now and keeps its outcome; logs a change.
-    pub async fn probe(&self, docker: &Docker) {
+    pub async fn probe(&self, docker: &Engine) {
         let before = self.status();
         let outcome = if self.configured {
             probe(docker).await
@@ -208,7 +208,7 @@ impl Sandbox {
     }
 
     /// Probes at start and every [`PROBE_INTERVAL`].
-    pub fn spawn(self, docker: Docker) {
+    pub fn spawn(self, docker: Engine) {
         tokio::spawn(async move {
             loop {
                 self.probe(&docker).await;
@@ -219,7 +219,7 @@ impl Sandbox {
 }
 
 /// Runs this agent's image under `runsc` and checks what it sees.
-async fn probe(docker: &Docker) -> Result<(), String> {
+async fn probe(docker: &Engine) -> Result<(), String> {
     let runtimes = docker.runtimes().await?;
     if !runtimes.iter().any(|r| r == RUNSC) {
         return Err(
@@ -230,7 +230,7 @@ async fn probe(docker: &Docker) -> Result<(), String> {
     let name = format!("opngw-sandbox-probe-{}", std::process::id());
     let _ = docker.kill_remove(&name).await;
     let config = probe_config(&image);
-    let id = docker.create(&name, &config).await?;
+    let id = docker.create_config(&name, &config).await?;
     let result = async {
         docker.start(&id).await?;
         let started = tokio::time::Instant::now();
@@ -278,7 +278,7 @@ fn probe_config(image: &str) -> Value {
 }
 
 /// The image of the container this agent runs in (its `HOSTNAME` is the container id).
-async fn own_image(docker: &Docker) -> Result<String, String> {
+async fn own_image(docker: &Engine) -> Result<String, String> {
     let id = std::env::var("HOSTNAME").map_err(|_| "HOSTNAME is not set".to_owned())?;
     let inspected = docker.inspect(&id).await?;
     inspected["Image"]
@@ -354,6 +354,32 @@ mod tests {
         labels.insert(RUNTIME_LABEL.to_owned(), RUNSC.to_owned());
         assert!(matches(&labels, Some(RUNSC)));
         assert!(!matches(&labels, None));
+    }
+
+    #[test]
+    fn sandbox_settings_keep_the_docker_configuration() {
+        crate::engine::assert_parity(&probe_config("agent@sha256:abc"));
+        let workload = opngw_core::workload::Workload {
+            id: "web".into(),
+            image: "app@sha256:abc".into(),
+            port: Some(8080),
+            publish: true,
+            ..Default::default()
+        };
+        let mut config = crate::reconcile::container_config(
+            &workload,
+            0,
+            "10.0.0.5",
+            &std::collections::HashMap::new(),
+        );
+        let _ = crate::reconcile::trust(&mut config, b"-----BEGIN CERTIFICATE-----");
+        let verified = Status {
+            verified: true,
+            ..Status::default()
+        };
+        apply(&mut config, Some(RUNSC), &verified).unwrap();
+        config["HostConfig"]["Dns"] = json!(["10.234.0.254"]);
+        crate::engine::assert_parity(&config);
     }
 
     #[test]

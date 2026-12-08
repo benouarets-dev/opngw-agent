@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::browser::{Failure, json_answer};
-use crate::docker::Docker;
+use crate::engine::Engine;
 
 type Body =
     http_body_util::combinators::BoxBody<bytes::Bytes, Box<dyn std::error::Error + Send + Sync>>;
@@ -97,7 +97,7 @@ struct Instance {
 }
 
 struct Pool {
-    docker: Docker,
+    docker: Engine,
     /// The runner's registry logins: an image built by opngw is in its private registry.
     auth: BTreeMap<String, Value>,
     instances: Mutex<HashMap<String, Instance>>,
@@ -145,7 +145,7 @@ fn container_config(settings: &Settings, start: &Start, key: &str, network: &str
 
 /// Serves the proxy on `<dir>/containers.sock` until the process ends; removes the instances a
 /// previous run left behind first, and every minute those of environments no longer here.
-pub async fn run(dir: PathBuf, docker: Docker, auth: BTreeMap<String, Value>) {
+pub async fn run(dir: PathBuf, docker: Engine, auth: BTreeMap<String, Value>) {
     let path = dir.join(SOCKET);
     let _ = std::fs::remove_file(&path);
     let listener = match tokio::net::UnixListener::bind(&path) {
@@ -368,7 +368,11 @@ impl Pool {
         let _ = self.docker.kill_remove(&name).await;
         let mut config = container_config(settings, start, key, &network);
         crate::internal_dns::configure(&self.docker, &network, &mut config).await;
-        let id = self.docker.create(&name, &config).await.map_err(failed)?;
+        let id = self
+            .docker
+            .create_config(&name, &config)
+            .await
+            .map_err(failed)?;
         if let Err(error) = self.docker.start(&id).await {
             let _ = self.docker.kill_remove(&id).await;
             return Err(failed(error));
@@ -456,6 +460,7 @@ mod tests {
             enable_internet: true,
         };
         let config = container_config(&settings, &start, "app/production/C/abc", "opngw-n1");
+        crate::engine::assert_parity(&config);
         assert_eq!(config["HostConfig"]["Memory"], json!(MAX_MEMORY_MIB << 20));
         assert_eq!(config["HostConfig"]["NanoCpus"], json!(62_000_000));
         assert_eq!(config["HostConfig"]["NetworkMode"], "opngw-n1");
@@ -482,7 +487,7 @@ mod tests {
         };
         let image = std::env::var("OPNGW_TEST_CONTAINER_IMAGE")
             .unwrap_or_else(|_| "nginx:1.27-alpine".to_owned());
-        let docker = Docker::new(std::path::Path::new(&socket));
+        let docker = crate::engine::docker(std::path::Path::new(&socket));
         let network = format!("opngw-ct-test-{}", std::process::id());
         docker.ensure_isolated_network(&network).await.unwrap();
         let environment = format!("app-{}/production", std::process::id());
@@ -495,7 +500,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         tokio::spawn(run(
             dir.clone(),
-            Docker::new(std::path::Path::new(&socket)),
+            crate::engine::docker(std::path::Path::new(&socket)),
             BTreeMap::new(),
         ));
         let sock = dir.join(SOCKET);

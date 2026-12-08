@@ -29,7 +29,7 @@ use tokio::sync::{RwLock, watch};
 use tonic::transport::Channel;
 
 use crate::bindings::ObjectHost;
-use crate::docker::Docker;
+use crate::engine::Engine;
 use crate::run::authorized;
 
 /// Label of every class host container.
@@ -321,7 +321,7 @@ struct Known {
 
 /// The runner's class hosts.
 pub struct ClassHosts {
-    docker: Docker,
+    docker: Engine,
     subnets: crate::docker::SubnetPool,
     objects: Option<crate::isolates::Objects>,
     publish: String,
@@ -363,7 +363,7 @@ fn class_fingerprint(workload: &Workload, runtimes: &crate::sandbox::Runtimes) -
 impl ClassHosts {
     #[must_use]
     pub fn new(
-        docker: Docker,
+        docker: Engine,
         subnets: crate::docker::SubnetPool,
         objects: Option<crate::isolates::Objects>,
         publish: String,
@@ -908,7 +908,7 @@ impl ClassHosts {
             workload.id,
             &workload.fingerprint()[..12]
         );
-        let id = self.docker.create(&name, &config).await?;
+        let id = self.docker.create_config(&name, &config).await?;
         self.docker.start(&id).await?;
         self.known.insert(
             id,
@@ -1219,6 +1219,7 @@ mod tests {
         )]);
         w.env.remove("OPNGW_INVOCATION_TOKEN");
         let config = config(&w, "10.233.0.1", &secrets, &objects, &subdir(&w));
+        crate::engine::assert_parity(&config);
         assert_eq!(config["User"], "65534:65534");
         let env: Vec<&str> = config["Env"]
             .as_array()

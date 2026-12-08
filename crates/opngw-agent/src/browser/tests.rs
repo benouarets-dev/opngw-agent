@@ -27,7 +27,7 @@ fn serve(docker_socket: &Path) -> PathBuf {
     let image = std::env::var("OPNGW_TEST_BROWSER_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
     tokio::spawn(run(
         dir.clone(),
-        Docker::new(docker_socket),
+        crate::engine::docker(docker_socket),
         image,
         Vec::new(),
         None,
@@ -417,4 +417,10 @@ async fn sessions_cdp_and_quick_actions_in_chromium() {
         .unwrap_or_default();
     assert_eq!(closed["closeReason"], 1, "{history}");
     assert_eq!(closed["closeReasonText"], "NormalClosure");
+}
+
+#[test]
+fn browser_sessions_keep_their_docker_configuration() {
+    let proxy: std::net::SocketAddr = "10.233.0.1:3128".parse().unwrap();
+    crate::engine::assert_parity(&container_config("chromium@sha256:abc", "t1", "s1", proxy));
 }

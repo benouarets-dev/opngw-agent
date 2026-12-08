@@ -34,6 +34,7 @@ fn hosts_are_hardened_containers_on_their_own_network() {
         "10.0.0.5",
         (Some(&sockets), None),
     );
+    crate::engine::assert_parity(&config);
     let host = &config["HostConfig"];
     assert_eq!(config["User"], "65534:65534");
     assert_eq!(host["CapDrop"], json!(["ALL"]));
@@ -63,6 +64,7 @@ fn hosts_are_hardened_containers_on_their_own_network() {
         "10.0.0.5",
         (Some(&sockets), None),
     );
+    crate::engine::assert_parity(&plain);
     assert_eq!(plain["HostConfig"]["Mounts"], json!([]));
 }
 
@@ -158,6 +160,7 @@ fn object_hosts_mount_their_environments_objects() {
         "10.0.0.5",
         (Some(&sockets), Some(&objects)),
     );
+    crate::engine::assert_parity(&config);
     let mounts = config["HostConfig"]["Mounts"].as_array().unwrap();
     assert_eq!(mounts.len(), 2);
     assert_eq!(config["Cmd"][0], "serve");
@@ -167,6 +170,7 @@ fn object_hosts_mount_their_environments_objects() {
         ..plan(None)
     };
     let config = host_config("loaders", &loaders, "img", "10.0.0.5", (None, None));
+    crate::engine::assert_parity(&config);
     assert_eq!(config["Cmd"][1], "--experimental");
     assert_eq!(mounts[0]["VolumeOptions"]["Subpath"], "sockets/t1");
     assert_eq!(mounts[1]["Source"], "opngw_objects");
@@ -175,6 +179,7 @@ fn object_hosts_mount_their_environments_objects() {
     assert_eq!(mounts[1]["VolumeOptions"]["Subpath"], "t1/app-1/production");
     // Without objects nothing of the volume is mounted.
     let plain = host_config("t1", &plan(None), "img", "10.0.0.5", (None, Some(&objects)));
+    crate::engine::assert_parity(&plain);
     assert_eq!(plain["HostConfig"]["Mounts"], json!([]));
 }
 
@@ -307,7 +312,7 @@ async fn hosts_run_generations_on_docker() {
         eprintln!("skipped: set OPNGW_TEST_DOCKER_SOCKET, _WORKERD_IMAGE, _BUNDLE_IMAGE, _PUBLISH");
         return;
     };
-    let docker = Docker::new(std::path::Path::new(&socket));
+    let docker = crate::engine::docker(std::path::Path::new(&socket));
     let state = std::env::temp_dir().join(format!("opngw-isolates-{}", std::process::id()));
     std::fs::create_dir_all(&state).unwrap();
     let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
@@ -594,7 +599,7 @@ fn hosts(host_idle: Duration) -> Hosts {
             host_idle,
             objects: None,
         },
-        Docker::new(std::path::Path::new("/nonexistent/docker.sock")),
+        crate::engine::docker(std::path::Path::new("/nonexistent/docker.sock")),
         "10.0.0.5".into(),
         std::env::temp_dir(),
         BTreeMap::new(),
@@ -860,7 +865,7 @@ struct FakeContainer {
 
 impl FakeDocker {
     /// Serves the API on a Unix socket in `dir`; returns the client.
-    fn serve(self: &Arc<Self>, dir: &std::path::Path) -> Docker {
+    fn serve(self: &Arc<Self>, dir: &std::path::Path) -> Engine {
         let socket = dir.join("docker.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let fake = Arc::clone(self);
@@ -875,7 +880,7 @@ impl FakeDocker {
             )
             .with_state(fake);
         tokio::spawn(async move { axum::serve(listener, router).await });
-        Docker::new(&socket)
+        crate::engine::docker(&socket)
     }
 
     #[allow(clippy::too_many_lines)] // one arm per endpoint
@@ -1228,4 +1233,9 @@ async fn a_failed_generation_leaves_the_previous_version_serving() {
     assert_eq!((b[1].state.as_str(), b[1].replica), ("healthy", 1));
     assert_eq!(b[1].address, "10.0.0.5:32769");
     assert_eq!(b[1].fingerprint, "b-v1");
+}
+
+#[test]
+fn bundle_containers_keep_their_docker_configuration() {
+    crate::engine::assert_parity(&bundle_config("registry/app@sha256:abc"));
 }

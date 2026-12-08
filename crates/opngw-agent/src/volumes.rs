@@ -19,7 +19,7 @@ use serde_json::Value;
 /// Most entries one assignment may retire (as opngw's `MAX_RETIRED`).
 const MAX_RETIRED: usize = 512;
 
-/// What the control plane retired: Docker volume names without the runner's `opngw-` prefix,
+/// What the control plane retired: Engine volume names without the runner's `opngw-` prefix,
 /// and `<tenant>/<application>/<environment>` directories of the objects volume.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Retired {

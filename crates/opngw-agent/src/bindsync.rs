@@ -15,7 +15,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
 use crate::bindings::{Binding as ProxyBinding, Config, Environment, RPC_HOST};
-use crate::docker::Docker;
+use crate::engine::Engine;
 use crate::run::authorized;
 
 pub use opngw_proto::runner::{BindingEnvironment, BindingSet, BindingsRequest};
@@ -59,7 +59,7 @@ fn bound_networks(set: &BindingSet) -> BTreeSet<String> {
 pub async fn run(
     channel: Channel,
     token: Arc<RwLock<String>>,
-    docker: Docker,
+    docker: Engine,
     proxy: Proxy,
     shared: Shared,
 ) {
@@ -119,7 +119,7 @@ pub async fn run(
 /// Attaches the proxy to the environments' networks and writes its configuration, after every
 /// new set and every [`TICK`].
 async fn attach(
-    docker: Docker,
+    docker: Engine,
     proxy: Proxy,
     mut sets: watch::Receiver<Option<Arc<BindingSet>>>,
     networks_created: Arc<tokio::sync::Notify>,
@@ -193,7 +193,7 @@ fn remember_networks(set: &BindingSet) {
         .collect();
 }
 
-async fn sync(docker: &Docker, proxy: &Proxy, set: &BindingSet) -> Result<Config, String> {
+async fn sync(docker: &Engine, proxy: &Proxy, set: &BindingSet) -> Result<Config, String> {
     let existing: BTreeSet<String> = docker.networks().await?.into_iter().collect();
     let wanted: BTreeMap<String, &BindingEnvironment> = set
         .environments

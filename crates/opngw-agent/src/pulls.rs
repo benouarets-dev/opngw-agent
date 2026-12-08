@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use crate::docker::Docker;
+use crate::engine::Engine;
 
 /// The start of the error of [`Pulls::ensure`] while the image is still being pulled.
 const PULLING: &str = "pulling the image";
@@ -32,7 +32,7 @@ impl Pulls {
     /// answers an error for which [`is_pulling`] holds; a failed pull's error is answered once.
     pub async fn ensure(
         &self,
-        docker: &Docker,
+        docker: &Engine,
         image: &str,
         auth: Option<Value>,
         what: &'static str,

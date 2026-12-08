@@ -19,7 +19,8 @@ use opngw_proto::runner::runner_client::RunnerClient;
 use tokio::sync::{RwLock, watch};
 use tonic::transport::Channel;
 
-use crate::docker::{Docker, REPLICA, WORKLOAD};
+use crate::docker::{REPLICA, WORKLOAD};
+use crate::engine::Engine;
 use crate::run::authorized;
 
 /// How often archived segments are moved.
@@ -107,7 +108,7 @@ fn expired(keys: &[String], workload: &str, now: u64) -> Vec<String> {
 pub async fn run(
     channel: Channel,
     token: Arc<RwLock<String>>,
-    docker: Docker,
+    docker: Engine,
     assignment: watch::Receiver<Option<Arc<Assignment>>>,
     state_dir: PathBuf,
 ) {
@@ -216,7 +217,7 @@ pub(crate) async fn target(channel: &Channel, token: &RwLock<String>) -> Option<
 
 /// Moves every archived file of the instance to the bucket, oldest first.
 async fn ship_wal(
-    docker: &Docker,
+    docker: &Engine,
     container: &str,
     workload: &str,
     bucket: &dyn ObjectStore,
@@ -276,7 +277,7 @@ async fn newest_base(bucket: &dyn ObjectStore, workload: &str) -> Option<u64> {
 
 /// Takes a base backup (with the WAL it needs) into a file and uploads it.
 async fn base_backup(
-    docker: &Docker,
+    docker: &Engine,
     container: &str,
     workload: &str,
     bucket: &dyn ObjectStore,
@@ -424,7 +425,7 @@ fn restore_plan(keys: &[String], workload: &str, at_ms: u64) -> Option<(String, 
 /// created (ADR-0070); the instance then recovers to `restore.at_ms` and continues on a new
 /// timeline. Applied once per restore id (a marker in the state directory).
 pub async fn restore_if_requested(
-    docker: &Docker,
+    docker: &Engine,
     channel: &Channel,
     token: &RwLock<String>,
     workload: &opngw_core::workload::Workload,
@@ -458,7 +459,7 @@ pub async fn restore_if_requested(
 
 /// Downloads the base backup and WAL a restore needs and rebuilds the data directory with them.
 async fn restore_from(
-    docker: &Docker,
+    docker: &Engine,
     bucket: &dyn ObjectStore,
     workload: &opngw_core::workload::Workload,
     restore: &opngw_core::workload::PostgresRestore,
@@ -502,17 +503,12 @@ async fn restore_from(
     result
 }
 
-/// Runs the restore script in a container of the instance's image on its volume.
-async fn run_helper(
-    docker: &Docker,
+/// The restore helper's container: the instance's image on its volumes, no network.
+fn helper_config(
     workload: &opngw_core::workload::Workload,
-    archive: &std::path::Path,
     target: Option<&str>,
-) -> Result<(), String> {
-    let name = format!("opngw-restore-{}", workload.id);
-    // Left over from an interrupted restore.
-    let _ = docker.remove(&name).await;
-    let config = serde_json::json!({
+) -> serde_json::Value {
+    serde_json::json!({
         "Image": workload.image,
         "Entrypoint": ["sh", "-c"],
         "Cmd": [restore_script(target)],
@@ -529,13 +525,26 @@ async fn run_helper(
                 "Target": m.path,
             })).collect::<Vec<_>>(),
         },
-    });
+    })
+}
+
+/// Runs the restore script in a container of the instance's image on its volume.
+async fn run_helper(
+    docker: &Engine,
+    workload: &opngw_core::workload::Workload,
+    archive: &std::path::Path,
+    target: Option<&str>,
+) -> Result<(), String> {
+    let name = format!("opngw-restore-{}", workload.id);
+    // Left over from an interrupted restore.
+    let _ = docker.remove(&name).await;
+    let config = helper_config(workload, target);
     for mount in &workload.volumes {
         docker
             .ensure_volume(&crate::reconcile::volume_name(&mount.name))
             .await?;
     }
-    let id = docker.create(&name, &config).await?;
+    let id = docker.create_config(&name, &config).await?;
     let result = async {
         docker.put_archive(&id, "/", archive).await?;
         docker.start(&id).await?;
@@ -568,6 +577,23 @@ async fn run_helper(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_restore_helper_keeps_its_docker_configuration() {
+        let workload = opngw_core::workload::Workload {
+            id: "db".into(),
+            image: "postgres@sha256:abc".into(),
+            volumes: vec![opngw_core::workload::Mount {
+                name: "db-data".into(),
+                path: "/var/lib/postgresql/data".into(),
+            }],
+            ..Default::default()
+        };
+        crate::engine::assert_parity(&super::helper_config(
+            &workload,
+            Some("2026-12-08T00:00:00Z"),
+        ));
+    }
+
     use super::*;
 
     #[test]
@@ -735,7 +761,7 @@ mod docker_tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let docker = Docker::new(std::path::Path::new(&socket));
+        let docker = crate::engine::docker(std::path::Path::new(&socket));
         let psql = |sql: &'static str| {
             let docker = docker.clone();
             let id = id.clone();

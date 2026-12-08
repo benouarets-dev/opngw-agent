@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bindings_rpc::browser::{ENVIRONMENT_HEADER, SETTINGS_HEADER, is_upgrade};
-use crate::docker::Docker;
+use crate::engine::Engine;
 
 /// The socket's name in the shared directory.
 pub(crate) const SOCKET: &str = "browser.sock";
@@ -137,7 +137,7 @@ struct Tenant {
 /// The runner's browsers.
 #[derive(Debug)]
 pub(crate) struct Pool {
-    docker: Docker,
+    docker: Engine,
     image: String,
     tenants: Mutex<HashMap<String, Tenant>>,
     /// The browsers' only way out; none when it could not start (no session starts then).
@@ -212,7 +212,7 @@ pub(crate) fn json_answer(status: u16, value: &Value) -> Response<Body> {
 /// With `control`, the sessions are reported and Live View tunnels opened (ADR-0130 L1).
 pub async fn run(
     dir: PathBuf,
-    docker: Docker,
+    docker: Engine,
     image: String,
     denied_hosts: Vec<String>,
     control: Option<live::Control>,
@@ -597,7 +597,7 @@ impl Pool {
         let name = format!("opngw-browser-{id}");
         let container = self
             .docker
-            .create(&name, &config)
+            .create_config(&name, &config)
             .await
             .map_err(unavailable)?;
         let started = async {

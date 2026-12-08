@@ -20,7 +20,7 @@ use tokio::sync::{RwLock, Semaphore};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
-use crate::docker::Docker;
+use crate::engine::Engine;
 use crate::run::authorized;
 
 const JOBS: &str = "/opngw.runner.v1.Runner/ContainerJobs";
@@ -53,7 +53,7 @@ pub use opngw_proto::runner::{
 };
 
 /// Takes jobs from the control plane for as long as the runner runs.
-pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Docker) {
+pub async fn run(channel: Channel, token: Arc<RwLock<String>>, docker: Engine) {
     // Containers of jobs a previous run started: nobody waits for them any more.
     if let Ok(left) = docker.labeled(JOBS_LABEL).await {
         for container in left {
@@ -212,7 +212,7 @@ fn tail(lines: &[String], max: usize) -> String {
 }
 
 /// Runs one job and gives its report.
-async fn one(docker: &Docker, job: ContainerJob) -> ContainerJobReport {
+async fn one(docker: &Engine, job: ContainerJob) -> ContainerJobReport {
     let mut report = ContainerJobReport {
         id: job.id.clone(),
         exit_code: -1,
@@ -246,7 +246,7 @@ async fn one(docker: &Docker, job: ContainerJob) -> ContainerJobReport {
     let mut config = config(&job);
     // The shared view of the internal resolver (opngw ADR-0118 addendum 2026-12-06).
     crate::internal_dns::configure_shared(&mut config);
-    let container = match docker.create(&name, &config).await {
+    let container = match docker.create_config(&name, &config).await {
         Ok(id) => id,
         Err(error) => {
             report.error = error;
@@ -311,6 +311,7 @@ mod tests {
     #[test]
     fn the_container_has_the_defaults_labels_and_the_bridge() {
         let config = config(&job());
+        crate::engine::assert_parity(&config);
         assert_eq!(config["Env"], json!(["A=1=x", "B=2"]));
         assert_eq!(config["Labels"][JOB_LABEL], "job-1");
         assert_eq!(config["Labels"][JOBS_LABEL], "true");
@@ -322,6 +323,7 @@ mod tests {
         limited.memory_bytes = 512 << 20;
         limited.cpus_milli = 500;
         let config = super::config(&limited);
+        crate::engine::assert_parity(&config);
         assert_eq!(config["HostConfig"]["Memory"], 512u64 << 20);
         assert_eq!(config["HostConfig"]["NanoCpus"], 500_000_000u64);
     }

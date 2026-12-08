@@ -16,7 +16,8 @@ use tokio::sync::{RwLock, watch};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
-use crate::docker::{Docker, REPLICA, WORKLOAD};
+use crate::docker::{REPLICA, WORKLOAD};
+use crate::engine::Engine;
 use crate::run::authorized;
 
 /// Where the input goes: a directory on the instance's volume.
@@ -38,7 +39,7 @@ const RESULT: &str = "/opngw.runner.v1.Runner/PostgresJobResult";
 pub async fn run(
     channel: Channel,
     token: Arc<RwLock<String>>,
-    docker: Docker,
+    docker: Engine,
     assignment: watch::Receiver<Option<Arc<Assignment>>>,
     state_dir: PathBuf,
 ) {
@@ -140,7 +141,7 @@ fn allowed(assignment: Option<&Assignment>, job: &PostgresJob) -> Result<(), Str
 async fn one(
     channel: &Channel,
     token: &RwLock<String>,
-    docker: &Docker,
+    docker: &Engine,
     assignment: Option<&Assignment>,
     state_dir: &Path,
     job: PostgresJob,
@@ -194,7 +195,7 @@ async fn one(
 
 /// Copies the input in, runs the script and stores its output; returns the output's size.
 async fn execute(
-    docker: &Docker,
+    docker: &Engine,
     container: &str,
     bucket: &dyn ObjectStore,
     work: &Path,
@@ -336,7 +337,7 @@ mod docker_tests {
             "chown postgres /var/lib/postgresql && sleep 300",
         ]);
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let docker = Docker::new(Path::new(&socket));
+        let docker = crate::engine::docker(Path::new(&socket));
         let store = MemoryStore::default();
         store
             .put("postgres/w/imports/j", b"hello from the dump".to_vec())

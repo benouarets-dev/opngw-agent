@@ -432,6 +432,7 @@ mod tests {
         let mut web = workload("web", 1);
         web.env.insert("SSL_CERT_DIR".into(), "/own".into());
         let mut config = container_config(&web, 0, "10.0.0.5", &std::collections::HashMap::new());
+        crate::engine::assert_parity(&config);
         let archive = trust(&mut config, b"PEM").unwrap();
         let env: Vec<&str> = config["Env"]
             .as_array()
@@ -455,6 +456,7 @@ mod tests {
         let mut db = workload("db", 1);
         db.postgres_backup = true;
         let mut db = container_config(&db, 0, "10.0.0.5", &std::collections::HashMap::new());
+        crate::engine::assert_parity(&db);
         assert!(trust(&mut db, b"PEM").is_none());
     }
 
@@ -471,6 +473,7 @@ mod tests {
             path: "/data".into(),
         });
         let config = container_config(&web, 1, "10.0.0.5", &std::collections::HashMap::new());
+        crate::engine::assert_parity(&config);
         let host = &config["HostConfig"];
         assert_eq!(host["Privileged"], false);
         assert_eq!(host["NetworkMode"], "opngw-a-production");
@@ -484,6 +487,7 @@ mod tests {
             "10.0.0.5",
             &std::collections::HashMap::new(),
         );
+        crate::engine::assert_parity(&plain);
         assert_eq!(plain["HostConfig"]["Memory"], 1u64 << 30);
         assert_eq!(plain["HostConfig"]["NanoCpus"], 1_000_000_000);
         assert_eq!(host["PortBindings"]["3000/tcp"][0]["HostIp"], "10.0.0.5");
@@ -506,6 +510,7 @@ mod tests {
         let mut db = workload("db", 1);
         db.postgres_backup = true;
         let db = container_config(&db, 0, "10.0.0.5", &std::collections::HashMap::new());
+        crate::engine::assert_parity(&db);
         let db = &db["HostConfig"];
         assert_eq!(db["ReadonlyRootfs"], true);
         assert_eq!(db["CapDrop"], json!(["ALL"]));
