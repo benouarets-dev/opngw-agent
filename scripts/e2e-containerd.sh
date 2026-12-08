@@ -35,8 +35,9 @@ firewall="${OPNGW_FIREWALL_SCRIPT:-}"
 if [ -z "$firewall" ]; then
   [ -n "$build" ] || build="$(mktemp -d)"
   firewall="$build/opngw-firewall"
-  if [ -f "$ROOT/../opngw/deploy/host/opngw-firewall.sh" ]; then
-    cp "$ROOT/../opngw/deploy/host/opngw-firewall.sh" "$firewall"
+  sibling="$ROOT/../opngw/deploy/host/opngw-firewall.sh"
+  if [ -f "$sibling" ] && grep -q OPNGW_FIREWALL_HOOK "$sibling"; then
+    cp "$sibling" "$firewall"
   else
     git -C "$HOME/Projects/opngw" show origin/main:deploy/host/opngw-firewall.sh >"$firewall"
   fi
