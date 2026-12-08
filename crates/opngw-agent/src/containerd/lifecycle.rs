@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use containerd_client::services::v1::container::Runtime;
 use containerd_client::services::v1::snapshots::{
     MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
 };
@@ -19,11 +18,11 @@ use containerd_client::{Client, with_namespace};
 use prost_types::Any;
 use tonic::{Code, Request};
 
-use super::{ContainerSpec, NAMESPACE, Prepared, images, oci_spec, runtime_type};
+use super::{ContainerSpec, NAMESPACE, Prepared, images, oci_spec};
 use crate::docker::{Listed, LogEntry};
 
 /// The type of an OCI runtime spec in a container record.
-const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
+pub(super) const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 
 /// How long a stopped container's process gets after SIGTERM (Docker's default).
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -35,6 +34,8 @@ pub struct Layout {
     pub init: PathBuf,
     /// The agent binary, which containerd's shim starts as the log driver of each task.
     pub logger: PathBuf,
+    /// The `runsc` binary runc's shim runs for gVisor's workloads.
+    pub runsc: PathBuf,
     pub networks: super::network::Networks,
 }
 
@@ -236,7 +237,12 @@ pub async fn create(
         Err(error) => Err(error),
     };
     let created = match filled {
-        Ok(()) => create_record(client, id, spec, &host, &image, &chain, &prepared).await,
+        Ok(()) => match super::runtime(host.runtime.as_deref(), &layout.runsc) {
+            Ok(runtime) => {
+                create_record(client, id, spec, runtime, &image, &chain, &prepared).await
+            }
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     if created.is_err() {
@@ -251,7 +257,7 @@ async fn create_record(
     client: &Client,
     id: &str,
     spec: &ContainerSpec,
-    host: &crate::engine::HostSpec,
+    runtime: containerd_client::services::v1::container::Runtime,
     image: &super::ImageConfig,
     chain: &str,
     prepared: &Prepared,
@@ -266,10 +272,7 @@ async fn create_record(
             .into_iter()
             .collect(),
         image: spec.image.clone(),
-        runtime: Some(Runtime {
-            name: runtime_type(host.runtime.as_deref())?.into(),
-            options: None,
-        }),
+        runtime: Some(runtime),
         spec: Some(Any {
             type_url: SPEC_TYPE.into(),
             value: serde_json::to_vec(&oci).map_err(|e| e.to_string())?,
@@ -308,9 +311,12 @@ async fn create_record(
     Ok(id.to_owned())
 }
 
-/// Starts the container's process (a new task) with its output in the engine's log files.
-pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), String> {
-    let rootfs = client
+/// The mounts of the container's root filesystem (its snapshot).
+async fn snapshot_mounts(
+    client: &Client,
+    id: &str,
+) -> Result<Vec<containerd_client::types::Mount>, String> {
+    Ok(client
         .snapshots()
         .mounts(with_namespace!(
             MountsRequest {
@@ -322,7 +328,17 @@ pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), Str
         .await
         .map_err(|s| status_error("root filesystem of", id, &s))?
         .into_inner()
-        .mounts;
+        .mounts)
+}
+
+/// Starts the container's process (a new task) with its output in the engine's log files.
+pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), String> {
+    // A container without a snapshot (the gVisor probe) has its root in its spec.
+    let rootfs = if exists(client, id).await?.snapshot_key.is_empty() {
+        Vec::new()
+    } else {
+        snapshot_mounts(client, id).await?
+    };
     // A task left by an earlier run of the container, and what its end left.
     delete_task(client, id).await?;
     forget_exit(layout, id);

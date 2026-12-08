@@ -1,0 +1,17 @@
+#!/bin/sh
+# opngw's runsc for the containerd engine (opngw ADR-0169 notes, B2b): containerd's runc shim
+# runs gVisor through this binary (runc options BinaryName), as the Docker Engine runs it in
+# stage A. gVisor's own shim (containerd-shim-runsc-v1) is not used: in release 20261130.0 it
+# closes its end of a task's output pipes, so a task writes nothing.
+#
+# The flags are stage A's (runsc's defaults there), set explicitly so that a new gVisor release
+# cannot change them unnoticed: the systrap platform, gVisor's own network stack in the task's
+# network namespace, and the root file system behind an overlay backed by the sandbox's memory
+# file. install-runner.sh installs this next to the pinned runsc and links it as
+# /usr/local/bin/opngw-runsc.
+set -eu
+exec "$(dirname "$(readlink -f "$0")")/runsc" \
+  --platform=systrap \
+  --network=sandbox \
+  --overlay2=root:self \
+  "$@"

@@ -241,9 +241,22 @@ fn settings_the_engine_cannot_honour_are_errors() {
     let user = json!({ "Image": "i", "Cmd": ["x"], "User": "postgres", "HostConfig": { "NetworkMode": "none" } });
     assert!(refused(user, &no_net).contains("numeric"));
     assert!(runtime_type(Some("kata")).is_err());
+    // gVisor runs behind runc's shim, with opngw's runsc as its binary (as Docker runs it).
     assert_eq!(
         runtime_type(Some("runsc")).unwrap(),
-        "io.containerd.runsc.v1"
+        "io.containerd.runc.v2"
+    );
+    let gvisor = super::runtime(Some("runsc"), Path::new(super::RUNSC)).unwrap();
+    let options = gvisor.options.unwrap();
+    assert_eq!(options.type_url, "containerd.runc.v1.Options");
+    // Field 6 (binary_name), length-delimited.
+    assert_eq!(options.value[0], 6 << 3 | 2);
+    assert!(options.value.ends_with(super::RUNSC.as_bytes()));
+    assert!(
+        super::runtime(None, Path::new(super::RUNSC))
+            .unwrap()
+            .options
+            .is_none()
     );
 }
 
@@ -258,7 +271,7 @@ fn every_container_the_runner_builds_translates() {
     };
     let bundle = crate::isolates::bundle_config("registry/app@sha256:abc");
     oci_spec(&spec_of(&bundle), &image, &no_net).unwrap();
-    let probe = crate::sandbox::probe_config("agent@sha256:abc");
+    let probe = crate::sandbox::probe_config("agent@sha256:abc", "runsc");
     oci_spec(&spec_of(&probe), &image, &no_net).unwrap();
 }
 

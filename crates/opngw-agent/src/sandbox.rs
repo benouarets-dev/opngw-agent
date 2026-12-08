@@ -29,6 +29,14 @@ pub const PROBE_INTERVAL: Duration = Duration::from_hours(6);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The label of the probe container (not a managed container: reconciliation leaves it be).
 const PROBE_LABEL: &str = "com.opngw.sandbox-probe";
+/// The probe container's memory, without swap.
+pub(crate) const PROBE_MEMORY: i64 = 64 << 20;
+/// The probe container's processes and threads: gVisor's kernel runs in the container's cgroup
+/// with its own threads (Go's, and systrap's stub threads, per CPU), so 32 is too few on a host
+/// with many CPUs ("createSysmsgThread: failed to get clone", then "creating process: out of
+/// memory").
+pub(crate) const PROBE_PIDS: i64 = 256;
+
 /// The line the probe prints when it runs under gVisor.
 const PROBE_PASSED: &str = "opngw-sandbox-probe: gvisor";
 
@@ -219,18 +227,20 @@ impl Sandbox {
 }
 
 /// Runs this agent's image under `runsc` and checks what it sees.
-async fn probe(docker: &Engine) -> Result<(), String> {
+pub(crate) async fn probe(docker: &Engine) -> Result<(), String> {
     let runtimes = docker.runtimes().await?;
     if !runtimes.iter().any(|r| r == RUNSC) {
-        return Err(
-            "the Docker Engine has no runsc runtime; run ./install.sh --sandbox gvisor".into(),
-        );
+        return Err(if docker.name() == "containerd" {
+            "the containerd engine has no runsc (/usr/local/bin/opngw-runsc); run \
+             install-runner.sh --engine containerd --sandbox gvisor"
+                .into()
+        } else {
+            "the Docker Engine has no runsc runtime; run ./install.sh --sandbox gvisor".into()
+        });
     }
-    let image = own_image(docker).await?;
     let name = format!("opngw-sandbox-probe-{}", std::process::id());
     let _ = docker.kill_remove(&name).await;
-    let config = probe_config(&image);
-    let id = docker.create_config(&name, &config).await?;
+    let id = docker.create_sandbox_probe(&name, RUNSC).await?;
     let result = async {
         docker.start(&id).await?;
         let started = tokio::time::Instant::now();
@@ -242,8 +252,11 @@ async fn probe(docker: &Engine) -> Result<(), String> {
                 return match (code, passed) {
                     (Some(0), true) => Ok(()),
                     _ => Err(format!(
-                        "the probe container did not see gVisor's kernel (exit {})",
-                        code.map_or_else(|| "unknown".into(), |c| c.to_string())
+                        "the probe container did not see gVisor's kernel (exit {}){}",
+                        code.map_or_else(|| "unknown".into(), |c| c.to_string()),
+                        // Its last words, for the runner's report.
+                        logs.last()
+                            .map_or_else(String::new, |l| format!(": {}", l.text.trim_end()))
                     )),
                 };
             }
@@ -258,27 +271,30 @@ async fn probe(docker: &Engine) -> Result<(), String> {
     result
 }
 
-/// The probe container: no network, no capabilities, read-only.
-pub(crate) fn probe_config(image: &str) -> Value {
+/// The probe container under `runtime`: no network, no capabilities, read-only.
+pub(crate) fn probe_config(image: &str, runtime: &str) -> Value {
     json!({
         "Image": image,
         "Entrypoint": ["/usr/local/bin/opngw-agent"],
         "Cmd": ["sandbox-probe"],
         "Labels": { PROBE_LABEL: "true" },
         "HostConfig": {
-            "Runtime": RUNSC,
+            "Runtime": runtime,
             "NetworkMode": "none",
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges:true"],
             "ReadonlyRootfs": true,
-            "Memory": 64 << 20,
-            "PidsLimit": 32,
+            "Memory": PROBE_MEMORY,
+            "MemorySwap": PROBE_MEMORY,
+            "PidsLimit": PROBE_PIDS,
         },
     })
 }
 
 /// The image of the container this agent runs in (its `HOSTNAME` is the container id).
-async fn own_image(docker: &Engine) -> Result<String, String> {
+pub(crate) async fn own_image<E: crate::engine::ContainerEngine + ?Sized>(
+    docker: &E,
+) -> Result<String, String> {
     let id = std::env::var("HOSTNAME").map_err(|_| "HOSTNAME is not set".to_owned())?;
     let inspected = docker.inspect(&id).await?;
     inspected["Image"]
@@ -358,9 +374,9 @@ mod tests {
 
     #[test]
     fn sandbox_settings_keep_the_docker_configuration() {
-        crate::engine::assert_parity(&probe_config("agent@sha256:abc"));
+        crate::engine::assert_parity(&probe_config("agent@sha256:abc", RUNSC));
         crate::engine::assert_group(
-            &probe_config("agent@sha256:abc"),
+            &probe_config("agent@sha256:abc", RUNSC),
             Some("the agent's own image; the probe only reads /proc/version and exits"),
         );
         let workload = opngw_core::workload::Workload {

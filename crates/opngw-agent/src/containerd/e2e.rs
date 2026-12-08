@@ -1278,3 +1278,277 @@ async fn an_ended_container_starts_again_with_a_new_task() {
     assert_eq!(engine.logs("opngw-e2e-reaped", 100).await.unwrap().len(), 4);
     engine.remove("opngw-e2e-reaped").await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn the_gvisor_probe_passes_under_runsc_and_not_under_runc() {
+    let shared: crate::engine::Engine = std::sync::Arc::new(engine());
+    assert!(
+        shared
+            .runtimes()
+            .await
+            .unwrap()
+            .contains(&"runsc".to_owned()),
+        "opngw-runsc and runc's shim are installed"
+    );
+    // The runner's probe: the agent itself under gVisor, on a root of its own, nothing pulled.
+    crate::sandbox::probe(&shared).await.unwrap();
+    // The same container under runc sees the host's kernel.
+    let engine = engine();
+    let id = engine
+        .create_sandbox_probe("opngw-e2e-probe-runc", "runc")
+        .await
+        .unwrap();
+    engine.start(&id).await.unwrap();
+    let out = output(&engine, &id).await;
+    assert!(!engine.status(&id).await.unwrap().0);
+    assert_ne!(engine.status(&id).await.unwrap().1, Some(0), "{out:?}");
+    assert!(!out.iter().any(|l| l.contains("gvisor")), "{out:?}");
+    engine.kill_remove(&id).await.unwrap();
+    let client = engine.client().await.unwrap();
+    assert!(!lifecycle::container_exists(&client, &id).await.unwrap());
+
+    // The host's /usr is there read-only, without setuid binaries or devices; the root too.
+    let id = probe::create_running(
+        &client,
+        &engine.layout,
+        "opngw-e2e-probe-mounts",
+        "runc",
+        &["/usr/bin/cat", "/proc/self/mountinfo"],
+    )
+    .await
+    .unwrap();
+    engine.start(&id).await.unwrap();
+    let _ = output(&engine, &id).await;
+    let mounts: Vec<String> = engine
+        .logs(&id, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    engine.kill_remove(&id).await.unwrap();
+    let options = |target: &str| -> String {
+        mounts
+            .iter()
+            .find(|l| l.split(' ').nth(4) == Some(target))
+            .map_or_else(
+                || panic!("{target} not mounted: {mounts:?}"),
+                |l| l.split(' ').nth(5).unwrap_or_default().to_owned(),
+            )
+    };
+    for target in ["/usr", "/opngw-agent"] {
+        let options = options(target);
+        for flag in ["ro", "nosuid", "nodev"] {
+            assert!(options.split(',').any(|o| o == flag), "{target}: {options}");
+        }
+    }
+    assert!(options("/").split(',').any(|o| o == "ro"), "{mounts:?}");
+}
+
+/// `spec` under gVisor.
+fn gvisor(mut spec: ContainerSpec) -> ContainerSpec {
+    spec.host_config.as_mut().unwrap().runtime = Some("runsc".into());
+    spec
+}
+
+/// The processes in a container's cgroup, with their command lines.
+fn cgroup_processes(id: &str) -> Vec<String> {
+    std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_gvisor_task_keeps_its_output_across_an_agent_restart() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let spec = gvisor(container(
+        &image,
+        "for i in $(seq 1 30); do echo $i; sleep 0.05; done; printf end",
+    ));
+    engine.create("opngw-e2e-gvisor-logs", &spec).await.unwrap();
+    engine.start("opngw-e2e-gvisor-logs").await.unwrap();
+    // The agent starts again while the task writes: the shim's log driver is no child of it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(engine);
+    let engine = self::engine();
+    engine.supervise().await.unwrap();
+    let mut expected: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+    expected.push("end".into());
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        if !engine.status("opngw-e2e-gvisor-logs").await.unwrap().0 {
+            lines = engine
+                .logs("opngw-e2e-gvisor-logs", 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.text)
+                .collect();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(lines, expected);
+    engine.remove("opngw-e2e-gvisor-logs").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_gvisor_container_runs_in_its_cgroup_with_stage_as_flags() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let mut spec = gvisor(container(&image, "sleep 300"));
+    spec.host_config.as_mut().unwrap().nano_cpus = Some(500_000_000);
+    let id = "opngw-e2e-gvisor-limits";
+    started(&engine, id, &spec).await;
+    let cgroup = format!("/sys/fs/cgroup/opngw/{id}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{cgroup}/memory.max"))
+            .unwrap()
+            .trim(),
+        (64 << 20).to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{cgroup}/cpu.max"))
+            .unwrap()
+            .trim(),
+        "50000 100000"
+    );
+    // The limits bind the sandbox: gVisor's kernel and its processes run in that cgroup.
+    let processes = cgroup_processes(id);
+    let sandbox = processes
+        .iter()
+        .find(|p| p.starts_with("runsc-sandbox "))
+        .unwrap_or_else(|| panic!("no sandbox in {cgroup}: {processes:?}"));
+    for flag in [
+        "--platform=systrap",
+        "--network=sandbox",
+        "--overlay2=root:self",
+    ] {
+        assert!(sandbox.contains(flag), "{flag} in {sandbox}");
+    }
+    let kernel = engine
+        .exec_output(id, "root", &["cat", "/proc/version"])
+        .await
+        .unwrap();
+    let kernel = String::from_utf8_lossy(&kernel).to_ascii_lowercase();
+    assert!(kernel.contains("gvisor"), "{kernel}");
+    engine.remove(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn exec_archives_and_inspect_work_under_gvisor() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let _ = engine.remove_volume("e2e-gvisor-files").await;
+    let mut spec = gvisor(with_volumes(
+        &image,
+        "sleep 300",
+        &[("e2e-gvisor-files", "/data", false)],
+    ));
+    spec.user = Some("0:0".into());
+    let id = "opngw-e2e-gvisor-files";
+    started(&engine, id, &spec).await;
+    assert_eq!(
+        engine
+            .exec_output(id, "nobody", &["id", "-u"])
+            .await
+            .unwrap(),
+        b"65534\n"
+    );
+    // Into the running sandbox's volume (its source, which gVisor's gofer shares) and out again.
+    let tar = archive(&[("jobs/run.sh", "echo job")]);
+    engine.put_archive(id, "/data", &tar).await.unwrap();
+    assert_eq!(
+        engine
+            .exec_output(id, "root", &["cat", "/data/jobs/run.sh"])
+            .await
+            .unwrap(),
+        b"echo job"
+    );
+    engine
+        .exec_output(id, "root", &["sh", "-c", "echo made > /data/jobs/out"])
+        .await
+        .unwrap();
+    let out = std::env::temp_dir().join("opngw-e2e-gvisor.tar");
+    engine
+        .get_archive_to(id, "/data/jobs", &out, 1 << 20)
+        .await
+        .unwrap();
+    let files = crate::tar::files(&std::fs::read(&out).unwrap(), 10, 1 << 20).unwrap();
+    assert_eq!(
+        files,
+        [
+            ("out".to_owned(), b"made\n".to_vec()),
+            ("run.sh".to_owned(), b"echo job".to_vec()),
+        ]
+    );
+    let _ = std::fs::remove_file(&out);
+    // Into the root of the running sandbox (the runner renews component identities so).
+    let tar = archive(&[("opngw-identity/tls.crt", "renewed")]);
+    engine.put_archive(id, "/etc", &tar).await.unwrap();
+    assert_eq!(
+        engine
+            .exec_output(id, "root", &["cat", "/etc/opngw-identity/tls.crt"])
+            .await
+            .unwrap(),
+        b"renewed"
+    );
+    // Renewed again: the sandbox reads the new content, not what it read before.
+    let tar = archive(&[("opngw-identity/tls.crt", "renewed again")]);
+    engine.put_archive(id, "/etc", &tar).await.unwrap();
+    assert_eq!(
+        engine
+            .exec_output(id, "root", &["cat", "/etc/opngw-identity/tls.crt"])
+            .await
+            .unwrap(),
+        b"renewed again"
+    );
+    let info = engine.inspect(id).await.unwrap();
+    assert_eq!(info["State"]["Running"], true, "{info}");
+    assert_eq!(info["HostConfig"]["Runtime"], "runsc", "{info}");
+    engine.remove(id).await.unwrap();
+    engine.remove_volume("e2e-gvisor-files").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_gvisor_container_over_its_memory_is_reported_as_killed_for_it() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let mut hungry = gvisor(container(&image, "head -c 209715200 /dev/zero | tail"));
+    // Without swap, as the runner builds its containers (MemorySwap = Memory): with swap the
+    // sandbox pages out at its limit instead of being killed.
+    hungry.host_config.as_mut().unwrap().memory_swap = Some(64 << 20);
+    let id = "opngw-e2e-gvisor-oom";
+    engine.create(id, &hungry).await.unwrap();
+    engine.start(id).await.unwrap();
+    let mut info = Value::Null;
+    for _ in 0..600 {
+        info = engine.inspect(id).await.unwrap();
+        if info["State"]["Running"] == false && info["State"]["Status"] == "exited" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let cgroup = |f: &str| std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/{f}"));
+    assert_eq!(
+        info["State"]["OOMKilled"],
+        true,
+        "{info} {:?} {:?} {:?} {:?} {:?}",
+        cgroup("memory.events"),
+        cgroup("memory.current"),
+        cgroup("memory.swap.current"),
+        cgroup("memory.swap.max"),
+        engine.logs(id, 5).await
+    );
+    assert_ne!(info["State"]["ExitCode"], 0, "{info}");
+    engine.remove(id).await.unwrap();
+}

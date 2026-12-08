@@ -263,6 +263,14 @@ pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
             .await
     }
     async fn start(&self, id: &str) -> Result<(), String>;
+    /// Creates the gVisor probe container `name` under `runtime` (opngw ADR-0169 §5), which
+    /// prints [`crate::sandbox`]'s pass line only under gVisor's kernel. The Docker Engine runs
+    /// the agent's own image (the agent runs in a container there).
+    async fn create_sandbox_probe(&self, name: &str, runtime: &str) -> Result<String, String> {
+        let image = crate::sandbox::own_image(self).await?;
+        self.create_config(name, &crate::sandbox::probe_config(&image, runtime))
+            .await
+    }
     /// Carries out the restart policies of the containers the engine does not restart itself
     /// (containerd: the agent does, also for those that stopped while it was away); called
     /// once when the agent starts.

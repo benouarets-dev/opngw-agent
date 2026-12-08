@@ -26,6 +26,7 @@ mod images;
 mod inspect;
 mod lifecycle;
 mod network;
+mod probe;
 mod supervisor;
 mod volumes;
 
@@ -464,12 +465,19 @@ fn default_mounts(shm: i64) -> Vec<Value> {
     ]
 }
 
-/// The containerd shim of each OCI runtime the engine can run (`runtime` in a spec).
+/// The containerd shim of each OCI runtime the engine can run (`runtime` in a spec). gVisor's
+/// `runsc` runs behind runc's shim, as the Docker Engine runs it: gVisor's own shim
+/// (`containerd-shim-runsc-v1`, release 20261130.0) closes its end of the task's output pipes,
+/// and a task under it writes nothing (opngw ADR-0169 notes, B2b).
 pub const SHIMS: [(&str, &str); 3] = [
     ("runc", "containerd-shim-runc-v2"),
-    ("runsc", "containerd-shim-runsc-v1"),
+    ("runsc", "containerd-shim-runc-v2"),
     ("wasmtime", "containerd-shim-wasmtime-v1"),
 ];
+
+/// opngw's `runsc`: gVisor's binary with stage A's flags set explicitly
+/// (`scripts/opngw-runsc`, installed by install-runner.sh).
+pub const RUNSC: &str = "/usr/local/bin/opngw-runsc";
 
 /// The containerd runtime type of a spec's runtime (`io.containerd.runc.v2` for none).
 ///
@@ -478,13 +486,43 @@ pub const SHIMS: [(&str, &str); 3] = [
 /// A runtime the engine has no shim for.
 pub fn runtime_type(runtime: Option<&str>) -> Result<&'static str, String> {
     match runtime.unwrap_or("runc") {
-        "runc" => Ok("io.containerd.runc.v2"),
-        "runsc" => Ok("io.containerd.runsc.v1"),
+        "runc" | "runsc" => Ok("io.containerd.runc.v2"),
         "wasmtime" => Ok("io.containerd.wasmtime.v1"),
         other => Err(format!(
             "runtime {other:?} is not known to the containerd engine"
         )),
     }
+}
+
+/// runc's shim options (`containerd.runc.v1.Options`): the OCI runtime binary it runs.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RuncOptions {
+    #[prost(string, tag = "6")]
+    binary_name: String,
+}
+
+/// The containerd runtime of a spec's runtime: its shim, and for `runsc` the binary
+/// [`lifecycle::Layout::runsc`] behind runc's shim.
+///
+/// # Errors
+///
+/// A runtime the engine has no shim for.
+pub fn runtime(
+    runtime: Option<&str>,
+    runsc: &Path,
+) -> Result<containerd_client::services::v1::container::Runtime, String> {
+    use prost::Message;
+    let options = (runtime == Some("runsc")).then(|| prost_types::Any {
+        type_url: "containerd.runc.v1.Options".into(),
+        value: RuncOptions {
+            binary_name: runsc.to_string_lossy().into_owned(),
+        }
+        .encode_to_vec(),
+    });
+    Ok(containerd_client::services::v1::container::Runtime {
+        name: runtime_type(runtime)?.into(),
+        options,
+    })
 }
 
 /// containerd at a Unix socket, with the engine's own files (volumes, logs) below `root`.
@@ -522,6 +560,7 @@ impl Containerd {
                 init: INIT.into(),
                 logger: std::env::current_exe()
                     .unwrap_or_else(|_| "/usr/local/bin/opngw-agent".into()),
+                runsc: RUNSC.into(),
                 networks: network::Networks {
                     root: root.to_owned(),
                     cni_bin: network::CNI_BIN.into(),
@@ -546,6 +585,13 @@ impl Containerd {
     }
 
     /// Removes a container after forgetting its restart policy (no supervisor starts it again).
+    /// The gVisor probe as a container of its own root (the agent runs on the host).
+    async fn probe_container(&self, name: &str, runtime: &str) -> Result<String, String> {
+        let lock = self.lock(name);
+        let _guard = lock.lock().await;
+        probe::create(&self.client().await?, &self.layout, name, runtime).await
+    }
+
     /// Reaps the container's task if it ended (Docker's state after an exit: the output
     /// written, the task gone), under the container's lock.
     async fn settle(&self, client: &containerd_client::Client, id: &str) -> Result<(), String> {
@@ -619,6 +665,7 @@ impl ContainerEngine for Containerd {
         Ok(SHIMS
             .iter()
             .filter(|(_, shim)| self.shim_dirs.iter().any(|d| d.join(shim).is_file()))
+            .filter(|(runtime, _)| *runtime != "runsc" || self.layout.runsc.is_file())
             .map(|(runtime, _)| (*runtime).to_owned())
             .collect())
     }
@@ -656,6 +703,9 @@ impl ContainerEngine for Containerd {
             return Err(error);
         }
         Ok(id)
+    }
+    async fn create_sandbox_probe(&self, name: &str, runtime: &str) -> Result<String, String> {
+        self.probe_container(name, runtime).await
     }
     async fn start(&self, id: &str) -> Result<(), String> {
         let lock = self.lock(id);

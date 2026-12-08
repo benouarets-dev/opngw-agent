@@ -50,6 +50,11 @@ if [ "$delegated" != 1 ]; then
   exit 1
 fi
 
+# opngw's runsc next to the pinned one, as install-runner.sh installs it.
+gv="$(dirname "$(readlink -f /usr/local/bin/runsc)")"
+install -m 755 /e2e/opngw-runsc "$gv/opngw-runsc"
+ln -sf "$gv/opngw-runsc" /usr/local/bin/opngw-runsc
+
 containerd >"$work/containerd.log" 2>&1 &
 for _ in $(seq 100); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.1; done
 [ -S /run/containerd/containerd.sock ] || { cat "$work/containerd.log"; exit 1; }
@@ -95,7 +100,10 @@ export OPNGW_E2E_PUBLIC="$OPEN_REGISTRY/e2e/busybox:1.37.0@$manifest"
 export OPNGW_E2E_PRIVATE="$REGISTRY/e2e/busybox:1.37.0"
 export OPNGW_E2E_LOGIN="$USER_NAME:$PASSWORD"
 status=0
-/e2e/tests containerd::e2e --ignored --test-threads=1 || status=$?
+# OPNGW_E2E_FILTER narrows the run to some cases, OPNGW_E2E_REPEAT runs them again (flakes).
+for _ in $(seq "${OPNGW_E2E_REPEAT:-1}"); do
+  /e2e/tests "${OPNGW_E2E_FILTER:-containerd::e2e}" --ignored --test-threads=1 || { status=$?; break; }
+done
 if [ "$status" != 0 ]; then
   echo "--- containerd log (tail)"; tail -n 40 "$work/containerd.log"
   echo "--- registry logs (tail)"; tail -n 20 "$work/registry.log" "$work/open.log"

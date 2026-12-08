@@ -21,6 +21,12 @@ TINI_VERSION="0.19.0" # github.com/krallin/tini/releases (tini-static-*)
 TINI_SHA256_AMD64="c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee"
 TINI_SHA256_ARM64="eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9"
 
+# gVisor for `--sandbox gvisor`: runsc, which containerd's runc shim runs (scripts/opngw-runsc); the same
+# release and sums as opngw's install.sh (stage A), so both engines run the same gVisor.
+GVISOR_RELEASE="20261130.0" # storage.googleapis.com/gvisor/releases/release/<release>/<arch>/gvisor.tar.bz2
+GVISOR_SHA256_AMD64="8a03eb66fc443b291538a7c296e71968c617856eaf647838d35b5d1bf7372db5"
+GVISOR_SHA256_ARM64="5e386e3a10e19f37c960ff157e72518523ed3af67d2b4b9d9822b88412bb9c9f"
+
 # Test only: the registry of the e2e test's private-registry cases.
 REGISTRY_VERSION="3.1.3" # github.com/distribution/distribution/releases
 REGISTRY_SHA256_AMD64="f5aab6783c3cadcb8b9631a21455d7fd5c51cc19beccdac810231c39cc6c12be"

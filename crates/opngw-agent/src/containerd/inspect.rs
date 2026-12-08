@@ -53,6 +53,12 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
         None => lifecycle::recorded_exit(&containerd.layout, id).is_some_and(|e| e.oom_killed),
     };
     let restarts = supervisor::read(containerd, id).map_or(0, |r| r.count);
+    // Docker's name of the OCI runtime: gVisor's runsc runs behind runc's shim, with options.
+    let runtime = match &container.runtime {
+        Some(r) if r.options.is_some() => "runsc",
+        Some(r) if r.name.contains("wasmtime") => "wasmtime",
+        _ => "runc",
+    };
     let mut networks = serde_json::Map::new();
     if let Some(attachment) = containerd.layout.networks.attachment(id)? {
         for (name, endpoint) in attachment.endpoints {
@@ -90,6 +96,7 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
         },
         "HostConfig": {
             "Memory": spec["linux"]["resources"]["memory"]["limit"].as_i64().unwrap_or(0),
+            "Runtime": runtime,
         },
         "NetworkSettings": { "Networks": networks },
     }))

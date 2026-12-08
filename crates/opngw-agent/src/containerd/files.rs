@@ -29,7 +29,13 @@ pub struct Root {
     mounted: Option<PathBuf>,
     /// The mount targets of the container's volumes, unreachable without a task.
     volumes: Vec<String>,
+    /// The volumes of a running gVisor container, by mount target: reached at their source on
+    /// the host (gVisor's gofer serves them with shared access, so the sandbox sees the copy).
+    live: Vec<(String, PathBuf)>,
 }
+
+/// Where containerd's runc shim keeps a task's bundle (its root filesystem in `rootfs`).
+const TASKS: &str = "/run/containerd/io.containerd.runtime.v2.task";
 
 impl Root {
     /// The container's file system: its process's root while it has a task, else its snapshot.
@@ -62,7 +68,18 @@ impl Root {
             .iter()
             .any(|s| *s as i32 == process.status)
         {
-            let path = format!("/proc/{}/root", process.pid);
+            // A gVisor task's process is its sandbox, whose root is no view of the container:
+            // its root filesystem is the bundle's, its volumes their sources (as Docker copies
+            // into a container under runsc).
+            let gvisor = container
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.options.is_some());
+            let path = if gvisor {
+                format!("{TASKS}/{NAMESPACE}/{id}/rootfs")
+            } else {
+                format!("/proc/{}/root", process.pid)
+            };
             let fd = rustix::fs::open(
                 path.as_str(),
                 OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -73,9 +90,17 @@ impl Root {
                 fd,
                 mounted: None,
                 volumes: Vec::new(),
+                live: if gvisor {
+                    volume_sources(&container, &layout.volumes())
+                } else {
+                    Vec::new()
+                },
             });
         }
-        let volumes = volume_targets(&container, &layout.volumes());
+        let volumes = volume_sources(&container, &layout.volumes())
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
         let mounts = client
             .snapshots()
             .mounts(with_namespace!(
@@ -110,6 +135,7 @@ impl Root {
             fd,
             mounted,
             volumes,
+            live: Vec::new(),
         })
     }
 
@@ -121,6 +147,33 @@ impl Root {
             let _ = std::fs::remove_dir(&dir);
         }
         Ok(())
+    }
+
+    /// The directory `path` is in and `path` relative to it: a live volume's source, or the
+    /// container's root.
+    fn locate(&self, path: &str) -> Result<(Option<OwnedFd>, String), String> {
+        let base = relative(path)?;
+        let inside = Path::new("/").join(&base);
+        let volume = self
+            .live
+            .iter()
+            .filter(|(target, _)| inside.starts_with(target))
+            .max_by_key(|(target, _)| target.len());
+        let Some((target, source)) = volume else {
+            return Ok((None, base));
+        };
+        let fd = rustix::fs::open(
+            source,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+        let rest = inside
+            .strip_prefix(target)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        Ok((Some(fd), relative(&rest)?))
     }
 
     /// An error for a path in a volume of a container without a task (its volume is mounted
@@ -138,11 +191,11 @@ impl Root {
     }
 }
 
-/// The mount targets of the container's volumes (from its OCI spec).
-fn volume_targets(
+/// The mount targets of the container's volumes with their sources (from its OCI spec).
+fn volume_sources(
     container: &containerd_client::services::v1::Container,
     volumes: &Path,
-) -> Vec<String> {
+) -> Vec<(String, PathBuf)> {
     let spec = container
         .spec
         .as_ref()
@@ -152,12 +205,12 @@ fn volume_targets(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| {
-            m["source"]
-                .as_str()
-                .is_some_and(|s| Path::new(s).starts_with(volumes))
+        .filter_map(|m| {
+            let source = Path::new(m["source"].as_str()?);
+            source
+                .starts_with(volumes)
+                .then(|| Some((m["destination"].as_str()?.to_owned(), source.to_owned())))?
         })
-        .filter_map(|m| m["destination"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -177,9 +230,9 @@ fn relative(path: &str) -> Result<String, String> {
     })
 }
 
-fn open_in(root: &Root, path: &str, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
+fn open_in(root: &OwnedFd, path: &str, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
     rustix::fs::openat2(
-        root.fd.as_fd(),
+        root.as_fd(),
         path,
         flags | OFlags::CLOEXEC,
         mode,
@@ -188,7 +241,7 @@ fn open_in(root: &Root, path: &str, flags: OFlags, mode: Mode) -> rustix::io::Re
 }
 
 /// Creates the directory `path` and its parents in the container (`mkdir -p`).
-fn directories(root: &Root, path: &str) -> Result<(), String> {
+fn directories(root: &OwnedFd, path: &str) -> Result<(), String> {
     let mut done = String::from(".");
     for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
         let parent = open_in(root, &done, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())
@@ -207,7 +260,8 @@ fn directories(root: &Root, path: &str) -> Result<(), String> {
 /// refused (as by [`crate::tar::read`]).
 pub fn put(root: &Root, path: &str, archive: &Path) -> Result<(), String> {
     root.reachable(path)?;
-    let base = relative(path)?;
+    let (volume, base) = root.locate(path)?;
+    let root = volume.as_ref().unwrap_or(&root.fd);
     directories(root, &base)?;
     let file = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     crate::tar::read_whole(
@@ -275,8 +329,9 @@ impl<W: std::io::Write> std::io::Write for Bounded<W> {
 /// into `dest`, failing once it passes `max` bytes. Directories and regular files only: a link
 /// or a device is an error, as for the runner's reader.
 pub fn get(root: &Root, path: &str, dest: &Path, max: u64) -> Result<(), String> {
-    let base = relative(path)?;
-    let name = base.rsplit('/').next().unwrap_or(".").to_owned();
+    let name = relative(path)?.rsplit('/').next().unwrap_or(".").to_owned();
+    let (volume, base) = root.locate(path)?;
+    let root = volume.as_ref().unwrap_or(&root.fd);
     let name = if name == "." { "root".to_owned() } else { name };
     let out = std::fs::File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut writer = crate::tar::Writer::new(Bounded {
@@ -365,6 +420,7 @@ pub async fn image_user(
                     fd,
                     mounted: None,
                     volumes: Vec::new(),
+                    live: Vec::new(),
                 },
                 name,
             )
@@ -393,7 +449,7 @@ pub async fn image_user(
 /// `/etc/passwd` and `/etc/group`, with its supplementary groups, as Docker resolves them.
 pub fn user(root: &Root, user: &str) -> Result<(u32, u32, Vec<u32>), String> {
     let read = |path: &str| -> String {
-        open_in(root, path, OFlags::RDONLY, Mode::empty())
+        open_in(&root.fd, path, OFlags::RDONLY, Mode::empty())
             .ok()
             .and_then(|fd| {
                 let mut text = String::new();

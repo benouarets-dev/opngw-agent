@@ -76,9 +76,11 @@ if ! docker image inspect "$tag" >/dev/null 2>&1; then
 fi
 
 docker run --rm --name "$name" --privileged --cgroupns=private \
+  -e OPNGW_E2E_FILTER -e OPNGW_E2E_REPEAT \
   --tmpfs /run --tmpfs /var/lib/containerd:exec \
   -v "$tests:/e2e/tests:ro" \
   -v "$agent:/e2e/opngw-agent:ro" \
   -v "$firewall:/e2e/opngw-firewall:ro" \
+  -v "$ROOT/scripts/opngw-runsc:/e2e/opngw-runsc:ro" \
   -v "$archive:/e2e/image.tar:ro" \
   "$tag"
