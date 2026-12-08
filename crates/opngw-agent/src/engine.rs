@@ -297,6 +297,89 @@ pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
 /// The engine of a runner, shared by its tasks.
 pub type Engine = std::sync::Arc<dyn ContainerEngine>;
 
+/// Which engine runs a runner's containers (`--engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Docker,
+    Containerd,
+}
+
+impl Kind {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Docker => "docker",
+            Kind::Containerd => "containerd",
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Neither `docker` nor `containerd`.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "docker" => Ok(Kind::Docker),
+            "containerd" => Ok(Kind::Containerd),
+            other => Err(format!(
+                "unknown container engine {other:?} (docker or containerd)"
+            )),
+        }
+    }
+}
+
+/// The file in the state directory that keeps the engine a runner was enrolled with.
+pub const RECORD: &str = "engine";
+
+/// Checks the engine against the one recorded in `state_dir` and records it on first use. A
+/// runner keeps its engine: its containers, volumes and networks live in that engine, so a change
+/// goes through draining the runner and enrolling it again (opngw ADR-0169 addendum, requirement
+/// 10), never through restarting it with another `--engine`.
+///
+/// # Errors
+///
+/// Another engine is recorded, or the record cannot be read or written.
+pub fn check_record(state_dir: &Path, kind: Kind) -> Result<(), String> {
+    let path = state_dir.join(RECORD);
+    match std::fs::read_to_string(&path) {
+        Ok(recorded) => {
+            let recorded = recorded.trim();
+            if recorded == kind.name() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "this runner was enrolled with the {recorded} engine, not {}: drain it and \
+                     enroll it again to change engines",
+                    kind.name()
+                ))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(state_dir)
+                .map_err(|e| format!("{}: {e}", state_dir.display()))?;
+            std::fs::write(&path, format!("{}\n", kind.name()))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// The engine of this runner. There is no fallback: an engine that is not available stops the
+/// runner with the reason (opngw ADR-0169 addendum, requirement 5).
+///
+/// # Errors
+///
+/// The engine is not available on this runner.
+pub fn open(kind: Kind, docker_socket: &Path) -> Result<Engine, String> {
+    match kind {
+        Kind::Docker => Ok(docker(docker_socket)),
+        Kind::Containerd => Err(
+            "the containerd engine is not available in this version of the runner; run it with \
+             --engine docker"
+                .into(),
+        ),
+    }
+}
+
 /// The Docker Engine at `socket`.
 #[must_use]
 pub fn docker(socket: &Path) -> Engine {
@@ -432,5 +515,41 @@ impl ContainerEngine for Docker {
     }
     async fn remove_volume(&self, name: &str) -> Result<(), String> {
         Docker::remove_volume(self, name).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runner_keeps_the_engine_it_was_enrolled_with() {
+        let dir = std::env::temp_dir().join(format!("opngw-engine-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        check_record(&dir, Kind::Docker).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECORD)).unwrap(),
+            "docker\n"
+        );
+        check_record(&dir, Kind::Docker).unwrap();
+        let refused = check_record(&dir, Kind::Containerd).unwrap_err();
+        assert!(refused.contains("enroll it again"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECORD)).unwrap(),
+            "docker\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_engine_falls_back_to_another() {
+        assert_eq!(Kind::parse("containerd").unwrap(), Kind::Containerd);
+        assert!(Kind::parse("podman").is_err());
+        let refused = open(Kind::Containerd, Path::new("/var/run/docker.sock")).unwrap_err();
+        assert!(refused.contains("not available"), "{refused}");
+        assert_eq!(
+            open(Kind::Docker, Path::new("/x")).unwrap().name(),
+            "docker"
+        );
     }
 }

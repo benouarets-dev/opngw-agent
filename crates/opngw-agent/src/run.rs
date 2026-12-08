@@ -54,6 +54,8 @@ pub struct Options {
     pub ca: PathBuf,
     pub state_dir: PathBuf,
     pub docker_socket: PathBuf,
+    /// The container engine (opngw ADR-0169 addendum, B).
+    pub engine: crate::engine::Kind,
     /// Private address published ports are bound to (where the gateway reaches the runner).
     pub publish_address: IpAddr,
     /// Address pool of application networks (ADR-0072).
@@ -227,9 +229,14 @@ pub async fn run(options: Options) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?,
         None => BTreeMap::new(),
     };
-    let docker = crate::engine::docker(&options.docker_socket);
+    crate::engine::check_record(&options.state_dir, options.engine)?;
+    let docker = crate::engine::open(options.engine, &options.docker_socket)?;
     let version = docker.version().await?;
-    tracing::info!(docker = version, "connected to the Docker Engine");
+    tracing::info!(
+        engine = docker.name(),
+        version,
+        "connected to the container engine"
+    );
 
     let ca = std::fs::read(&options.ca).map_err(|e| format!("{}: {e}", options.ca.display()))?;
     let channel = Endpoint::from_shared(options.endpoint.clone())
@@ -271,14 +278,14 @@ pub async fn run(options: Options) -> Result<(), String> {
         assigned,
         (isolates_tx, retired_tx, asleep_tx, runtimes_tx),
     ));
-    spawn_side_tasks(&channel, &token, &options, &auth)?;
+    spawn_side_tasks(&channel, &token, &options, &auth, &docker)?;
     if let Some(dns) = options.dns.clone() {
-        crate::internal_dns::start(dns, crate::engine::docker(&options.docker_socket));
+        crate::internal_dns::start(dns, docker.clone());
     }
     tokio::spawn(crate::pgbackup::run(
         channel.clone(),
         Arc::clone(&token),
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
         updates.clone(),
         options.state_dir.clone(),
     ));
@@ -296,7 +303,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         // Browser sessions of the `browser` bindings (ADR-0130).
         tokio::spawn(crate::browser::run(
             proxy.dir.clone(),
-            crate::engine::docker(&options.docker_socket),
+            docker.clone(),
             options.browser_image.clone(),
             url::Url::parse(&options.endpoint)
                 .ok()
@@ -311,7 +318,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         // Containers of Durable Objects (ADR-0136 §2).
         tokio::spawn(crate::containers::run(
             proxy.dir.clone(),
-            crate::engine::docker(&options.docker_socket),
+            docker.clone(),
             auth.clone(),
         ));
         // Binding calls of `opngw dev --remote` (opngw ADR-0124 §10).
@@ -323,7 +330,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         tokio::spawn(crate::bindsync::run(
             channel.clone(),
             Arc::clone(&token),
-            crate::engine::docker(&options.docker_socket),
+            docker.clone(),
             proxy,
             crate::bindsync::Shared {
                 bound: bound_tx,
@@ -334,7 +341,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     tokio::spawn(crate::pgjobs::run(
         channel.clone(),
         Arc::clone(&token),
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
         updates.clone(),
         options.state_dir.clone(),
     ));
@@ -342,12 +349,12 @@ pub async fn run(options: Options) -> Result<(), String> {
     tokio::spawn(crate::container_jobs::run(
         channel.clone(),
         Arc::clone(&token),
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
     ));
     tokio::spawn(crate::pgquery::run(
         channel.clone(),
         Arc::clone(&token),
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
         updates.clone(),
     ));
     // The instances of the last report: where invocations go (opngw ADR-0087).
@@ -391,7 +398,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     );
     let hosts = crate::isolates::Hosts::new(
         options.isolates,
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
         options.publish_address.to_string(),
         options.state_dir.clone(),
         auth.clone(),
@@ -404,7 +411,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         hosts,
         channel,
         state_dir: options.state_dir.clone(),
-        docker,
+        docker: docker.clone(),
         publish: options.publish_address.to_string(),
         subnets: options.tenant_subnets,
         allow: options.allow_registries,
@@ -424,7 +431,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         trust: ca,
         identities: crate::identity::Identities::default(),
         classes: crate::classhosts::ClassHosts::new(
-            crate::engine::docker(&options.docker_socket),
+            docker.clone(),
             options.tenant_subnets,
             class_objects,
             options.publish_address.to_string(),
@@ -443,10 +450,7 @@ pub async fn run(options: Options) -> Result<(), String> {
     };
     runner.classes.sandbox = Some(options.sandbox.clone());
     // The gVisor probe: now (so after every agent update) and every 6 hours (ADR-0169 §5).
-    options
-        .sandbox
-        .clone()
-        .spawn(crate::engine::docker(&options.docker_socket));
+    options.sandbox.clone().spawn(docker.clone());
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
     let mut sent: Option<(crate::classhosts::Report, Instant)> = None;
@@ -584,6 +588,7 @@ fn spawn_side_tasks(
     token: &Arc<RwLock<String>>,
     options: &Options,
     auth: &BTreeMap<String, Value>,
+    docker: &Engine,
 ) -> Result<(), String> {
     tokio::spawn(rotate(
         channel.clone(),
@@ -593,7 +598,7 @@ fn spawn_side_tasks(
     tokio::spawn(answer_logs(
         channel.clone(),
         Arc::clone(token),
-        crate::engine::docker(&options.docker_socket),
+        docker.clone(),
     ));
     if let Some(builder) = options.builder.clone() {
         write_docker_config(&builder.docker_config, auth)?;
