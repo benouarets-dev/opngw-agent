@@ -276,6 +276,7 @@ mod tests {
                     ..Workload::default()
                 },
             ],
+            ..Default::default()
         };
         let job = |workload: &str, input: &str, output: &str| PostgresJob {
             id: "3f1c2b9e-0000-4000-8000-000000000001".into(),

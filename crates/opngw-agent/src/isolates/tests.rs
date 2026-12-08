@@ -139,6 +139,56 @@ fn tenants_get_their_own_process_unless_the_host_is_shared() {
     assert_eq!(objects_subdir(&objects), "t1/app-1/production");
 }
 
+/// Isolates of one tenant go to one host per heap class, each with the heap of its class
+/// (opngw ADR-0086 addendum 2026-12-08).
+#[test]
+fn budgets_of_128_and_512_in_one_tenant_are_two_hosts_with_fitting_heaps() {
+    let isolate: Isolate = serde_json::from_value(json!({
+        "main": "index.js",
+        "compatibility_date": "2026-11-01"
+    }))
+    .unwrap();
+    let desired = |id: &str, memory: Option<u64>| Desired {
+        workload: Workload {
+            id: id.into(),
+            memory_bytes: memory,
+            ..workload("t1", "net-a", None)
+        },
+        isolate: isolate.clone(),
+    };
+    let want = [
+        desired("small", Some(128 << 20)),
+        desired("default", None),
+        desired("raised", Some(64 << 20)),
+        desired("large", Some(512 << 20)),
+    ];
+    let hosts = groups(Sharing::Tenant, &want);
+    let ids = |group: &str| -> Vec<&str> {
+        hosts[group]
+            .iter()
+            .map(|d| d.workload.id.as_str())
+            .collect()
+    };
+    assert_eq!(hosts.len(), 2, "{:?}", hosts.keys());
+    assert_eq!(ids("t1"), ["small", "default", "raised"]);
+    assert_eq!(ids("t1~512"), ["large"]);
+    let heap = |group: &str| heap_mib(hosts[group].iter().map(|d| &d.workload));
+    assert_eq!(heap("t1"), 20);
+    assert_eq!(heap("t1~512"), 84);
+    // The raised budget counts 128 MiB toward the host's limit.
+    assert_eq!(budget(&want[2].workload), 128 << 20);
+    // Shared hosts split by class too; names keep the class.
+    assert_eq!(group(Sharing::Host, &want[3].workload), "shared~512");
+    assert_eq!(
+        short("01a2528c-68f4-7000-8000-000000000000~512"),
+        "01a2528c68f4c512"
+    );
+    assert_eq!(
+        short("01a2528c-68f4-7000-8000-000000000000"),
+        "01a2528c68f4"
+    );
+}
+
 #[test]
 fn object_hosts_mount_their_environments_objects() {
     let sockets = Sockets {

@@ -955,6 +955,7 @@ mod tests {
         let assignment = Assignment {
             version: 1,
             workloads: vec![workload],
+            ..Default::default()
         };
         let query = |user: &str, sql: &str, write: bool| Query {
             workload: "pgedit-test".into(),

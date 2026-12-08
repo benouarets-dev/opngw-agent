@@ -260,7 +260,9 @@ fn configs_name_one_service_and_socket_per_isolate() {
         objects: false,
         heap_mib: Some(128),
     });
-    assert!(config.contains("v8Flags = [\"--max-old-space-size=128\"]"));
+    assert!(
+        config.contains("v8Flags = [\"--max-old-space-size=128\", \"--max-semi-space-size=1\"]")
+    );
     assert!(config.contains(
         "(name = \"opngw-bindings-app-prod\", external = (address = \"unix:/run/opngw-bindings/app-prod.sock\", http = ()))"
     ));

@@ -56,10 +56,11 @@ pub const SERVES: &str = "com.opngw.isolates";
 const FINGERPRINTS: &str = "com.opngw.isolate-fingerprints";
 /// Network of the hosts: the internet, no environment network, no traffic between hosts.
 pub const NETWORK: &str = "opngw-isolates";
-const DEFAULT_MEMORY: u64 = 128 << 20;
 const DEFAULT_CPU_MILLIS: u32 = 100;
-/// Memory of the workerd process itself on top of its isolates.
-const BASE_MEMORY: u64 = 64 << 20;
+/// Memory of the workerd process itself on top of its isolates: its base and the native share for
+/// the requests in flight the gateways let through (opngw ADR-0086 addendum 2026-12-08).
+const BASE_MEMORY: u64 = opngw_core::manifest::ISOLATE_HOST_BASE_MEMORY
+    + opngw_core::manifest::ISOLATE_HOST_NATIVE_MEMORY;
 const PIDS_LIMIT: i64 = 256;
 /// How long a previous generation keeps running once no gateway routes to it (requests in flight
 /// finish).
@@ -183,15 +184,53 @@ pub struct Desired {
 }
 
 /// The group (process) an isolate goes to: its environment's object host when the environment
-/// has Durable Objects, else its tenant's host (or the one shared host).
+/// has Durable Objects, else its tenant's host (or the one shared host) of its heap class. Hosts
+/// of a class above the smallest have `~<class MiB>` in their group (opngw ADR-0086 addendum
+/// 2026-12-08); an object host keeps all isolates of its environment in one process.
 fn group(sharing: Sharing, workload: &Workload) -> String {
     if !workerd::described_objects(&workload.env).is_empty() {
         return format!("{OBJECTS_GROUP}{}", workload.network);
     }
-    match sharing {
+    let base = match sharing {
         Sharing::Tenant => workload.tenant.clone(),
         Sharing::Host => "shared".to_owned(),
+    };
+    match class(workload) {
+        opngw_core::manifest::ISOLATE_MIN_MEMORY => base,
+        class => format!("{base}~{}", class >> 20),
     }
+}
+
+/// An isolate's memory budget: its `resources.memory`, at least the smallest budget.
+fn budget(workload: &Workload) -> u64 {
+    opngw_core::manifest::isolate_budget(workload.memory_bytes)
+}
+
+/// The heap class of an isolate's budget.
+fn class(workload: &Workload) -> u64 {
+    opngw_core::manifest::isolate_heap_class(budget(workload))
+}
+
+/// The V8 heap of a host's isolates (one flag per process), from the largest class among them.
+fn heap_mib<'a>(workloads: impl IntoIterator<Item = &'a Workload>) -> u64 {
+    let class = workloads
+        .into_iter()
+        .map(class)
+        .max()
+        .unwrap_or(opngw_core::manifest::ISOLATE_MIN_MEMORY);
+    opngw_core::manifest::isolate_heap_mib(class)
+}
+
+/// The desired isolates by the host group they share.
+fn groups(sharing: Sharing, desired: &[Desired]) -> BTreeMap<String, Vec<&Desired>> {
+    let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
+    for d in desired {
+        groups
+            .entry(group(sharing, &d.workload))
+            .or_default()
+            .push(d);
+    }
+    groups
 }
 
 /// Prefix of an object host's group.
@@ -591,14 +630,7 @@ impl Hosts {
 
     /// The desired isolates by the host group they share.
     fn groups<'a>(&self, desired: &'a [Desired]) -> BTreeMap<String, Vec<&'a Desired>> {
-        let mut groups: BTreeMap<String, Vec<&Desired>> = BTreeMap::new();
-        for d in desired {
-            groups
-                .entry(group(self.settings.sharing, &d.workload))
-                .or_default()
-                .push(d);
-        }
-        groups
+        groups(self.settings.sharing, desired)
     }
 
     /// Stops every generation of an object host before its next one starts: workerd keeps one
@@ -884,7 +916,6 @@ impl Hosts {
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         let mut memory = BASE_MEMORY;
         let mut cpu_millis = 0u32;
-        let mut heap = 0u64;
         let mut tenants = BTreeSet::new();
         let mut fingerprints = BTreeMap::new();
         for d in &members {
@@ -924,9 +955,7 @@ impl Hosts {
             for (name, source) in bundle {
                 files.push((format!("{dir}/{name}"), source));
             }
-            let bytes = w.memory_bytes.unwrap_or(DEFAULT_MEMORY);
-            memory += bytes;
-            heap = heap.max(bytes >> 20);
+            memory += budget(w);
             cpu_millis = cpu_millis.saturating_add(w.cpu_millis.unwrap_or(DEFAULT_CPU_MILLIS));
             if !bindings.is_empty() {
                 tenants.insert(w.tenant.clone());
@@ -982,10 +1011,16 @@ impl Hosts {
         for worker in &mut workers {
             worker.objects.clone_from(&defined);
         }
+        let heap = heap_mib(
+            members
+                .iter()
+                .filter(|d| workers.iter().any(|w| w.name == d.workload.id))
+                .map(|d| &d.workload),
+        );
         let host = workerd::Host {
             workers,
             objects: objects.is_some(),
-            heap_mib: Some(heap.max(16)),
+            heap_mib: Some(heap),
         };
         let config = workerd::render(&host);
         let experimental = host.experimental();
@@ -1709,6 +1744,7 @@ impl Hosts {
                 restarted_at: restarted.map(|r| r.at),
                 restart_reason: restarted.map_or_else(String::new, |r| r.reason.to_owned()),
                 restarts: restarted.map_or(0, |r| r.count),
+                isolate_host: name.clone(),
             };
             // The version a ready generation runs; an unchanged isolate keeps serving from it
             // while a generation with another tenant isolate's broken version fails.
@@ -1866,12 +1902,19 @@ impl HostBuild {
     }
 }
 
+/// A group for a container name: 12 characters of its tenant (or object host), then the class.
 fn short(group: &str) -> String {
-    group
+    let (base, class) = group.split_once('~').unwrap_or((group, ""));
+    let mut short: String = base
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(12)
-        .collect()
+        .collect();
+    if !class.is_empty() {
+        short.push('c');
+        short.push_str(class);
+    }
+    short
 }
 
 /// The container of a generation: workerd as nobody without capabilities, its own network,

@@ -320,6 +320,7 @@ mod tests {
                     ..Workload::default()
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

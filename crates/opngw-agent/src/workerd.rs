@@ -113,6 +113,7 @@ pub fn parse_assignment(
     Ok(Assignment {
         version: parsed.version,
         workloads,
+        ..Default::default()
     })
 }
 

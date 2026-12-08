@@ -1067,6 +1067,7 @@ impl Runner {
         let assignment = &Assignment {
             version: all.version,
             workloads: containers,
+            ..Default::default()
         };
         let mut failed: BTreeMap<(String, u32), String> = BTreeMap::new();
         let frozen: BTreeSet<String> = assignment

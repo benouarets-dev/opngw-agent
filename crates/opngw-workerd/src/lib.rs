@@ -759,7 +759,9 @@ pub struct Host {
     pub workers: Vec<Worker>,
     /// The host keeps Durable Objects in [`OBJECTS_DIR`] (an object host, opngw ADR-0091).
     pub objects: bool,
-    /// V8 heap limit of each isolate in MiB (`--max-old-space-size`).
+    /// V8 heap limit of each isolate in MiB (`--max-old-space-size`). With it the young generation
+    /// is 1 MiB (`--max-semi-space-size=1`): it otherwise grows with the request rate in every
+    /// isolate (opngw ADR-0086 addendum 2026-12-08).
     pub heap_mib: Option<u64>,
 }
 
@@ -1346,7 +1348,7 @@ pub fn render_with(host: &Host, layout: &Layout) -> String {
         services.join(",\n    "),
         sockets.join(",\n    "),
         v8 = host.heap_mib.map_or_else(String::new, |mib| format!(
-            "  v8Flags = [\"--max-old-space-size={mib}\"],\n"
+            "  v8Flags = [\"--max-old-space-size={mib}\", \"--max-semi-space-size=1\"],\n"
         ))
     )
 }

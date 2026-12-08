@@ -1920,8 +1920,8 @@ dependencies = [
 
 [[package]]
 name = "opngw-core"
-version = "0.1.0"
-source = "git+https://github.com/benouarets-dev/opngw?tag=v0.1.0#e36b9147d1c2f6672a745cb4d66b504a862b01f2"
+version = "0.1.14"
+source = "git+https://github.com/benouarets-dev/opngw?tag=core-v0.2.0-dev.1#1f43e834f2ce5a92bc7a846fe07bf772ea9c3608"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "opngw-proto"
 version = "0.1.14"
-source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.11#b9b53562ce018b1c8832172a610339041fc92ece"
+source = "git+https://github.com/benouarets-dev/opngw?tag=proto-v0.2.0-dev.12#1f43e834f2ce5a92bc7a846fe07bf772ea9c3608"
 dependencies = [
  "prost",
  "prost-build",
