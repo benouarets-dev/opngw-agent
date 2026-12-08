@@ -156,10 +156,6 @@ pub fn oci_spec(
     };
     let caps = capabilities(host.cap_drop.as_deref(), host.cap_add.as_deref())?;
     let no_new_privileges = no_new_privileges(host.security_opt.as_deref())?;
-    // Docker's default seccomp profile, chosen for these capabilities, as the Docker Engine
-    // applies it to every container that is not privileged.
-    let seccomp =
-        seccomp::linux_seccomp(&caps, seccomp::native_arch(), seccomp::running_kernel()?)?;
 
     let mut mounts = default_mounts(host.shm_size.unwrap_or(DEFAULT_SHM));
     if let Some(resolv) = &prepared.resolv_conf {
@@ -216,11 +212,7 @@ pub fn oci_spec(
                 "permitted": caps,
             },
             "noNewPrivileges": no_new_privileges,
-            "rlimits": host.ulimits.iter().flatten().map(|u| json!({
-                "type": format!("RLIMIT_{}", u.name.to_ascii_uppercase()),
-                "soft": u.soft,
-                "hard": u.hard,
-            })).collect::<Vec<_>>(),
+            "rlimits": rlimits(&host),
         },
         "root": { "path": "rootfs", "readonly": host.readonly_rootfs == Some(true) },
         "hostname": prepared.hostname,
@@ -235,9 +227,24 @@ pub fn oci_spec(
             "sysctl": sysctls(prepared),
             "maskedPaths": MASKED_PATHS,
             "readonlyPaths": READONLY_PATHS,
-            "seccomp": seccomp,
+            "seccomp": seccomp::for_this_host(&caps)?,
         },
     }))
+}
+
+/// The process's resource limits (Docker's `Ulimits`), as OCI `process.rlimits`.
+fn rlimits(host: &crate::engine::HostSpec) -> Vec<Value> {
+    host.ulimits
+        .iter()
+        .flatten()
+        .map(|u| {
+            json!({
+                "type": format!("RLIMIT_{}", u.name.to_ascii_uppercase()),
+                "soft": u.soft,
+                "hard": u.hard,
+            })
+        })
+        .collect()
 }
 
 /// cgroup limits: memory and swap, CPU quota, PIDs, and no devices beyond the standard ones.

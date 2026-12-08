@@ -66,6 +66,16 @@ fn parse_kernel(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// The OCI `linux.seccomp` of a container with the bounding capabilities `bounding` on this
+/// host, as the Docker Engine applies it to every container that is not privileged.
+///
+/// # Errors
+///
+/// The kernel release cannot be read, or the profile is malformed.
+pub(crate) fn for_this_host(bounding: &[String]) -> Result<Value, String> {
+    linux_seccomp(bounding, native_arch(), running_kernel()?)
+}
+
 /// The OCI `linux.seccomp` of a container with the bounding capabilities `bounding` (`CAP_…`)
 /// on a host of architecture `arch` (Docker's native name) running kernel `kernel`.
 pub(crate) fn linux_seccomp(
@@ -184,7 +194,11 @@ mod tests {
     #[test]
     fn the_vendored_profile_is_the_pinned_one() {
         let sum = ring::digest::digest(&ring::digest::SHA256, PROFILE.as_bytes());
-        let hex: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let hex = sum.as_ref().iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
         assert_eq!(hex, PROFILE_SHA256);
     }
 
