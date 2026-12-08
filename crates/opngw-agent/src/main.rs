@@ -218,6 +218,13 @@ struct RunArgs {
     /// (opngw ADR-0169 addendum). A runner keeps the engine it was enrolled with.
     #[arg(long, env = "OPNGW_ENGINE", default_value = "docker", value_parser = ["docker", "containerd"])]
     engine: String,
+    /// containerd's gRPC socket, for `--engine containerd`.
+    #[arg(
+        long,
+        env = "OPNGW_CONTAINERD_SOCKET",
+        default_value = "/run/containerd/containerd.sock"
+    )]
+    containerd_socket: PathBuf,
     /// Private address that published ports are bound to; the gateway connects there.
     #[arg(long, env = "OPNGW_PUBLISH_ADDRESS", default_value = "127.0.0.1")]
     publish_address: std::net::IpAddr,
@@ -840,6 +847,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         name,
         docker_socket,
         engine,
+        containerd_socket,
         publish_address,
         tenant_subnets,
         allow_registries,
@@ -887,6 +895,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         ca,
         state_dir,
         docker_socket,
+        containerd_socket,
         engine: crate::engine::Kind::parse(&engine)?,
         publish_address,
         tenant_subnets,

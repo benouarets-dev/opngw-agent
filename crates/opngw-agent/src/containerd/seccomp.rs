@@ -14,10 +14,6 @@ use serde_json::{Map, Value};
 /// The pinned profile (see the module documentation).
 pub(crate) const PROFILE: &str = include_str!("seccomp-default.json");
 
-/// Its SHA-256, checked by a test so that a bump changes this module too.
-pub(crate) const PROFILE_SHA256: &str =
-    "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74";
-
 /// Docker's name for the architecture the agent runs on (Go's `runtime.GOARCH` through
 /// `goToNative`), the name the profile's `arches` use.
 pub(crate) fn native_arch() -> &'static str {
@@ -190,6 +186,9 @@ mod tests {
         crate::containerd::capabilities(Some(&["ALL".into()]), Some(&["NET_BIND_SERVICE".into()]))
             .unwrap()
     }
+
+    /// The profile's SHA-256: a bump changes this module too.
+    const PROFILE_SHA256: &str = "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74";
 
     #[test]
     fn the_vendored_profile_is_the_pinned_one() {

@@ -27,7 +27,7 @@ use tokio::sync::{RwLock, watch};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
 use crate::docker::{FINGERPRINT, Listed, REPLICA, WORKLOAD};
-use crate::engine::Engine;
+use crate::engine::{Engine, Workloads};
 use crate::reconcile::{self, Action, Observed};
 
 /// Set for a component that serves mutual TLS with its identity (opngw ADR-0162 §3).
@@ -52,6 +52,47 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// control plane sends what needs one only to runners that report it.
 pub const CAPABILITIES: &[&str] = &[crate::pgquery::QUERY_CLAIMS];
 
+/// The agent's optional features this runner offers: Query steps only where its engine runs
+/// PostgreSQL.
+fn capabilities(engine: crate::engine::Kind) -> Vec<String> {
+    CAPABILITIES
+        .iter()
+        .filter(|c| **c != crate::pgquery::QUERY_CLAIMS || engine.runs(Workloads::Postgres))
+        .map(|c| (*c).to_owned())
+        .collect()
+}
+
+/// The class hosts of `workloads` on an engine that does not run class hosts: each reported as
+/// failed with the reason, for the console, and in the runner's errors.
+fn unrun_class_hosts(
+    workloads: &[Workload],
+    engine: crate::engine::Kind,
+) -> (Vec<crate::classhosts::ObjectHostReport>, Vec<String>) {
+    let reason = engine.refusal(Workloads::ClassHosts);
+    workloads
+        .iter()
+        .filter(|w| w.port.is_some())
+        .filter_map(|w| {
+            let namespaces = crate::classhosts::namespaces(w);
+            (!namespaces.is_empty()).then(|| {
+                (
+                    crate::classhosts::ObjectHostReport {
+                        application: w.application.clone(),
+                        environment: w.environment.clone(),
+                        component: w.component.clone(),
+                        runtime: "container".into(),
+                        state: "failed".into(),
+                        classes: namespaces.into_iter().map(|n| n.class_name).collect(),
+                        message: reason.clone(),
+                        ..Default::default()
+                    },
+                    format!("{}: {reason}", w.id),
+                )
+            })
+        })
+        .unzip()
+}
+
 /// Settings of `opngw-agent run`.
 #[derive(Debug)]
 pub struct Options {
@@ -59,6 +100,8 @@ pub struct Options {
     pub ca: PathBuf,
     pub state_dir: PathBuf,
     pub docker_socket: PathBuf,
+    /// containerd's gRPC socket, for the containerd engine.
+    pub containerd_socket: PathBuf,
     /// The container engine (opngw ADR-0169 addendum, B).
     pub engine: crate::engine::Kind,
     /// Private address published ports are bound to (where the gateway reaches the runner).
@@ -235,7 +278,15 @@ pub async fn run(options: Options) -> Result<(), String> {
         None => BTreeMap::new(),
     };
     crate::engine::check_record(&options.state_dir, options.engine)?;
-    let docker = crate::engine::open(options.engine, &options.docker_socket)?;
+    let docker = crate::engine::open(
+        options.engine,
+        &crate::engine::Endpoints {
+            docker: &options.docker_socket,
+            containerd: &options.containerd_socket,
+            state_dir: &options.state_dir,
+            pool: options.tenant_subnets,
+        },
+    );
     let version = docker.version().await?;
     tracing::info!(
         engine = docker.name(),
@@ -288,13 +339,18 @@ pub async fn run(options: Options) -> Result<(), String> {
     if let Some(dns) = options.dns.clone() {
         crate::internal_dns::start(dns, docker.clone());
     }
-    tokio::spawn(crate::pgbackup::run(
-        channel.clone(),
-        Arc::clone(&token),
-        docker.clone(),
-        updates.clone(),
-        options.state_dir.clone(),
-    ));
+    // Only the kinds of workload this engine runs (ADR-0169 addendum, B2): a runner does not
+    // claim work it cannot do, and its report says which kinds it runs.
+    let runs = |workloads| options.engine.runs(workloads);
+    if runs(Workloads::Postgres) {
+        tokio::spawn(crate::pgbackup::run(
+            channel.clone(),
+            Arc::clone(&token),
+            docker.clone(),
+            updates.clone(),
+            options.state_dir.clone(),
+        ));
+    }
     let (bound_tx, bound) = watch::channel(BTreeSet::new());
     let networks_created = Arc::new(tokio::sync::Notify::new());
     if let Some(proxy) = options.bindings.clone() {
@@ -305,28 +361,34 @@ pub async fn run(options: Options) -> Result<(), String> {
             Arc::clone(&token),
         ));
         // Events for class hosts of sleeping environments start them (ADR-0121 §2).
-        tokio::spawn(crate::classhosts::receive_wakes(proxy.dir.clone()));
+        if runs(Workloads::ClassHosts) {
+            tokio::spawn(crate::classhosts::receive_wakes(proxy.dir.clone()));
+        }
         // Browser sessions of the `browser` bindings (ADR-0130).
-        tokio::spawn(crate::browser::run(
-            proxy.dir.clone(),
-            docker.clone(),
-            options.browser_image.clone(),
-            url::Url::parse(&options.endpoint)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .into_iter()
-                .collect(),
-            Some(crate::browser::LiveControl {
-                channel: channel.clone(),
-                token: Arc::clone(&token),
-            }),
-        ));
+        if runs(Workloads::Browser) {
+            tokio::spawn(crate::browser::run(
+                proxy.dir.clone(),
+                docker.clone(),
+                options.browser_image.clone(),
+                url::Url::parse(&options.endpoint)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .into_iter()
+                    .collect(),
+                Some(crate::browser::LiveControl {
+                    channel: channel.clone(),
+                    token: Arc::clone(&token),
+                }),
+            ));
+        }
         // Containers of Durable Objects (ADR-0136 §2).
-        tokio::spawn(crate::containers::run(
-            proxy.dir.clone(),
-            docker.clone(),
-            auth.clone(),
-        ));
+        if runs(Workloads::DurableContainers) {
+            tokio::spawn(crate::containers::run(
+                proxy.dir.clone(),
+                docker.clone(),
+                auth.clone(),
+            ));
+        }
         // Binding calls of `opngw dev --remote` (opngw ADR-0124 §10).
         tokio::spawn(crate::binding_calls::run(
             channel.clone(),
@@ -344,25 +406,29 @@ pub async fn run(options: Options) -> Result<(), String> {
             },
         ));
     }
-    tokio::spawn(crate::pgjobs::run(
-        channel.clone(),
-        Arc::clone(&token),
-        docker.clone(),
-        updates.clone(),
-        options.state_dir.clone(),
-    ));
+    if runs(Workloads::Postgres) {
+        tokio::spawn(crate::pgjobs::run(
+            channel.clone(),
+            Arc::clone(&token),
+            docker.clone(),
+            updates.clone(),
+            options.state_dir.clone(),
+        ));
+        tokio::spawn(crate::pgquery::run(
+            channel.clone(),
+            Arc::clone(&token),
+            docker.clone(),
+            updates.clone(),
+        ));
+    }
     // One-off containers such as the Stream transcoder (ADR-0131 §5).
-    tokio::spawn(crate::container_jobs::run(
-        channel.clone(),
-        Arc::clone(&token),
-        docker.clone(),
-    ));
-    tokio::spawn(crate::pgquery::run(
-        channel.clone(),
-        Arc::clone(&token),
-        docker.clone(),
-        updates.clone(),
-    ));
+    if runs(Workloads::ContainerJobs) {
+        tokio::spawn(crate::container_jobs::run(
+            channel.clone(),
+            Arc::clone(&token),
+            docker.clone(),
+        ));
+    }
     // The instances of the last report: where invocations go (opngw ADR-0087).
     let (instances_tx, instances) = watch::channel(Arc::new(Vec::new()));
     tokio::spawn(crate::invocations::run(
@@ -431,6 +497,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         channel,
         state_dir: options.state_dir.clone(),
         docker: docker.clone(),
+        engine: options.engine,
         publish: options.publish_address.to_string(),
         subnets: options.tenant_subnets,
         allow: options.allow_registries,
@@ -499,9 +566,10 @@ pub async fn run(options: Options) -> Result<(), String> {
                 object_hosts,
                 runtime: Some(crate::sandbox::RuntimeInfo {
                     engine: runner.docker.name().to_owned(),
+                    workloads: runner.engine.workloads(),
                     ..runner.sandbox.info()
                 }),
-                capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+                capabilities: capabilities(runner.engine),
                 disk: report.disk,
                 memory: report.memory,
             };
@@ -852,6 +920,8 @@ struct Runner {
     /// Image pulls in the background, shared with `hosts`.
     pulls: crate::pulls::Pulls,
     docker: Engine,
+    /// Which engine `docker` is, and so which kinds of workload it runs.
+    engine: crate::engine::Kind,
     publish: String,
     subnets: crate::docker::SubnetPool,
     allow: Vec<String>,
@@ -1057,6 +1127,7 @@ impl Runner {
             .filter(|w| !asleep.contains(&w.id))
             .cloned()
             .collect();
+        let (isolate_workloads, unrun) = self.unrun_isolates(isolate_workloads, &mut errors);
         let desired: Vec<crate::isolates::Desired> = isolate_workloads
             .into_iter()
             .filter_map(|workload| {
@@ -1070,7 +1141,7 @@ impl Runner {
             ..Default::default()
         };
         let mut failed: BTreeMap<(String, u32), String> = BTreeMap::new();
-        let frozen: BTreeSet<String> = assignment
+        let mut frozen: BTreeSet<String> = assignment
             .workloads
             .iter()
             .filter(|w| !allowed(&w.image, &self.allow))
@@ -1082,6 +1153,7 @@ impl Runner {
                 w.id.clone()
             })
             .collect();
+        self.unrun_postgres(&assignment.workloads, &mut frozen, &mut failed, &mut errors);
         let listed = match self.docker.containers().await {
             Ok(listed) => listed,
             Err(error) => {
@@ -1111,17 +1183,21 @@ impl Runner {
         // A sleeping environment keeps its network for its class hosts.
         self.remove_unused_networks(&all_containers).await;
         let mut containers = self.report(&assignment.workloads, failed).await;
+        containers.extend(unrun);
         // Outdated class hosts stop before workerd's object hosts start: a restore of their
         // environment may come with the new version (opngw ADR-0121).
-        errors.extend(self.classes.stop_outdated(&all_containers).await);
+        if self.engine.runs(Workloads::ClassHosts) {
+            errors.extend(self.classes.stop_outdated(&all_containers).await);
+        }
         self.hosts.refresh_identities(&desired).await;
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
         let mut object_hosts = workerd_object_hosts(&desired, &hosted);
         containers.extend(hosted);
         errors.extend(host_errors);
         // Class hosts after the components' containers: their networks exist then.
-        let (class_hosts, class_errors) = self.classes.reconcile(&all_containers, asleep).await;
-        self.classes.postgres_instances(&assignment.workloads).await;
+        let (class_hosts, class_errors) = self
+            .class_hosts(&all_containers, &assignment.workloads, asleep)
+            .await;
         object_hosts.extend(class_hosts);
         errors.extend(class_errors);
         // Last: the containers and object hosts of removed workloads are gone by now.
@@ -1487,6 +1563,71 @@ impl Runner {
     }
 
     /// State of every managed container, plus replicas that could not be created.
+    /// The isolates this runner's engine runs, and a failed report with the reason for each of
+    /// the others (ADR-0169 addendum, B2).
+    fn unrun_isolates(
+        &self,
+        isolates: Vec<Workload>,
+        errors: &mut Vec<String>,
+    ) -> (Vec<Workload>, Vec<Container>) {
+        if self.engine.runs(Workloads::Isolates) {
+            return (isolates, Vec::new());
+        }
+        let reason = self.engine.refusal(Workloads::Isolates);
+        let unrun = isolates
+            .iter()
+            .map(|workload| {
+                errors.push(format!("{}: {reason}", workload.id));
+                Container {
+                    workload: workload.id.clone(),
+                    state: "failed".into(),
+                    fingerprint: workload.fingerprint(),
+                    message: reason.clone(),
+                    ..Container::default()
+                }
+            })
+            .collect();
+        (Vec::new(), unrun)
+    }
+
+    /// PostgreSQL instances where the engine does not run them: not started, and failed with the
+    /// reason (ADR-0169 addendum, B2).
+    fn unrun_postgres(
+        &self,
+        workloads: &[Workload],
+        frozen: &mut BTreeSet<String>,
+        failed: &mut BTreeMap<(String, u32), String>,
+        errors: &mut Vec<String>,
+    ) {
+        if self.engine.runs(Workloads::Postgres) {
+            return;
+        }
+        let reason = self.engine.refusal(Workloads::Postgres);
+        for workload in workloads.iter().filter(|w| w.postgres_backup) {
+            errors.push(format!("{}: {reason}", workload.id));
+            frozen.insert(workload.id.clone());
+            failed.insert((workload.id.clone(), 0), reason.clone());
+        }
+    }
+
+    /// The class hosts of the container workloads (and the PostgreSQL instances' settings), or,
+    /// where the engine does not run them, each reported as failed with the reason.
+    async fn class_hosts(
+        &mut self,
+        all: &[Workload],
+        running: &[Workload],
+        asleep: &Asleep,
+    ) -> (Vec<crate::classhosts::ObjectHostReport>, Vec<String>) {
+        if self.engine.runs(Workloads::Postgres) {
+            self.classes.postgres_instances(running).await;
+        }
+        if self.engine.runs(Workloads::ClassHosts) {
+            self.classes.reconcile(all, asleep).await
+        } else {
+            unrun_class_hosts(all, self.engine)
+        }
+    }
+
     async fn report(
         &self,
         desired: &[Workload],
@@ -1576,6 +1717,60 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_hosts_on_an_engine_without_them_are_failed_with_the_reason() {
+        let bindings = serde_json::json!({
+            "counters": { "kind": "durable_object", "class_name": "Counter", "component": "api",
+                "runtime": "container", "unique_key": "app-production-Counter" },
+        });
+        let with_class = Workload {
+            id: "w1".into(),
+            application: "app".into(),
+            environment: "production".into(),
+            component: "api".into(),
+            port: Some(8080),
+            env: std::collections::BTreeMap::from([(
+                "OPNGW_BINDINGS".to_owned(),
+                bindings.to_string(),
+            )]),
+            ..Workload::default()
+        };
+        let plain = Workload {
+            id: "w2".into(),
+            component: "web".into(),
+            port: Some(8080),
+            ..Workload::default()
+        };
+        let (reports, errors) =
+            unrun_class_hosts(&[with_class, plain], crate::engine::Kind::Containerd);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            (reports[0].state.as_str(), reports[0].component.as_str()),
+            ("failed", "api")
+        );
+        assert_eq!(reports[0].classes, ["Counter"]);
+        assert_eq!(
+            reports[0].message,
+            "this runner (containerd) does not run class-hosts yet"
+        );
+        assert_eq!(
+            errors,
+            ["w1: this runner (containerd) does not run class-hosts yet"]
+        );
+    }
+
+    #[test]
+    fn query_claims_only_where_the_engine_runs_postgres() {
+        assert_eq!(
+            capabilities(crate::engine::Kind::Docker),
+            [crate::pgquery::QUERY_CLAIMS]
+        );
+        assert_eq!(
+            capabilities(crate::engine::Kind::Containerd),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn pulls_log_in_to_the_images_registry() {

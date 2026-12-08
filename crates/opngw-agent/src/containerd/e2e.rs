@@ -1923,3 +1923,45 @@ async fn under_runc_containers_of_one_uid_do_not_share_a_process_limit() {
     engine.remove(full).await.unwrap();
     engine.remove(other).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn engine_containerd_selects_this_engine_and_nothing_else() {
+    // What `opngw-agent run --engine containerd` opens: containerd at its socket, with its state
+    // below the runner's state directory; no Docker Engine is involved.
+    let state = Path::new("/var/lib/opngw-e2e/select");
+    let engine = crate::engine::open(
+        crate::engine::Kind::Containerd,
+        &crate::engine::Endpoints {
+            docker: Path::new("/nonexistent/docker.sock"),
+            containerd: Path::new(&env("OPNGW_E2E_CONTAINERD")),
+            state_dir: state,
+            pool: SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap(),
+        },
+    );
+    assert_eq!(engine.name(), "containerd");
+    assert!(engine.version().await.is_ok());
+    assert!(
+        engine
+            .runtimes()
+            .await
+            .unwrap()
+            .contains(&"runc".to_owned())
+    );
+    engine.supervise().await.unwrap();
+    assert_eq!(
+        engine.data_dirs().first().map(PathBuf::as_path),
+        Some(state.join("containerd").as_path())
+    );
+    // A socket without containerd: an error, never another engine.
+    let gone = crate::engine::open(
+        crate::engine::Kind::Containerd,
+        &crate::engine::Endpoints {
+            docker: Path::new("/var/run/docker.sock"),
+            containerd: Path::new("/nonexistent/containerd.sock"),
+            state_dir: state,
+            pool: SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap(),
+        },
+    );
+    assert!(gone.version().await.is_err());
+}

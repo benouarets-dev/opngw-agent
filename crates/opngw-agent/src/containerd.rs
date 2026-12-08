@@ -6,11 +6,8 @@
 //! mounts, cgroup limits). A setting the engine cannot honour is an error, never dropped: the
 //! runner then reports the component as failed instead of running it with less isolation.
 //!
-//! The engine is not selectable yet: [`crate::engine::open`] refuses `containerd` until
-//! application containers work end to end (images, tasks, CNI networks, logs).
-
-// Only the tests reach the engine until `engine::open` selects it (the next B2 steps).
-#![allow(dead_code)]
+//! `--engine containerd` selects it ([`crate::engine::open`]); so far it runs applications
+//! (and builds, which run in BuildKit): [`crate::engine::Kind::runs`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -644,7 +641,8 @@ impl Containerd {
         self
     }
 
-    /// The agent binary containerd's shim starts as the log driver.
+    /// The agent binary containerd's shim starts as the log driver (the tests' build).
+    #[cfg(test)]
     #[must_use]
     pub fn with_logger(mut self, logger: &Path) -> Self {
         logger.clone_into(&mut self.layout.logger);

@@ -1745,6 +1745,7 @@ impl Hosts {
                 restart_reason: restarted.map_or_else(String::new, |r| r.reason.to_owned()),
                 restarts: restarted.map_or(0, |r| r.count),
                 isolate_host: name.clone(),
+                ..Container::default()
             };
             // The version a ready generation runs; an unchanged isolate keeps serving from it
             // while a generation with another tenant isolate's broken version fails.

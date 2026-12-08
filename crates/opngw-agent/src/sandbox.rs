@@ -236,6 +236,8 @@ impl Sandbox {
             },
             probed_at: status.probed_at,
             probe_error: status.error,
+            // What the engine runs: the runner sets it (engine::Kind::workloads).
+            workloads: Vec::new(),
         }
     }
 

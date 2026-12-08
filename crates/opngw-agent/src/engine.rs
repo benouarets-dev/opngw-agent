@@ -424,6 +424,91 @@ impl Kind {
     }
 }
 
+/// A kind of workload, as the runner reports the kinds its engine runs (`RuntimeInfo.workloads`,
+/// opngw ADR-0169 addendum, B2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Workloads {
+    /// Services, release steps and health checks of applications.
+    Applications,
+    /// Class and object hosts.
+    ClassHosts,
+    /// One-off containers such as the Stream transcoder.
+    ContainerJobs,
+    /// PostgreSQL instances, their backups, restores and queries.
+    Postgres,
+    /// Isolate hosts (workerd).
+    Isolates,
+    /// Browser sessions.
+    Browser,
+    /// Containers of Durable Objects.
+    DurableContainers,
+    /// Image builds.
+    Builds,
+}
+
+impl Workloads {
+    pub const ALL: [Workloads; 8] = [
+        Workloads::Applications,
+        Workloads::ClassHosts,
+        Workloads::ContainerJobs,
+        Workloads::Postgres,
+        Workloads::Isolates,
+        Workloads::Browser,
+        Workloads::DurableContainers,
+        Workloads::Builds,
+    ];
+
+    /// The word in `RuntimeInfo.workloads`.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Workloads::Applications => "applications",
+            Workloads::ClassHosts => "class-hosts",
+            Workloads::ContainerJobs => "container-jobs",
+            Workloads::Postgres => "postgres",
+            Workloads::Isolates => "isolates",
+            Workloads::Browser => "browser",
+            Workloads::DurableContainers => "durable-containers",
+            Workloads::Builds => "builds",
+        }
+    }
+}
+
+impl Kind {
+    /// Whether this engine runs a kind of workload. The containerd engine gains them one merge
+    /// at a time, each with its end-to-end tests (ADR-0169 addendum, B2).
+    #[must_use]
+    pub fn runs(self, workloads: Workloads) -> bool {
+        match self {
+            Kind::Docker => true,
+            // Builds run in BuildKit, not in the engine.
+            Kind::Containerd => {
+                matches!(workloads, Workloads::Applications | Workloads::Builds)
+            }
+        }
+    }
+
+    /// What the runner reports in `RuntimeInfo.workloads`.
+    #[must_use]
+    pub fn workloads(self) -> Vec<String> {
+        Workloads::ALL
+            .into_iter()
+            .filter(|w| self.runs(*w))
+            .map(|w| w.word().to_owned())
+            .collect()
+    }
+
+    /// Why a workload that needs `workloads` does not run here, for its tenant and the operator.
+    #[must_use]
+    pub fn refusal(self, workloads: Workloads) -> String {
+        format!(
+            "this runner ({}) does not run {} yet",
+            self.name(),
+            workloads.word()
+        )
+    }
+}
+
 /// The file in the state directory that keeps the engine a runner was enrolled with.
 pub const RECORD: &str = "engine";
 
@@ -460,19 +545,28 @@ pub fn check_record(state_dir: &Path, kind: Kind) -> Result<(), String> {
     }
 }
 
+/// Where a runner's engines are.
+#[derive(Debug, Clone, Copy)]
+pub struct Endpoints<'a> {
+    /// The Docker Engine's API socket.
+    pub docker: &'a Path,
+    /// containerd's gRPC socket.
+    pub containerd: &'a Path,
+    /// The runner's state directory; the containerd engine keeps its state in `containerd/`.
+    pub state_dir: &'a Path,
+    /// The pool of application networks.
+    pub pool: SubnetPool,
+}
+
 /// The engine of this runner. There is no fallback: an engine that is not available stops the
-/// runner with the reason (opngw ADR-0169 addendum, requirement 5).
-///
-/// # Errors
-///
-/// The engine is not available on this runner.
-pub fn open(kind: Kind, docker_socket: &Path) -> Result<Engine, String> {
+/// runner with the reason when it first connects (opngw ADR-0169 addendum, requirement 5).
+#[must_use]
+pub fn open(kind: Kind, at: &Endpoints<'_>) -> Engine {
     match kind {
-        Kind::Docker => Ok(docker(docker_socket)),
-        Kind::Containerd => Err(
-            "the containerd engine is not available in this version of the runner; run it with \
-             --engine docker"
-                .into(),
+        Kind::Docker => docker(at.docker),
+        Kind::Containerd => std::sync::Arc::new(
+            crate::containerd::Containerd::new(at.containerd, &at.state_dir.join("containerd"))
+                .with_pool(at.pool),
         ),
     }
 }
@@ -653,15 +747,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn no_engine_falls_back_to_another() {
+    fn endpoints() -> Endpoints<'static> {
+        Endpoints {
+            docker: Path::new("/nonexistent/docker.sock"),
+            containerd: Path::new("/nonexistent/containerd.sock"),
+            state_dir: Path::new("/nonexistent/state"),
+            pool: SubnetPool::parse("10.234.0.0/16").unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_engine_is_the_one_chosen_and_none_falls_back_to_another() {
         assert_eq!(Kind::parse("containerd").unwrap(), Kind::Containerd);
         assert!(Kind::parse("podman").is_err());
-        let refused = open(Kind::Containerd, Path::new("/var/run/docker.sock")).unwrap_err();
-        assert!(refused.contains("not available"), "{refused}");
+        assert_eq!(open(Kind::Docker, &endpoints()).name(), "docker");
+        let containerd = open(Kind::Containerd, &endpoints());
+        assert_eq!(containerd.name(), "containerd");
+        // Unreachable: an error, not the Docker Engine.
+        assert!(containerd.version().await.is_err());
+    }
+
+    #[test]
+    fn the_containerd_engine_runs_applications_and_builds_only_so_far() {
         assert_eq!(
-            open(Kind::Docker, Path::new("/x")).unwrap().name(),
-            "docker"
+            Kind::Docker.workloads(),
+            [
+                "applications",
+                "class-hosts",
+                "container-jobs",
+                "postgres",
+                "isolates",
+                "browser",
+                "durable-containers",
+                "builds"
+            ]
+        );
+        assert_eq!(Kind::Containerd.workloads(), ["applications", "builds"]);
+        assert!(Kind::Containerd.runs(Workloads::Applications));
+        assert!(!Kind::Containerd.runs(Workloads::Postgres));
+        assert_eq!(
+            Kind::Containerd.refusal(Workloads::Postgres),
+            "this runner (containerd) does not run postgres yet"
         );
     }
 }
