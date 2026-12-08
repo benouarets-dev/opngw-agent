@@ -1173,6 +1173,54 @@ impl Docker {
             .collect())
     }
 
+    /// Wakes `wake` whenever a container labelled `label` stops (Docker's `die` and `oom`
+    /// events). Streams the events and reconnects after an error; runs until dropped.
+    pub async fn watch_stops(&self, label: &str, wake: &tokio::sync::Notify) {
+        let filters = json!({
+            "type": ["container"],
+            "event": ["die", "oom"],
+            "label": [label],
+        })
+        .to_string();
+        loop {
+            if let Err(error) = self.stream_events(&filters, wake).await {
+                tracing::debug!(%error, "Docker events ended; reconnecting");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn stream_events(&self, filters: &str, wake: &tokio::sync::Notify) -> Result<(), String> {
+        let stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| format!("cannot connect to Docker: {e}"))?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| format!("Docker handshake: {e}"))?;
+        tokio::spawn(connection);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/events?filters={}", encode(filters)))
+            .header("host", "docker")
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| e.to_string())?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| format!("Docker API: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Docker API {}", response.status()));
+        }
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| format!("Docker API: {e}"))?;
+            if frame.data_ref().is_some_and(|d| !d.is_empty()) {
+                wake.notify_one();
+            }
+        }
+        Ok(())
+    }
+
     /// Sends a signal (its number) to a container's main process.
     pub async fn signal(&self, id: &str, signal: u8) -> Result<(), String> {
         self.expect(

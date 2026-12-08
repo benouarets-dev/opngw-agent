@@ -43,6 +43,11 @@ use crate::workerd::{self, Isolate};
 
 /// Label of every isolate host container.
 pub const HOST: &str = "com.opngw.isolate-host";
+
+/// Wakes the runner's loop when an isolate host stops (Docker's `die` and `oom` events), so a
+/// host killed for its memory is started again within a second instead of at the next pass.
+pub static STOPPED: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 const GROUP: &str = "com.opngw.isolate-group";
 const SPEC: &str = "com.opngw.isolate-spec";
 /// `{"<workload>": <container port>}` of the isolates a generation serves.
@@ -1606,8 +1611,11 @@ impl Hosts {
         let started = Instant::now();
         match self.docker.start(&g.id).await {
             Ok(()) => {
-                // It has to answer again before it counts as ready.
+                // It has to answer again before it counts as ready, and the next passes come at
+                // the fast pace so its isolates are reported (and routed) again within a second
+                // of its first answer, not with the next regular report.
                 self.health.remove(&g.id);
+                self.created = true;
                 tracing::info!(
                     event = "isolate_host_restarted",
                     group,

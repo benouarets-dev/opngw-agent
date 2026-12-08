@@ -865,6 +865,8 @@ struct FakeDocker {
     /// the id it was created with and does not start once that network is gone, even when one of
     /// the same name was created again.
     networks: std::sync::Mutex<Option<BTreeMap<String, usize>>>,
+    /// The filters of the last `GET /events`.
+    events: std::sync::Mutex<String>,
 }
 
 struct FakeContainer {
@@ -956,6 +958,10 @@ impl FakeDocker {
                     })
                     .collect();
                 ok(Value::Array(listed).to_string())
+            }
+            (&Method::GET, ["events"]) => {
+                *self.events.lock().unwrap() = uri.query().unwrap_or_default().to_owned();
+                ok(r#"{"status":"die","Type":"container","Action":"die"}"#.to_owned() + "\n")
             }
             (&Method::GET, ["images", .., "json"]) => ok(match &*self.image_id.lock().unwrap() {
                 Some(id) => json!({ "Id": id }).to_string(),
@@ -1484,7 +1490,13 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
     assert_eq!(FakeDocker::count(&fake.archives), 1);
     fake.stop(&id, true);
     let killed = Instant::now();
-    let (report, errors) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    let (_, mut errors) = hosts.reconcile(&desired).await;
+    assert!(
+        hosts.is_starting(),
+        "after a restart the runner passes at the fast pace until the host answers"
+    );
+    let (report, later) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    errors.extend(later);
     let took = killed.elapsed();
     assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(
@@ -1543,6 +1555,49 @@ async fn the_container_reconcile_keeps_the_network_of_a_stopped_host() {
     assert_eq!(container_ids(&fake), vec![id], "started again in place");
     assert_eq!(report.restart_reason, "memory");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stopped isolate host wakes the runner's loop: Docker's `die` and `oom` events of containers
+/// with the host label, streamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_host_wakes_the_runner() {
+    let dir = std::env::temp_dir().join(format!("opngw-stop-events-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = Arc::new(FakeDocker::default());
+    let _engine = fake.serve(&dir);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let watcher = {
+        let wake = Arc::clone(&wake);
+        let docker = crate::docker::Docker::new(&dir.join("docker.sock"));
+        tokio::spawn(async move { docker.watch_stops(HOST, &wake).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), wake.notified())
+        .await
+        .expect("woken by the event");
+    watcher.abort();
+    let query = fake.events.lock().unwrap().clone();
+    let filters: Value =
+        serde_json::from_str(&url_decode(query.trim_start_matches("filters="))).unwrap();
+    assert_eq!(filters["event"], json!(["die", "oom"]));
+    assert_eq!(filters["label"], json!([HOST]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
 }
 
 /// A host that cannot be started again, or whose image is not the one its reference names any

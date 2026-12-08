@@ -457,6 +457,15 @@ pub async fn run(options: Options) -> Result<(), String> {
     runner.classes.sandbox = Some(options.sandbox.clone());
     // The gVisor probe: now (so after every agent update) and every 6 hours (ADR-0169 §5).
     options.sandbox.clone().spawn(docker.clone());
+    // A stopped isolate host wakes the loop (opngw ADR-0086 addendum 2026-12-08).
+    if matches!(options.engine, crate::engine::Kind::Docker) {
+        let events = crate::docker::Docker::new(&options.docker_socket);
+        tokio::spawn(async move {
+            events
+                .watch_stops(crate::isolates::HOST, &crate::isolates::STOPPED)
+                .await;
+        });
+    }
     // The last report sent and when: while containers start, the runner reconciles every
     // `FAST` but reports only changes (and at least every `TICK`).
     let mut sent: Option<(crate::classhosts::Report, Instant)> = None;
@@ -512,6 +521,8 @@ pub async fn run(options: Options) -> Result<(), String> {
             () = runner.pulls.ended() => {}
             // The bindings proxy asks for a class host of a sleeping environment (ADR-0121 §2).
             () = crate::classhosts::WOKEN.notified() => {}
+            // An isolate host stopped: started again in this pass, not at the next tick.
+            () = crate::isolates::STOPPED.notified() => {}
         }
     }
 }
