@@ -1,0 +1,8 @@
+# Path prefixes that make the fast gate (opngw-gate, opngw-merge) run the privileged containerd e2e
+# test (scripts/e2e-containerd.sh, opngw ADR-0169 addendum, requirement 7). A full gate (the
+# nightly one, OPNGW_GATE_FAST unset) always runs it. When in doubt, add the path.
+crates/opngw-agent/src/containerd
+crates/opngw-agent/src/engine.rs
+scripts/containerd-pins.sh
+scripts/e2e-containerd
+Cargo.lock

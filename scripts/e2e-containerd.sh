@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The privileged e2e test of the containerd engine (opngw ADR-0169 addendum, requirements 6 and
+# 7): builds the agent's test binary, then runs its ignored `containerd::e2e` tests in a
+# privileged container with containerd, runc, the CNI plugins and a TLS registry with a login
+# (scripts/e2e-containerd/). Privileged containers run only on the dev host, from the gate;
+# never on a lab or production host.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+command -v docker >/dev/null || { echo "missing: docker" >&2; exit 1; }
+command -v jq >/dev/null || { echo "missing: jq" >&2; exit 1; }
+
+tests="$(cargo test -p opngw-agent --locked --no-run --message-format=json 2>/dev/null \
+  | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "opngw-agent") | .executable' \
+  | tail -n 1)"
+[ -x "$tests" ] || { echo "the agent's test binary was not built" >&2; exit 1; }
+
+build=""
+name="opngw-e2e-containerd-$$"
+cleanup() {
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  [ -z "$build" ] || rm -rf "$build"
+}
+trap cleanup EXIT
+
+context="$ROOT/scripts/e2e-containerd"
+tag="opngw-e2e-containerd:$(cat "$context/Dockerfile" "$context/inside.sh" scripts/containerd-pins.sh | sha256sum | cut -c1-16)"
+if ! docker image inspect "$tag" >/dev/null 2>&1; then
+  build="$(mktemp -d)"
+  cp "$context/Dockerfile" "$context/inside.sh" scripts/containerd-pins.sh "$build/"
+  docker build -q -t "$tag" "$build" >/dev/null
+fi
+
+docker run --rm --name "$name" --privileged --cgroupns=private \
+  --tmpfs /run --tmpfs /var/lib/containerd:exec \
+  -v "$tests:/e2e/tests:ro" \
+  "$tag"

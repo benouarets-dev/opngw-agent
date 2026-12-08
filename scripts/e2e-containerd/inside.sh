@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs in the privileged test container: a TLS registry with a login, seeded with the public test
+# image; containerd; then the ignored e2e tests of the test binary mounted at /e2e/tests.
+set -euo pipefail
+PUBLIC="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+REGISTRY="registry.e2e:5000"
+USER_NAME="e2e"
+# A throwaway login of this run's registry only.
+PASSWORD="$(openssl rand -hex 16)"
+
+work=/var/lib/e2e && mkdir -p "$work"
+# The registry's name resolves in this container only.
+echo "127.0.0.1 registry.e2e" >>/etc/hosts
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj "/CN=registry.e2e" -addext "subjectAltName=DNS:registry.e2e" \
+  -keyout "$work/registry.key" -out "$work/registry.crt" 2>/dev/null
+cp "$work/registry.crt" /usr/local/share/ca-certificates/registry-e2e.crt
+update-ca-certificates >/dev/null
+htpasswd -Bbn "$USER_NAME" "$PASSWORD" >"$work/htpasswd"
+cat >"$work/registry.yml" <<YAML
+version: 0.1
+log: { level: error }
+storage: { filesystem: { rootdirectory: $work/registry } }
+http: { addr: 127.0.0.1:5000, tls: { certificate: $work/registry.crt, key: $work/registry.key } }
+auth: { htpasswd: { realm: e2e, path: $work/htpasswd } }
+YAML
+registry serve "$work/registry.yml" >"$work/registry.log" 2>&1 &
+
+containerd >"$work/containerd.log" 2>&1 &
+for _ in $(seq 100); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.1; done
+[ -S /run/containerd/containerd.sock ] || { cat "$work/containerd.log"; exit 1; }
+
+# Seed the registry with the public image's manifest of this platform (pushing the whole index
+# would need every platform's blobs), in a namespace of its own.
+arch="$(case "$(uname -m)" in x86_64) echo amd64 ;; aarch64) echo arm64 ;; esac)"
+ctr -n seed images pull --platform "linux/$arch" "$PUBLIC" >/dev/null
+manifest="$(ctr -n seed content get "${PUBLIC##*@}" \
+  | jq -r --arg a "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest')"
+single="docker.io/library/busybox@$manifest"
+ctr -n seed images pull "$single" >/dev/null
+ctr -n seed images tag "$single" "$REGISTRY/e2e/busybox:1.37.0" >/dev/null
+ctr -n seed images push --user "$USER_NAME:$PASSWORD" "$REGISTRY/e2e/busybox:1.37.0" >/dev/null
+for image in $(ctr -n seed images list -q); do ctr -n seed images remove "$image" >/dev/null; done
+ctr namespaces remove seed >/dev/null 2>&1 || true
+
+export OPNGW_E2E_CONTAINERD=/run/containerd/containerd.sock
+export OPNGW_E2E_PUBLIC="$PUBLIC"
+export OPNGW_E2E_PRIVATE="$REGISTRY/e2e/busybox:1.37.0"
+export OPNGW_E2E_LOGIN="$USER_NAME:$PASSWORD"
+status=0
+/e2e/tests containerd::e2e --ignored --test-threads=1 || status=$?
+if [ "$status" != 0 ]; then
+  echo "--- containerd log (tail)"; tail -n 40 "$work/containerd.log"
+  echo "--- registry log (tail)"; tail -n 20 "$work/registry.log"
+fi
+exit "$status"
