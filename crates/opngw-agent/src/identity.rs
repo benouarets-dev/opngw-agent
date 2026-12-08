@@ -28,13 +28,30 @@ const RETRY: Duration = Duration::from_mins(10);
 const BATCH: usize = 256;
 
 /// An issued identity: the key stays here.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Issued {
     key_pem: String,
     cert_pem: String,
     ca_pem: String,
     not_after: i64,
 }
+
+/// Never shows the key (logs, panics, diagnostics).
+impl std::fmt::Debug for Issued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Issued")
+            .field("not_after", &self.not_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// workerd text bindings that carry an isolate's identity (opngw ADR-0162 addendum 2026-12-08):
+/// certificate chain, key and the installation's root CA, visible only to that worker.
+pub const ISOLATE_BINDINGS: [&str; 3] = [
+    "OPNGW_IDENTITY_CERT",
+    "OPNGW_IDENTITY_KEY",
+    "OPNGW_IDENTITY_CA",
+];
 
 /// The identities of the runner's component workloads.
 #[derive(Debug, Default)]
@@ -87,6 +104,18 @@ impl Identities {
             .bytes(&format!("{dir}/ca.pem"), issued.ca_pem.as_bytes())
             .ok()?;
         writer.finish().ok()
+    }
+
+    /// An isolate's identity as text bindings ([`ISOLATE_BINDINGS`]), if it has one.
+    #[must_use]
+    pub fn texts(&self, workload: &str) -> Option<[(String, String); 3]> {
+        let issued = self.issued.get(workload)?;
+        let [cert, key, ca] = ISOLATE_BINDINGS;
+        Some([
+            (cert.to_owned(), issued.cert_pem.clone()),
+            (key.to_owned(), issued.key_pem.clone()),
+            (ca.to_owned(), issued.ca_pem.clone()),
+        ])
     }
 
     /// Workloads whose identity is missing or due for renewal.
@@ -249,6 +278,13 @@ mod tests {
         assert_eq!(identities.due(&all), ["web"]);
         identities.retain(&BTreeSet::from(["api"]));
         assert_eq!(identities.issued.len(), 1);
+        // Isolates get the same identity as text bindings; the key never shows in diagnostics.
+        let texts = identities.texts("api").unwrap();
+        assert_eq!(
+            texts[1],
+            ("OPNGW_IDENTITY_KEY".to_owned(), "KEY".to_owned())
+        );
+        assert!(!format!("{identities:?}").contains("KEY\""));
         let archive = identities.archive("api").unwrap();
         let text = String::from_utf8_lossy(&archive);
         for name in [

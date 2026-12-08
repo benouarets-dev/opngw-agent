@@ -270,6 +270,9 @@ pub struct Hosts {
     health: HashMap<String, Health>,
     /// Secret values by workload id and revision.
     secrets: HashMap<String, (String, BTreeMap<String, String>)>,
+    /// The isolates' identities (opngw ADR-0162 addendum 2026-12-08), given to each worker as
+    /// text bindings; a renewal changes the host's configuration and starts a new generation.
+    identities: crate::identity::Identities,
     /// Whether the last pass started a generation: it is listed, and probed, only in the next
     /// pass, which must come at the fast pace (a woken environment's cold start, ADR-0085).
     created: bool,
@@ -336,6 +339,7 @@ impl Hosts {
             pulls: crate::pulls::Pulls::default(),
             health: HashMap::new(),
             secrets: HashMap::new(),
+            identities: crate::identity::Identities::default(),
             created: false,
             draining: false,
             archive_sums: HashMap::new(),
@@ -872,6 +876,10 @@ impl Hosts {
                     continue;
                 }
             }
+            let mut text = text;
+            if let Some(identity) = self.identities.texts(&w.id) {
+                text.extend(identity);
+            }
             let (text, bindings) = workerd::Worker::environment(&w.env, text);
             if !bindings.is_empty() && self.settings.sockets.is_none() {
                 failed.insert(
@@ -1166,6 +1174,18 @@ impl Hosts {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    /// Signs missing and expiring identities of the isolates (opngw ADR-0162 addendum); before
+    /// [`Self::reconcile`], which gives them to the workers.
+    pub async fn refresh_identities(&mut self, desired: &[Desired]) {
+        let assigned: BTreeSet<&str> = desired.iter().map(|d| d.workload.id.as_str()).collect();
+        self.identities.retain(&assigned);
+        let due = self.identities.due(desired.iter().map(|d| &d.workload));
+        if !due.is_empty() {
+            let token = self.token.read().await.clone();
+            self.identities.sign(&mut self.control, &token, &due).await;
+        }
     }
 
     async fn secret_values(&mut self, w: &Workload) -> Result<BTreeMap<String, String>, String> {

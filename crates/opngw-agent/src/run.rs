@@ -1069,6 +1069,7 @@ impl Runner {
         // Outdated class hosts stop before workerd's object hosts start: a restore of their
         // environment may come with the new version (opngw ADR-0121).
         errors.extend(self.classes.stop_outdated(&all_containers).await);
+        self.hosts.refresh_identities(&desired).await;
         let (hosted, host_errors) = self.hosts.reconcile(&desired).await;
         let mut object_hosts = workerd_object_hosts(&desired, &hosted);
         containers.extend(hosted);
