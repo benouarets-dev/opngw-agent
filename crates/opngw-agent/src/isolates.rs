@@ -25,7 +25,7 @@
 //! the runner keeps the host running (or starts it) while one is due soon, also when every
 //! isolate of the environment sleeps.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -325,6 +325,21 @@ pub struct Hosts {
     routed: Option<BTreeSet<String>>,
     /// Since when no gateway routes to a generation, by container id.
     unrouted_since: HashMap<String, Instant>,
+    /// Hosts killed because they stopped answering, by container id, until they start again.
+    stalled: HashSet<String>,
+    /// The restarts of each group's current generation (opngw ADR-0086 addendum 2026-12-08):
+    /// its spec and the latest restart, reported with its isolates until the spec changes.
+    restarts: HashMap<String, (String, Restarted)>,
+}
+
+/// When a host last stopped while serving and was started again (or replaced), why, how often.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Restarted {
+    /// Unix seconds.
+    at: i64,
+    /// `memory`, `crashed` or `stalled`.
+    reason: &'static str,
+    count: u32,
 }
 
 /// A generation being created in the background.
@@ -371,6 +386,8 @@ impl Hosts {
             backups: None,
             restore_failed: HashMap::new(),
             creating: HashMap::new(),
+            stalled: HashSet::new(),
+            restarts: HashMap::new(),
             create_failed: HashMap::new(),
             routed: None,
             unrouted_since: HashMap::new(),
@@ -543,22 +560,7 @@ impl Hosts {
                 Some(g) if g.state != "running" => {
                     self.stopped(name, g, &mut failed, &mut errors).await;
                 }
-                Some(g) if self.stalled(&g.id) => {
-                    // Killed, not removed: the next pass starts it again in place (seconds)
-                    // like any serving host that stopped.
-                    tracing::warn!(
-                        event = "isolate_host_stalled",
-                        group = name,
-                        "isolate host stopped answering; restarting it"
-                    );
-                    errors.push(format!(
-                        "isolate host {name} stopped answering and was restarted"
-                    ));
-                    if self.docker.signal(&g.id, 9).await.is_err() {
-                        self.health.remove(&g.id);
-                        let _ = self.docker.kill_remove(&g.id).await;
-                    }
-                }
+                Some(g) if self.stalled(&g.id) => self.kill_stalled(name, g, &mut errors).await,
                 Some(_) => {}
             }
         }
@@ -575,6 +577,7 @@ impl Hosts {
             }
         }
         self.prune_prepared(&generations, &current);
+        self.forget_restarts(&generations, &current);
         let report = self.report(desired, &generations, &current, &failed);
         let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
         self.health.retain(|id, _| present.contains(id.as_str()));
@@ -1449,7 +1452,15 @@ impl Hosts {
         errors: &mut Vec<String>,
     ) {
         if self.health.get(&g.id).is_some_and(|h| h.served) {
-            if !self.restart(group, g, errors).await {
+            let stalled = self.stalled.remove(&g.id);
+            let (restarted, oom) = self.restart(group, g, stalled, errors).await;
+            let reason = match (stalled, oom) {
+                (true, _) => "stalled",
+                (false, true) => "memory",
+                (false, false) => "crashed",
+            };
+            self.record_restart(group, &g.spec, reason);
+            if !restarted {
                 self.health.remove(&g.id);
                 let _ = self.docker.remove(&g.id).await;
             }
@@ -1459,6 +1470,46 @@ impl Hosts {
                 failed.entry(workload.clone()).or_insert(message.clone());
             }
         }
+    }
+
+    /// Kills a host that stopped answering instead of removing it: the next pass starts it again
+    /// in place (seconds) like any serving host that stopped.
+    async fn kill_stalled(&mut self, name: &str, g: &Generation, errors: &mut Vec<String>) {
+        tracing::warn!(
+            event = "isolate_host_stalled",
+            group = name,
+            "isolate host stopped answering; restarting it"
+        );
+        errors.push(format!(
+            "isolate host {name} stopped answering and was restarted"
+        ));
+        self.stalled.insert(g.id.clone());
+        if self.docker.signal(&g.id, 9).await.is_err() {
+            self.health.remove(&g.id);
+            self.record_restart(name, &g.spec, "stalled");
+            let _ = self.docker.kill_remove(&g.id).await;
+        }
+    }
+
+    /// A new generation (another spec) starts without restarts; gone hosts are not stalled.
+    fn forget_restarts(&mut self, generations: &[Generation], current: &BTreeMap<String, String>) {
+        self.restarts
+            .retain(|group, (spec, _)| current.get(group) == Some(&*spec));
+        let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
+        self.stalled.retain(|id| present.contains(id.as_str()));
+    }
+
+    /// Counts a restart of a group's generation of `spec`; another spec starts counting anew.
+    fn record_restart(&mut self, group: &str, spec: &str, reason: &'static str) {
+        let at = time::OffsetDateTime::now_utc().unix_timestamp();
+        let count = match self.restarts.get(group) {
+            Some((s, r)) if s == spec => r.count.saturating_add(1),
+            _ => 1,
+        };
+        self.restarts.insert(
+            group.to_owned(),
+            (spec.to_owned(), Restarted { at, reason, count }),
+        );
     }
 
     /// Removes prepared host directories no generation, current spec or creation uses.
@@ -1489,28 +1540,39 @@ impl Hosts {
     /// image reference, and its image is still the one the reference names locally, so nothing
     /// is packed or copied again and it answers within seconds instead of a rebuild's minute.
     /// An out-of-memory kill is never silent: `isolate_host_oom` (warning) names the group, the
-    /// limit and the isolates, and the runner's report names it. `false`: replace it instead (another
-    /// image, or the start failed).
-    async fn restart(&mut self, group: &str, g: &Generation, errors: &mut Vec<String>) -> bool {
+    /// limit and the isolates, and the runner's report names it. A host killed because it
+    /// stalled was reported then. Answers whether it started again (else: replace it, another
+    /// image or the start failed) and whether it was killed for its memory.
+    async fn restart(
+        &mut self,
+        group: &str,
+        g: &Generation,
+        stalled: bool,
+        errors: &mut Vec<String>,
+    ) -> (bool, bool) {
         let info = match self.docker.inspect(&g.id).await {
             Ok(info) => info,
             Err(error) => {
                 tracing::warn!(group, %error, "stopped isolate host not inspected; replacing it");
-                return false;
+                return (false, false);
             }
         };
-        let oom = info["State"]["OOMKilled"].as_bool().unwrap_or(false);
+        let oom = info["State"]["OOMKilled"].as_bool().unwrap_or(false) && !stalled;
         let exit_code = info["State"]["ExitCode"].as_i64();
         let limit_mib = info["HostConfig"]["Memory"].as_u64().map(|b| b >> 20);
         // In the runner's report too (its error), so the control plane shows it.
-        errors.push(if oom {
-            format!(
-                "isolate host {group} ran out of memory ({} MiB) and was started again",
-                limit_mib.unwrap_or_default()
-            )
-        } else {
-            format!("isolate host {group} stopped (exit code {exit_code:?}) and was started again")
-        });
+        if !stalled {
+            errors.push(if oom {
+                format!(
+                    "isolate host {group} ran out of memory ({} MiB) and was started again",
+                    limit_mib.unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "isolate host {group} stopped (exit code {exit_code:?}) and was started again"
+                )
+            });
+        }
         if oom {
             tracing::warn!(
                 event = "isolate_host_oom",
@@ -1520,7 +1582,7 @@ impl Hosts {
                 isolates = ?g.members,
                 "isolate host ran out of memory and was killed"
             );
-        } else {
+        } else if !stalled {
             tracing::warn!(
                 event = "isolate_host_crashed",
                 group,
@@ -1539,7 +1601,7 @@ impl Hosts {
                 group,
                 "the stopped isolate host's image changed; replacing it"
             );
-            return false;
+            return (false, oom);
         }
         let started = Instant::now();
         match self.docker.start(&g.id).await {
@@ -1554,11 +1616,11 @@ impl Hosts {
                     start_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "isolate host started again in place"
                 );
-                true
+                (true, oom)
             }
             Err(error) => {
                 tracing::warn!(group, %error, "isolate host not started again; replacing it");
-                false
+                (false, oom)
             }
         }
     }
@@ -1597,6 +1659,11 @@ impl Hosts {
                 .iter()
                 .filter(|g| g.group == name && g.serves.contains_key(&w.id) && self.ready(&g.id))
                 .max_by_key(|g| Some(&g.spec) == spec);
+            let restarted = self
+                .restarts
+                .get(&name)
+                .filter(|(s, _)| Some(s) == spec)
+                .map(|(_, r)| r);
             let entry = |state: &str, address: String, message: String| Container {
                 workload: w.id.clone(),
                 replica: 0,
@@ -1605,6 +1672,9 @@ impl Hosts {
                 address,
                 exit_code: None,
                 message,
+                restarted_at: restarted.map(|r| r.at),
+                restart_reason: restarted.map_or_else(String::new, |r| r.reason.to_owned()),
+                restarts: restarted.map_or(0, |r| r.count),
             };
             // The version a ready generation runs; an unchanged isolate keeps serving from it
             // while a generation with another tenant isolate's broken version fails.

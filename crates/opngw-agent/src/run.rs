@@ -886,7 +886,7 @@ fn containers_starting(created: bool, starting: &HashMap<String, Instant>) -> bo
 /// hosts' network is never one: a stopped host has nothing attached for a moment, and removing
 /// the network then keeps it from starting again in place (on TST on 2026-12-08 an out-of-memory
 /// kill became 108 s of 404 while each pass removed the network the isolate hosts had created).
-fn unused_networks(
+pub(crate) fn unused_networks(
     existing: &[String],
     desired: &[Workload],
     bound: &BTreeSet<String>,
@@ -1493,6 +1493,7 @@ impl Runner {
                 } else {
                     String::new()
                 },
+                ..Container::default()
             });
         }
         for ((workload, replica), message) in failed {
@@ -1508,6 +1509,7 @@ impl Runner {
                 address: String::new(),
                 exit_code: None,
                 message: message.chars().take(512).collect(),
+                ..Container::default()
             });
         }
         containers

@@ -860,6 +860,11 @@ struct FakeDocker {
     fail_restart: std::sync::atomic::AtomicBool,
     creates: std::sync::atomic::AtomicUsize,
     archives: std::sync::atomic::AtomicUsize,
+    /// Networks as Docker keeps them, name → id (`None`: every network exists): created, listed
+    /// as managed, removed only while no running container is attached; a container is bound to
+    /// the id it was created with and does not start once that network is gone, even when one of
+    /// the same name was created again.
+    networks: std::sync::Mutex<Option<BTreeMap<String, usize>>>,
 }
 
 struct FakeContainer {
@@ -868,6 +873,9 @@ struct FakeContainer {
     /// The image id it was created from.
     image: String,
     mounts: Value,
+    /// `HostConfig.NetworkMode`, and the id of that network when the container was created.
+    network: String,
+    network_id: Option<usize>,
     oom: bool,
     started: bool,
     state: String,
@@ -953,7 +961,50 @@ impl FakeDocker {
                 Some(id) => json!({ "Id": id }).to_string(),
                 None => "{}".into(),
             }),
-            (&Method::GET, ["networks", _]) => ok("{}".into()),
+            (&Method::GET, ["networks", name]) => match &*self.networks.lock().unwrap() {
+                Some(networks) if !networks.contains_key(*name) => (
+                    StatusCode::NOT_FOUND,
+                    r#"{"message":"network not found"}"#.into(),
+                ),
+                _ => ok("{}".into()),
+            },
+            (&Method::GET, ["networks"]) => {
+                let names: Vec<Value> = self
+                    .networks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flat_map(BTreeMap::keys)
+                    .map(|n| json!({ "Name": n }))
+                    .collect();
+                ok(Value::Array(names).to_string())
+            }
+            (&Method::POST, ["networks", "create"]) => {
+                let config: Value = serde_json::from_slice(body).unwrap();
+                if let Some(networks) = &mut *self.networks.lock().unwrap() {
+                    let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    networks.insert(config["Name"].as_str().unwrap().to_owned(), id);
+                }
+                (StatusCode::CREATED, "{}".into())
+            }
+            (&Method::DELETE, ["networks", name]) => {
+                let attached = self
+                    .containers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.network == *name && c.state == "running");
+                if attached {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        r#"{"message":"active endpoints"}"#.into(),
+                    );
+                }
+                if let Some(networks) = &mut *self.networks.lock().unwrap() {
+                    networks.remove(*name);
+                }
+                (StatusCode::NO_CONTENT, String::new())
+            }
             (&Method::GET, ["containers", id, "json"]) => {
                 let containers = self.containers.lock().unwrap();
                 let Some(c) = containers.iter().find(|c| c.id == *id) else {
@@ -986,6 +1037,10 @@ impl FakeDocker {
                         (private, public)
                     })
                     .collect();
+                let network = config["HostConfig"]["NetworkMode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 let id = format!(
                     "c{}",
                     self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -998,6 +1053,13 @@ impl FakeDocker {
                     labels: config["Labels"].clone(),
                     image,
                     mounts: config["HostConfig"]["Mounts"].clone(),
+                    network: network.clone(),
+                    network_id: self
+                        .networks
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|n| n.get(&network).copied()),
                     oom: false,
                     started: false,
                     state: "created".into(),
@@ -1021,6 +1083,15 @@ impl FakeDocker {
                         r#"{"message":"no such container"}"#.into(),
                     );
                 };
+                if let Some(networks) = &*self.networks.lock().unwrap()
+                    && networks.get(&c.network).copied() != c.network_id
+                {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        r#"{"message":"failed to set up container networking: network not found"}"#
+                            .into(),
+                    );
+                }
                 if c.started && self.fail_restart.load(std::sync::atomic::Ordering::Relaxed) {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1418,7 +1489,7 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
     assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(
         container_ids(&fake),
-        vec![id],
+        vec![id.clone()],
         "the same container, started again"
     );
     assert_eq!(FakeDocker::count(&fake.creates), 1, "nothing created");
@@ -1434,6 +1505,43 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
             .any(|e| e.contains("ran out of memory (384 MiB) and was started again")),
         "{errors:?}"
     );
+    // The control plane learns it with the isolate, for the console's warning.
+    assert_eq!(
+        (report.restart_reason.as_str(), report.restarts),
+        ("memory", 1)
+    );
+    assert!(report.restarted_at.is_some_and(|at| at > 1_700_000_000));
+    fake.stop(&id, true);
+    let (report, _) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    assert_eq!(
+        (report.restart_reason.as_str(), report.restarts),
+        ("memory", 2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both passes of a runner, one after the other (TST on 2026-12-08): while a host is stopped
+/// nothing is attached to the isolate hosts' network, and the container reconcile's cleanup of
+/// unused networks must leave it, or the host cannot start again in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_container_reconcile_keeps_the_network_of_a_stopped_host() {
+    let (dir, fake, mut hosts, desired) = restart_setup("oom-network", false);
+    *fake.networks.lock().unwrap() = Some(BTreeMap::new());
+    until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+    let id = container_ids(&fake)[0].clone();
+    fake.stop(&id, true);
+    // The container pass: no container workloads, so every managed network it lists is unused
+    // to it but the isolate hosts'.
+    let networks = hosts.docker.networks().await.unwrap();
+    assert!(networks.iter().any(|n| n == NETWORK), "{networks:?}");
+    for network in crate::run::unused_networks(&networks, &[], &BTreeSet::new()) {
+        hosts.docker.remove_network(&network).await.unwrap();
+    }
+    let killed = Instant::now();
+    let (report, _) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    assert!(killed.elapsed() < Duration::from_secs(10));
+    assert_eq!(container_ids(&fake), vec![id], "started again in place");
+    assert_eq!(report.restart_reason, "memory");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1457,6 +1565,13 @@ async fn a_host_that_cannot_start_again_is_replaced() {
         assert_eq!(ids.len(), 1, "{case}: {ids:?}");
         assert_ne!(ids[0], id, "{case}: a new container");
         assert_eq!(FakeDocker::count(&fake.creates), 2, "{case}");
+        // Replaced with the same spec: still the generation that ran out of memory.
+        let (report, _) = until_healthy(&mut hosts, &desired, Duration::from_secs(5)).await;
+        assert_eq!(
+            (report.restart_reason.as_str(), report.restarts),
+            ("memory", 1),
+            "{case}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
