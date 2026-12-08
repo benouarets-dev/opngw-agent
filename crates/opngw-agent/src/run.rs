@@ -46,6 +46,9 @@ const FAST: Duration = Duration::from_millis(250);
 const STARTUP: Duration = Duration::from_secs(60);
 const ROTATE: Duration = Duration::from_secs(3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// The optional features this agent has, in every report (`RunnerReport.capabilities`): the
+/// control plane sends what needs one only to runners that report it.
+pub const CAPABILITIES: &[&str] = &[crate::pgquery::QUERY_CLAIMS];
 
 /// Settings of `opngw-agent run`.
 #[derive(Debug)]
@@ -473,6 +476,7 @@ pub async fn run(options: Options) -> Result<(), String> {
                     engine: runner.docker.name().to_owned(),
                     ..runner.sandbox.info()
                 }),
+                capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
             };
             // While a previous isolate host waits for the gateways to route away from it, every
             // pass reports: the answer says what they route to (opngw ADR-0086 addendum).
