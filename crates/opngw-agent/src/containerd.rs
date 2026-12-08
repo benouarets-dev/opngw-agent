@@ -27,6 +27,7 @@ mod inspect;
 mod lifecycle;
 mod network;
 mod probe;
+mod seccomp;
 mod supervisor;
 mod volumes;
 
@@ -155,6 +156,10 @@ pub fn oci_spec(
     };
     let caps = capabilities(host.cap_drop.as_deref(), host.cap_add.as_deref())?;
     let no_new_privileges = no_new_privileges(host.security_opt.as_deref())?;
+    // Docker's default seccomp profile, chosen for these capabilities, as the Docker Engine
+    // applies it to every container that is not privileged.
+    let seccomp =
+        seccomp::linux_seccomp(&caps, seccomp::native_arch(), seccomp::running_kernel()?)?;
 
     let mut mounts = default_mounts(host.shm_size.unwrap_or(DEFAULT_SHM));
     if let Some(resolv) = &prepared.resolv_conf {
@@ -230,6 +235,7 @@ pub fn oci_spec(
             "sysctl": sysctls(prepared),
             "maskedPaths": MASKED_PATHS,
             "readonlyPaths": READONLY_PATHS,
+            "seccomp": seccomp,
         },
     }))
 }

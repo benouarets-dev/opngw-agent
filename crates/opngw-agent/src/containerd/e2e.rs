@@ -1041,6 +1041,46 @@ async fn exec_runs_as_a_user_of_the_container_with_its_output_and_errors() {
 
 #[tokio::test]
 #[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn dockers_seccomp_profile_filters_the_task_and_its_execs() {
+    // Without a filter, `unshare -U` succeeds in such a container (Docker with
+    // seccomp=unconfined); Docker's default profile refuses it without CAP_SYS_ADMIN.
+    let engine = engine();
+    let image = public(&engine).await;
+    let script = "grep -E '^Seccomp(_filters)?:' /proc/self/status | tr -d '\\t'; \
+                  unshare -U true 2>&1 || echo refused; exec sleep 300";
+    let spec = container(&image, script);
+    let id = "opngw-e2e-seccomp";
+    started(&engine, id, &spec).await;
+    let lines = output(&engine, id).await;
+    assert!(lines.iter().any(|l| l == "Seccomp:2"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "Seccomp_filters:1"), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("unshare(0x10000000): Operation not permitted")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l == "refused"), "{lines:?}");
+    // A process started into the container is filtered the same way.
+    let status = engine
+        .exec_output(id, "root", &["grep", "^Seccomp:", "/proc/self/status"])
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status).ends_with("2\n"),
+        "{status:?}"
+    );
+    assert!(
+        engine
+            .exec_output(id, "root", &["unshare", "-U", "true"])
+            .await
+            .is_err()
+    );
+    engine.kill_remove(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
 async fn archives_go_into_a_created_container_before_it_starts() {
     let engine = engine();
     let image = public(&engine).await;

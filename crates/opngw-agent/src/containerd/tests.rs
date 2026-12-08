@@ -101,6 +101,21 @@ fn an_application_container_keeps_dockers_hardening() {
     assert_eq!(linux["cgroupsPath"], "/opngw/opngw-web-0");
     assert_eq!(linux["sysctl"]["net.ipv4.ip_unprivileged_port_start"], "0");
     assert!(strings(&linux["readonlyPaths"]).contains(&"/proc/sys"));
+    // Docker's default seccomp profile, chosen for the container's own capabilities.
+    let bounding: Vec<String> = strings(&process["capabilities"]["bounding"])
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        linux["seccomp"],
+        super::seccomp::linux_seccomp(
+            &bounding,
+            super::seccomp::native_arch(),
+            super::seccomp::running_kernel().unwrap()
+        )
+        .unwrap()
+    );
+    assert_eq!(linux["seccomp"]["defaultAction"], "SCMP_ACT_ERRNO");
     let network = linux["namespaces"]
         .as_array()
         .unwrap()
