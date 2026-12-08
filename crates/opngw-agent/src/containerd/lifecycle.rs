@@ -203,7 +203,18 @@ pub async fn create(
         init: layout.init.is_file().then(|| layout.init.clone()),
         volumes: layout.volumes(),
     };
-    let created = create_record(client, id, spec, &host, &image, &chain, &prepared).await;
+    // Named volumes exist (created as Docker does at create), the empty ones filled from the
+    // image.
+    let filled = match super::volumes::mounted(&layout.volumes(), spec) {
+        Ok(mounted) => {
+            super::volumes::copy_up(client, id, &chain, &mounted, &layout.root.join("tmp")).await
+        }
+        Err(error) => Err(error),
+    };
+    let created = match filled {
+        Ok(()) => create_record(client, id, spec, &host, &image, &chain, &prepared).await,
+        Err(error) => Err(error),
+    };
     if created.is_err() {
         let _ = layout.networks.detach(id).await;
         let _ = std::fs::remove_dir_all(layout.etc(id));

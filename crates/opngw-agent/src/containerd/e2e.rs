@@ -791,3 +791,84 @@ async fn a_new_agent_starts_what_stopped_while_it_was_away() {
     agent.remove("opngw-e2e-away").await.unwrap();
     agent.remove("opngw-e2e-idle").await.unwrap();
 }
+
+/// A hardened container with volumes mounted (no tmpfs over their targets).
+fn with_volumes(image: &str, script: &str, volumes: &[(&str, &str, bool)]) -> ContainerSpec {
+    let mut spec = container(image, script);
+    let host = spec.host_config.as_mut().unwrap();
+    host.tmpfs = None;
+    host.mounts = Some(
+        volumes
+            .iter()
+            .map(|(name, target, read_only)| crate::engine::MountSpec {
+                kind: "volume".into(),
+                source: (*name).to_owned(),
+                target: (*target).to_owned(),
+                read_only: read_only.then_some(true),
+                volume_options: None,
+            })
+            .collect(),
+    );
+    spec
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn volumes_take_the_images_content_owner_and_mode_and_keep_their_data() {
+    let engine = engine();
+    let image = public(&engine).await;
+    for volume in ["e2e-scratch", "e2e-etc"] {
+        let _ = engine.remove_volume(volume).await;
+    }
+    // Created at create; empty, they get the image's /tmp (1777: the user 65534 writes) and /etc.
+    let writer = with_volumes(
+        &image,
+        "echo kept > /tmp/file && head -n 1 /etc/passwd",
+        &[("e2e-scratch", "/tmp", false), ("e2e-etc", "/etc", true)],
+    );
+    let (code, output) = run(&engine, "opngw-e2e-writer", &writer).await;
+    assert_eq!(
+        (code, output),
+        (0, vec!["root:x:0:0:root:/root:/bin/sh".to_owned()])
+    );
+    let volumes = engine.volumes().await.unwrap();
+    assert!(
+        volumes.contains("e2e-scratch") && volumes.contains("e2e-etc"),
+        "{volumes:?}"
+    );
+
+    // A second container sees the data; nothing is copied into a volume that has content.
+    let reader = with_volumes(
+        &image,
+        "cat /tmp/file; ls -ld /tmp | cut -c1-10",
+        &[("e2e-scratch", "/tmp", false)],
+    );
+    engine.create("opngw-e2e-reader", &reader).await.unwrap();
+    // In use, also by a container that is not running: not removed.
+    assert!(engine.remove_volume("e2e-scratch").await.is_err());
+    engine.start("opngw-e2e-reader").await.unwrap();
+    let mut output = Vec::new();
+    for _ in 0..50 {
+        output = engine
+            .logs("opngw-e2e-reader", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.text)
+            .collect();
+        if output.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(output, ["kept", "drwxrwxrwt"]);
+    engine.remove("opngw-e2e-reader").await.unwrap();
+
+    for volume in ["e2e-scratch", "e2e-etc"] {
+        engine.remove_volume(volume).await.unwrap();
+        engine.remove_volume(volume).await.unwrap();
+    }
+    let volumes = engine.volumes().await.unwrap();
+    assert!(!volumes.contains("e2e-scratch") && !volumes.contains("e2e-etc"));
+    assert!(engine.ensure_volume("../escape").await.is_err());
+}

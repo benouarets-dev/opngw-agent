@@ -24,6 +24,7 @@ mod images;
 mod lifecycle;
 mod network;
 mod supervisor;
+mod volumes;
 
 /// The containerd namespace of the runner's containers, images and snapshots.
 pub const NAMESPACE: &str = "opngw";
@@ -798,13 +799,13 @@ impl ContainerEngine for Containerd {
         self.layout.networks.remove(name).await
     }
     async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String> {
-        unsupported("list volumes")
+        volumes::list(&self.layout.volumes())
     }
-    async fn ensure_volume(&self, _name: &str) -> Result<(), String> {
-        unsupported("create volumes")
+    async fn ensure_volume(&self, name: &str) -> Result<(), String> {
+        volumes::ensure(&self.layout.volumes(), name)
     }
-    async fn remove_volume(&self, _name: &str) -> Result<(), String> {
-        unsupported("remove volumes")
+    async fn remove_volume(&self, name: &str) -> Result<(), String> {
+        volumes::remove(&self.client().await?, &self.layout.volumes(), name).await
     }
 }
 

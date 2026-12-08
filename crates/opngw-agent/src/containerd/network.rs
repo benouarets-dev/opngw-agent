@@ -283,7 +283,7 @@ async fn up(network: &Network) -> Result<(), String> {
         .map(|_| ())
 }
 
-async fn command(program: &str, args: &[&str]) -> Result<String, String> {
+pub(super) async fn command(program: &str, args: &[&str]) -> Result<String, String> {
     let output = tokio::process::Command::new(program)
         .args(args)
         .output()
