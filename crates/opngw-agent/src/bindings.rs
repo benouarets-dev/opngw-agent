@@ -160,6 +160,8 @@ pub(crate) struct Served {
     pub(crate) bindings: Vec<Binding>,
     pub(crate) object_hosts: Vec<ObjectHost>,
     pub(crate) postgres_instances: Vec<PostgresInstance>,
+    /// Reused HTTP/2 connections of its service bindings (opngw ADR-0162 §4).
+    pub(crate) h2: crate::bindings_rpc::h2pool::Pool,
 }
 
 #[derive(Debug, Default)]
@@ -288,6 +290,7 @@ pub(crate) fn build(config: &Config) -> Result<State, String> {
             bindings: env.bindings.clone(),
             object_hosts: env.object_hosts.clone(),
             postgres_instances: env.postgres_instances.clone(),
+            h2: crate::bindings_rpc::h2pool::Pool::default(),
         });
         if !env.socket.is_empty() {
             by_socket.insert(env.socket.clone(), Arc::clone(&served));

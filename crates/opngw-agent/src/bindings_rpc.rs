@@ -13,6 +13,7 @@ pub(crate) mod containers;
 #[cfg(test)]
 mod e2e;
 mod email;
+pub(crate) mod h2pool;
 mod images;
 mod kv;
 mod media;

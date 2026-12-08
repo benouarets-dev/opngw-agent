@@ -12,7 +12,8 @@
 //!
 //! HTTP/2 with prior knowledge to the binding's name (a gRPC channel to `payments:80`) goes on
 //! as HTTP/2 (opngw ADR-0162 §4): the connection to the gateways offers ALPN `h2`, which they
-//! pass on to a target with TLS, `te: trailers` is kept and trailers flow both ways.
+//! pass on to a target with TLS, `te: trailers` is kept and trailers flow both ways. HTTP/2
+//! connections are reused per binding ([`super::h2pool`]).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -181,8 +182,36 @@ pub(super) async fn forward(
         parts.headers.insert(ENTRYPOINT, entrypoint);
     }
     let request = Request::from_parts(parts, body.map_err(BoxError::from).boxed());
-    let alpn = http2.then_some(b"h2".as_slice());
-    let tls = crate::bindings::connect_with(&caller.gateway, &caller.env, &binding.name, alpn)
+    if http2 {
+        return forward_http2(request, caller, binding).await;
+    }
+    let tls = gateway(caller, binding, None).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    // The gateways close the connection when no instance of the target became ready in time.
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| unavailable("the service did not become available"))?;
+    let (mut parts, body) = response.into_parts();
+    strip(&mut parts.headers);
+    Ok(Response::from_parts(
+        parts,
+        body.map_err(BoxError::from).boxed(),
+    ))
+}
+
+/// The connection to the gateways' bindings listener for `binding`, offering `alpn`.
+async fn gateway(
+    caller: &Caller,
+    binding: &Binding,
+    alpn: Option<&[u8]>,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Failure> {
+    crate::bindings::connect_with(&caller.gateway, &caller.env, &binding.name, alpn)
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -192,33 +221,52 @@ pub(super) async fn forward(
                 "gateway not reached"
             );
             unavailable("the service is not reachable")
-        })?;
-    // The gateways close the connection when no instance of the target became ready in time.
-    let response = if http2 {
-        let (mut sender, connection) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                .await
-                .map_err(|e| unavailable(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        sender.send_request(request).await
-    } else {
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        sender.send_request(request).await
-    }
-    .map_err(|_| unavailable("the service did not become available"))?;
+        })
+}
+
+/// Sends an HTTP/2 request on a reused connection of the binding, or a new one; a request a
+/// reused connection did not take (it was closing) goes on a new one.
+async fn forward_http2(
+    request: Request<Body>,
+    caller: &Caller,
+    binding: &Binding,
+) -> Result<Response<Body>, Failure> {
+    let pool = &caller.env.h2;
+    let mut request = request;
+    let mut lease = pool.take(&binding.name);
+    let response = loop {
+        let fresh = lease.is_none();
+        let mut current = if let Some(lease) = lease.take() {
+            lease
+        } else {
+            let tls = gateway(caller, binding, Some(b"h2")).await?;
+            let (sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .map_err(|e| unavailable(e.to_string()))?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            pool.add(&binding.name, sender)
+        };
+        match current.sender.try_send_request(request).await {
+            Ok(response) => break (response, current),
+            Err(mut error) => match error.take_message() {
+                Some(unsent) if !fresh => request = unsent,
+                // The gateways close the connection when no instance became ready in time.
+                _ => return Err(unavailable("the service did not become available")),
+            },
+        }
+    };
+    let (response, lease) = response;
     let (mut parts, body) = response.into_parts();
     strip(&mut parts.headers);
-    Ok(Response::from_parts(
-        parts,
-        body.map_err(BoxError::from).boxed(),
-    ))
+    // The call counts on its connection until its body is done.
+    let body = body.map_err(BoxError::from).map_frame(move |frame| {
+        let _ = &lease;
+        frame
+    });
+    Ok(Response::from_parts(parts, body.boxed()))
 }
 
 #[cfg(test)]
@@ -239,15 +287,23 @@ mod tests {
     /// it saw in headers and the body echoed back, with a `grpc-status` trailer when asked by
     /// `x-trailers`.
     async fn target() -> SocketAddr {
+        target_counted().await.0
+    }
+
+    /// [`target`] counting the connections it accepted.
+    async fn target_counted() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|e| fail(e));
         let address = listener.local_addr().unwrap_or_else(|e| fail(e));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
                     let trailers = request.headers().contains_key("x-trailers");
                     let version = format!("{:?}", request.version());
@@ -301,14 +357,18 @@ mod tests {
                 });
             }
         });
-        address
+        (address, accepted)
     }
 
     /// The caller of environment `app1/production` with a service binding `payments` to
     /// component `api` (through a stand-in gateway), one to a target the gateway has none for
     /// (`down`), one without a target, and a SQLite binding.
     async fn caller() -> Arc<Caller> {
-        let target = target().await;
+        caller_to(target().await).await
+    }
+
+    /// [`caller`] with its bindings reaching `target`.
+    async fn caller_to(target: SocketAddr) -> Arc<Caller> {
         let pki = crate::testing::pki();
         let gateway = crate::testing::gateway(
             &pki,
@@ -639,6 +699,72 @@ mod tests {
             .await
             .unwrap_or_else(|e| fail(e));
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// HTTP/2 calls reuse the binding's connections: one after another one connection, many at
+    /// once only a few (ADR-0162 §4).
+    #[tokio::test]
+    async fn http2_calls_reuse_few_connections() {
+        use crate::bindings_rpc::h2pool::MAX_CONNECTIONS;
+        use std::sync::atomic::Ordering;
+
+        let (target, accepted) = target_counted().await;
+        let caller = caller_to(target).await;
+        let pool_of = Arc::clone(&caller);
+        let proxy = listen(move |stream| {
+            let caller = Arc::clone(&caller);
+            async move { crate::bindings_rpc::serve(stream, Vec::new(), caller).await }
+        })
+        .await;
+        let stream = TcpStream::connect(proxy).await.unwrap_or_else(|e| fail(e));
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap_or_else(|e| fail(e));
+        tokio::spawn(connection);
+        let call = |sender: hyper::client::conn::http2::SendRequest<Body>, i: usize| async move {
+            let mut sender = sender;
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("http://payments/call/{i}"))
+                .body(body(format!("{i}")))
+                .unwrap_or_else(|e| fail(e));
+            let response = sender
+                .send_request(request)
+                .await
+                .unwrap_or_else(|e| fail(e));
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let echoed = response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_else(|e| fail(e))
+                .to_bytes();
+            assert_eq!(echoed, format!("{i}").into_bytes());
+        };
+        for i in 0..20 {
+            call(sender.clone(), i).await;
+        }
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            1,
+            "one after another: one connection"
+        );
+        for batch in 0..20 {
+            let mut calls = tokio::task::JoinSet::new();
+            for i in 0..49 {
+                calls.spawn(call(sender.clone(), 20 + batch * 49 + i));
+            }
+            while let Some(done) = calls.join_next().await {
+                done.unwrap_or_else(|e| fail(e));
+            }
+        }
+        let opened = accepted.load(Ordering::Relaxed);
+        assert!(
+            (1..=MAX_CONNECTIONS).contains(&opened),
+            "1000 calls, {opened} connections"
+        );
+        assert!(pool_of.env.h2.len("payments") <= MAX_CONNECTIONS);
     }
 
     #[tokio::test]
