@@ -1592,7 +1592,7 @@ fn short(group: &str) -> String {
 /// The container of a generation: workerd as nobody without capabilities, its own network,
 /// limits for the sum of its isolates, the sockets of its tenant read-only.
 /// A container that never runs, to copy a bundle out of its image.
-fn bundle_config(image: &str) -> Value {
+pub(crate) fn bundle_config(image: &str) -> Value {
     json!({
         "Image": image,
         "Entrypoint": ["/opngw-never-runs"],

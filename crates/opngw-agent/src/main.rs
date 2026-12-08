@@ -16,6 +16,7 @@ mod build;
 mod build_output;
 mod classhosts;
 mod container_jobs;
+mod containerd;
 mod containers;
 mod database;
 mod dns_server;

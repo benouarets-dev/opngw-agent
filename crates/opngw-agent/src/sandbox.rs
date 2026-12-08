@@ -259,7 +259,7 @@ async fn probe(docker: &Engine) -> Result<(), String> {
 }
 
 /// The probe container: no network, no capabilities, read-only.
-fn probe_config(image: &str) -> Value {
+pub(crate) fn probe_config(image: &str) -> Value {
     json!({
         "Image": image,
         "Entrypoint": ["/usr/local/bin/opngw-agent"],

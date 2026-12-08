@@ -1,0 +1,257 @@
+use std::collections::HashMap;
+
+use opngw_core::workload::{Mount, Workload};
+
+use super::*;
+
+fn prepared() -> Prepared {
+    Prepared {
+        hostname: "web-0".into(),
+        netns: Some("/run/netns/opngw-web-0".into()),
+        resolv_conf: None,
+        init: Some("/usr/libexec/opngw/tini".into()),
+        volumes: "/var/lib/opngw/volumes".into(),
+    }
+}
+
+fn app() -> Workload {
+    Workload {
+        id: "web".into(),
+        application: "shop".into(),
+        environment: "production".into(),
+        component: "web".into(),
+        image: "registry/shop@sha256:abc".into(),
+        port: Some(8080),
+        publish: true,
+        replicas: 1,
+        network: "shop-net".into(),
+        volumes: vec![Mount {
+            name: "data".into(),
+            path: "/data".into(),
+        }],
+        ..Workload::default()
+    }
+}
+
+fn spec_of(config: &Value) -> ContainerSpec {
+    ContainerSpec::from_docker(config).unwrap()
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn an_application_container_keeps_dockers_hardening() {
+    let config = crate::reconcile::container_config(&app(), 0, "10.0.0.5", &HashMap::new());
+    let image = ImageConfig {
+        cmd: Some(vec!["node".into(), "server.js".into()]),
+        env: vec!["NODE_ENV=production".into()],
+        user: Some("1000".into()),
+        ..ImageConfig::default()
+    };
+    let oci = oci_spec(&spec_of(&config), &image, &prepared()).unwrap();
+    let process = &oci["process"];
+    assert_eq!(
+        strings(&process["args"]),
+        ["/sbin/docker-init", "--", "node", "server.js"]
+    );
+    assert_eq!(process["user"], json!({ "uid": 1000, "gid": 1000 }));
+    assert_eq!(process["noNewPrivileges"], true);
+    let env = strings(&process["env"]);
+    assert!(env.contains(&"NODE_ENV=production"));
+    assert!(env.contains(&"OPNGW_COMPONENT=web"));
+    assert!(env.iter().any(|e| e.starts_with("PATH=")));
+    // The capabilities the builder drops are gone from every set.
+    let dropped = config["HostConfig"]["CapDrop"].as_array().unwrap();
+    for set in ["bounding", "effective", "permitted"] {
+        let caps = strings(&process["capabilities"][set]);
+        for cap in dropped {
+            let cap = format!("CAP_{}", cap.as_str().unwrap());
+            assert!(!caps.contains(&cap.as_str()), "{set} keeps {cap}");
+        }
+    }
+    let linux = &oci["linux"];
+    assert_eq!(
+        linux["resources"]["pids"]["limit"],
+        config["HostConfig"]["PidsLimit"]
+    );
+    assert_eq!(
+        linux["resources"]["memory"]["limit"],
+        config["HostConfig"]["Memory"]
+    );
+    assert_eq!(
+        linux["resources"]["memory"]["swap"],
+        config["HostConfig"]["MemorySwap"]
+    );
+    let nano = config["HostConfig"]["NanoCpus"].as_i64().unwrap();
+    assert_eq!(
+        linux["resources"]["cpu"]["quota"],
+        json!(nano * 100_000 / 1_000_000_000)
+    );
+    assert!(strings(&linux["maskedPaths"]).contains(&"/proc/kcore"));
+    assert!(strings(&linux["readonlyPaths"]).contains(&"/proc/sys"));
+    let network = linux["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["type"] == "network")
+        .unwrap();
+    assert_eq!(network["path"], "/run/netns/opngw-web-0");
+    let mounts = oci["mounts"].as_array().unwrap();
+    let data = mounts.iter().find(|m| m["destination"] == "/data").unwrap();
+    assert_eq!(
+        data["source"],
+        format!(
+            "/var/lib/opngw/volumes/{}",
+            crate::reconcile::volume_name("data")
+        )
+    );
+    assert!(strings(&data["options"]).contains(&"rw"));
+    let sys = mounts.iter().find(|m| m["destination"] == "/sys").unwrap();
+    assert!(strings(&sys["options"]).contains(&"ro"));
+}
+
+#[test]
+fn a_postgres_instance_gets_its_read_only_root_and_scratch_directories() {
+    let mut workload = app();
+    workload.postgres_backup = true;
+    let config = crate::reconcile::container_config(&workload, 0, "10.0.0.5", &HashMap::new());
+    let image = ImageConfig {
+        entrypoint: Some(vec!["docker-entrypoint.sh".into()]),
+        cmd: Some(vec!["postgres".into()]),
+        user: Some("999:999".into()),
+        ..ImageConfig::default()
+    };
+    let oci = oci_spec(&spec_of(&config), &image, &prepared()).unwrap();
+    assert_eq!(oci["root"]["readonly"], true);
+    let caps = strings(&oci["process"]["capabilities"]["bounding"]);
+    let wanted: Vec<String> = config["HostConfig"]["CapAdd"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| format!("CAP_{}", c.as_str().unwrap()))
+        .collect();
+    assert_eq!(caps, wanted, "CapDrop ALL keeps exactly what CapAdd grants");
+    let mounts = oci["mounts"].as_array().unwrap();
+    let run = mounts
+        .iter()
+        .find(|m| m["destination"] == "/var/run/postgresql")
+        .unwrap();
+    assert_eq!(run["type"], "tmpfs");
+    let options = strings(&run["options"]);
+    assert!(options.contains(&"size=16m") && options.contains(&"mode=3775"));
+}
+
+#[test]
+fn entrypoint_and_command_follow_dockers_rules() {
+    let image = ImageConfig {
+        entrypoint: Some(vec!["/entry".into()]),
+        cmd: Some(vec!["serve".into()]),
+        ..ImageConfig::default()
+    };
+    let host = |config: Value| {
+        let mut spec = spec_of(&json!({ "Image": "i", "HostConfig": { "NetworkMode": "none" } }));
+        let extra = spec_of(&config);
+        spec.entrypoint = extra.entrypoint;
+        spec.cmd = extra.cmd;
+        let mut prepared = prepared();
+        prepared.netns = None;
+        strings(&oci_spec(&spec, &image, &prepared).unwrap()["process"]["args"])
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(host(json!({ "Image": "i" })), ["/entry", "serve"]);
+    assert_eq!(
+        host(json!({ "Image": "i", "Cmd": ["other"] })),
+        ["/entry", "other"]
+    );
+    assert_eq!(
+        host(json!({ "Image": "i", "Entrypoint": ["/x"] })),
+        ["/x"],
+        "a new entrypoint drops the image's command"
+    );
+}
+
+#[test]
+fn settings_the_engine_cannot_honour_are_errors() {
+    let refused = |config: Value, prepared: &Prepared| {
+        oci_spec(&spec_of(&config), &ImageConfig::default(), prepared).unwrap_err()
+    };
+    let mut no_net = prepared();
+    no_net.netns = None;
+    let base = |host: Value| json!({ "Image": "i", "Cmd": ["x"], "HostConfig": host });
+    assert!(
+        refused(
+            base(json!({ "NetworkMode": "none", "Privileged": true })),
+            &no_net
+        )
+        .contains("privileged")
+    );
+    assert!(
+        refused(base(json!({ "NetworkMode": "shop-net" })), &no_net).contains("network namespace")
+    );
+    assert!(
+        refused(
+            base(json!({ "NetworkMode": "none", "SecurityOpt": ["seccomp=unconfined"] })),
+            &no_net
+        )
+        .contains("security option")
+    );
+    assert!(
+        refused(
+            base(json!({ "NetworkMode": "none", "CapAdd": ["ALL"] })),
+            &no_net
+        )
+        .contains("ALL")
+    );
+    assert!(
+        refused(
+            base(json!({ "NetworkMode": "none", "Dns": ["10.0.0.1"] })),
+            &no_net
+        )
+        .contains("resolv.conf")
+    );
+    let mut no_init = no_net.clone();
+    no_init.init = None;
+    assert!(
+        refused(
+            base(json!({ "NetworkMode": "none", "Init": true })),
+            &no_init
+        )
+        .contains("init")
+    );
+    let escape = base(json!({ "NetworkMode": "none", "Mounts": [{
+        "Type": "volume", "Source": "data", "Target": "/d",
+        "VolumeOptions": { "Subpath": "../other" }
+    }] }));
+    assert!(refused(escape, &no_net).contains("subpath"));
+    let user = json!({ "Image": "i", "Cmd": ["x"], "User": "postgres", "HostConfig": { "NetworkMode": "none" } });
+    assert!(refused(user, &no_net).contains("numeric"));
+    assert!(runtime_type(Some("kata")).is_err());
+    assert_eq!(
+        runtime_type(Some("runsc")).unwrap(),
+        "io.containerd.runsc.v1"
+    );
+}
+
+#[test]
+fn every_container_the_runner_builds_translates() {
+    // The builders' configurations, as the parity tests of the Docker engine check them.
+    let mut no_net = prepared();
+    no_net.netns = None;
+    let image = ImageConfig {
+        cmd: Some(vec!["run".into()]),
+        ..ImageConfig::default()
+    };
+    let bundle = crate::isolates::bundle_config("registry/app@sha256:abc");
+    oci_spec(&spec_of(&bundle), &image, &no_net).unwrap();
+    let probe = crate::sandbox::probe_config("agent@sha256:abc");
+    oci_spec(&spec_of(&probe), &image, &no_net).unwrap();
+}
