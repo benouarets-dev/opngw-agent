@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use crate::docker::{HostContainer, Listed, LogEntry, SubnetPool};
 use crate::engine::{ContainerEngine, ContainerSpec, MountSpec};
 
+mod images;
+
 /// The containerd namespace of the runner's containers, images and snapshots.
 pub const NAMESPACE: &str = "opngw";
 
@@ -515,8 +517,8 @@ impl ContainerEngine for Containerd {
             Err(status) => Err(format!("containerd image {image}: {}", status.message())),
         }
     }
-    async fn pull(&self, _image: &str, _auth: Option<&Value>) -> Result<(), String> {
-        unsupported("pull images")
+    async fn pull(&self, image: &str, auth: Option<&Value>) -> Result<(), String> {
+        images::pull(&self.client().await?, image, auth).await
     }
     async fn containers(&self) -> Result<Vec<Listed>, String> {
         unsupported("list containers")
