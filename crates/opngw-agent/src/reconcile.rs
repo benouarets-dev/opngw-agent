@@ -21,12 +21,14 @@ const POSTGRES_CAPABILITIES: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SE
 /// `OPNGW_` variables of a workload that reach its containers (opngw ADR-0083); also the
 /// PostgreSQL bindings' passwords, `OPNGW_BINDING_<NAME>_PASSWORD`, and the invocation token the
 /// SDKs check cron fires, queue batches, workflow calls, mail and object events against (opngw
-/// ADR-0087, ADR-0121), and the other components of the environment (opngw ADR-0162 §1).
-const PASSED: [&str; 4] = [
+/// ADR-0087, ADR-0121), the other components of the environment (opngw ADR-0162 §1) and who may
+/// call the component (opngw ADR-0162 addendum 2026-12-08).
+const PASSED: [&str; 5] = [
     "OPNGW_BINDINGS_URL",
     "OPNGW_BINDINGS",
     "OPNGW_INVOCATION_TOKEN",
     "OPNGW_COMPONENTS",
+    "OPNGW_CALLERS",
 ];
 
 fn passed(key: &str) -> bool {
@@ -499,6 +501,7 @@ mod tests {
         assert!(env.contains(&"DATABASE_URL=postgres://db"));
         assert!(passed("OPNGW_BINDINGS") && passed("OPNGW_BINDINGS_URL"));
         assert!(passed("OPNGW_COMPONENTS"));
+        assert!(passed("OPNGW_CALLERS"));
         assert!(host.get("ReadonlyRootfs").is_none());
         let mut db = workload("db", 1);
         db.postgres_backup = true;
