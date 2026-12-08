@@ -420,9 +420,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         docker.clone(),
         std::sync::Arc::clone(&disk),
     ));
+    let memory = crate::memory::Latest::default();
+    tokio::spawn(crate::memory::watch(std::sync::Arc::clone(&memory)));
     let mut runner = Runner {
         watched,
         disk,
+        memory,
         pulls: hosts.pulls.clone(),
         hosts,
         channel,
@@ -500,6 +503,7 @@ pub async fn run(options: Options) -> Result<(), String> {
                 }),
                 capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
                 disk: report.disk,
+                memory: report.memory,
             };
             // While a previous isolate host waits for the gateways to route away from it, every
             // pass reports: the answer says what they route to (opngw ADR-0086 addendum).
@@ -893,6 +897,8 @@ struct Runner {
     watched: Vec<PathBuf>,
     /// The latest measurement of the disk, for the next report.
     disk: crate::disk::Latest,
+    /// The latest measurement of the memory, for the next report (M18).
+    memory: crate::memory::Latest,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -1127,6 +1133,11 @@ impl Runner {
             containers,
             disk: self
                 .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+            memory: self
+                .memory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),

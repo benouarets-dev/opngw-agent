@@ -29,6 +29,7 @@ mod invocations;
 mod isolates;
 mod log_driver;
 mod media;
+mod memory;
 mod objects_backup;
 mod pgbackup;
 mod pgjobs;
