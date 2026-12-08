@@ -74,6 +74,9 @@ pub(crate) async fn gateway(pki: &Pki, routes: Vec<(&'static str, SocketAddr)>) 
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)
         .unwrap_or_else(|e| fail(e));
+    // Like the gateways: HTTP/2 when the proxy asks for it (opngw ADR-0162 §4).
+    let mut config = config;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

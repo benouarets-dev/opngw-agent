@@ -9,15 +9,19 @@
 //! headers dropped. A binding with a named entrypoint (opngw ADR-0122) sets
 //! `x-opngw-entrypoint: <class>`; the caller's own is dropped. Each request gets its own
 //! connection through the gateways.
+//!
+//! HTTP/2 with prior knowledge to the binding's name (a gRPC channel to `payments:80`) goes on
+//! as HTTP/2 (opngw ADR-0162 §4): the connection to the gateways offers ALPN `h2`, which they
+//! pass on to a target with TLS, `te: trailers` is kept and trailers flow both ways.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue};
+use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue, TE};
 use hyper::{HeaderMap, Method, Request, Response, Uri, Version};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{Body, BoxError, Caller, Failure, Prefixed};
@@ -73,7 +77,7 @@ where
                 .path_and_query()
                 .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
             let result = match caller.env.bindings.iter().find(|b| b.name == name) {
-                Some(binding) => forward(request, &caller, binding, &target).await,
+                Some(binding) => forward(request, &caller, binding, &target, false).await,
                 None => Err(Failure::new(
                     404,
                     "binding_not_found",
@@ -106,31 +110,69 @@ fn strip(headers: &mut HeaderMap) {
     }
 }
 
-/// Sends `request` with the path and query `target` to the binding's component.
+/// The service binding an HTTP/2 request names by its authority (`payments` or `payments:80`),
+/// if it is one.
+pub(super) fn native_http2<'a>(
+    request: &Request<Incoming>,
+    bindings: &'a [Binding],
+) -> Option<&'a Binding> {
+    if request.version() != Version::HTTP_2 {
+        return None;
+    }
+    let host = request.uri().host()?;
+    bindings
+        .iter()
+        .find(|b| b.kind == "service" && b.name.eq_ignore_ascii_case(host))
+}
+
+/// Sends `request` with the path and query `target` to the binding's component, as HTTP/2 with
+/// `http2`, otherwise as HTTP/1.1.
 pub(super) async fn forward(
     request: Request<Incoming>,
     caller: &Caller,
     binding: &Binding,
     target: &str,
+    http2: bool,
 ) -> Result<Response<Body>, Failure> {
     if binding.component.is_empty() || binding.caller.is_empty() {
         return Err(unavailable(
             "the service binding has no target; redeploy the environment",
         ));
     }
-    let uri: Uri = target
-        .parse()
-        .map_err(|_| Failure::invalid("invalid path"))?;
+    let uri: Uri = if http2 {
+        // HTTP/2 names the target by `:authority`, so the URI carries it.
+        format!("http://{}{target}", binding.component).parse()
+    } else {
+        target.parse()
+    }
+    .map_err(|_| Failure::invalid("invalid path"))?;
     let host = HeaderValue::from_str(&binding.component)
         .map_err(|_| unavailable("the service binding's component is not a host name"))?;
     let from = HeaderValue::from_str(&binding.caller)
         .map_err(|_| unavailable("the service binding's caller is invalid"))?;
     let (mut parts, body) = request.into_parts();
     parts.uri = uri;
-    // HTTP/2 from the SDK goes on as HTTP/1.1.
-    parts.version = Version::HTTP_11;
+    let trailers = parts
+        .headers
+        .get_all(TE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case("trailers"));
     strip(&mut parts.headers);
-    parts.headers.insert(HOST, host);
+    if http2 {
+        parts.version = Version::HTTP_2;
+        // gRPC needs `te: trailers`, the one value HTTP/2 allows (RFC 9113 section 8.2.2).
+        if trailers {
+            parts
+                .headers
+                .insert(TE, HeaderValue::from_static("trailers"));
+        }
+    } else {
+        // HTTP/2 from the SDK endpoint goes on as HTTP/1.1.
+        parts.version = Version::HTTP_11;
+        parts.headers.insert(HOST, host);
+    }
     parts.headers.insert(CALLER, from);
     parts.headers.remove(ENTRYPOINT);
     if !binding.entrypoint.is_empty() {
@@ -139,7 +181,8 @@ pub(super) async fn forward(
         parts.headers.insert(ENTRYPOINT, entrypoint);
     }
     let request = Request::from_parts(parts, body.map_err(BoxError::from).boxed());
-    let tls = crate::bindings::connect(&caller.gateway, &caller.env, &binding.name)
+    let alpn = http2.then_some(b"h2".as_slice());
+    let tls = crate::bindings::connect_with(&caller.gateway, &caller.env, &binding.name, alpn)
         .await
         .map_err(|error| {
             tracing::warn!(
@@ -150,17 +193,26 @@ pub(super) async fn forward(
             );
             unavailable("the service is not reachable")
         })?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-        .await
-        .map_err(|e| unavailable(e.to_string()))?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
     // The gateways close the connection when no instance of the target became ready in time.
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|_| unavailable("the service did not become available"))?;
+    let response = if http2 {
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .map_err(|e| unavailable(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        sender.send_request(request).await
+    } else {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        sender.send_request(request).await
+    }
+    .map_err(|_| unavailable("the service did not become available"))?;
     let (mut parts, body) = response.into_parts();
     strip(&mut parts.headers);
     Ok(Response::from_parts(
@@ -183,7 +235,9 @@ mod tests {
     use crate::bindings::{Config, Environment};
     use crate::testing::fail;
 
-    /// The target component: answers 201 with what it saw in headers and the body echoed back.
+    /// The target component (HTTP/1.1 and HTTP/2 with prior knowledge): answers 201 with what
+    /// it saw in headers and the body echoed back, with a `grpc-status` trailer when asked by
+    /// `x-trailers`.
     async fn target() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -195,6 +249,8 @@ mod tests {
                     return;
                 };
                 let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                    let trailers = request.headers().contains_key("x-trailers");
+                    let version = format!("{:?}", request.version());
                     let seen = |name: &str| {
                         request
                             .headers()
@@ -216,15 +272,33 @@ mod tests {
                         .header("x-seen-custom", seen("x-custom"))
                         .header("x-seen-drop", seen("x-drop"))
                         .header("x-seen-keep-alive", seen("keep-alive"))
+                        .header("x-seen-te", seen("te"))
+                        .header(
+                            "x-seen-authority",
+                            request.uri().authority().map_or("-", |a| a.as_str()),
+                        )
+                        .header("x-seen-version", version)
                         .header("keep-alive", "timeout=5")
-                        .body(request.into_body())
+                        .body(
+                            request
+                                .into_body()
+                                .with_trailers(async move {
+                                    trailers.then(|| {
+                                        let mut map = HeaderMap::new();
+                                        map.insert("grpc-status", HeaderValue::from_static("0"));
+                                        Ok(map)
+                                    })
+                                })
+                                .boxed(),
+                        )
                         .unwrap_or_else(|e| fail(e));
                     Ok::<_, Infallible>(response)
                 });
-                tokio::spawn(
-                    hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service),
-                );
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
             }
         });
         address
@@ -499,6 +573,72 @@ mod tests {
             .body(body("{}"))
             .unwrap_or_else(|e| fail(e));
         assert_eq!(call(rpc, request, false).await.status, 409);
+    }
+
+    /// HTTP/2 with prior knowledge to a binding's name (a gRPC channel) goes on as HTTP/2:
+    /// `te: trailers` kept, the component as authority, trailers back to the caller.
+    #[tokio::test]
+    async fn http2_to_a_binding_name_goes_on_as_http2_with_trailers() {
+        let caller = caller().await;
+        let proxy = listen(move |stream| {
+            let caller = Arc::clone(&caller);
+            async move { crate::bindings_rpc::serve(stream, Vec::new(), caller).await }
+        })
+        .await;
+        let stream = TcpStream::connect(proxy).await.unwrap_or_else(|e| fail(e));
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap_or_else(|e| fail(e));
+        tokio::spawn(connection);
+        let request = Request::builder()
+            .method("POST")
+            .uri("http://payments:80/shop.Payments/Charge")
+            .header("te", "trailers")
+            .header("x-trailers", "1")
+            .header("content-type", "application/grpc")
+            .body(body("\0\0\0\0\x02hi"))
+            .unwrap_or_else(|e| fail(e));
+        let response = sender
+            .send_request(request)
+            .await
+            .unwrap_or_else(|e| fail(e));
+        let (parts, incoming) = response.into_parts();
+        let answer = Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: Bytes::new(),
+        };
+        assert_eq!(answer.status, StatusCode::CREATED);
+        assert_eq!(answer.header("x-seen-version"), "HTTP/2.0");
+        assert_eq!(answer.header("x-seen-te"), "trailers");
+        assert_eq!(answer.header("x-seen-authority"), "api");
+        assert_eq!(answer.header("x-seen-target"), "/shop.Payments/Charge");
+        assert_eq!(answer.header("x-seen-caller"), "app1/production");
+        let collected = incoming.collect().await.unwrap_or_else(|e| fail(e));
+        let trailers = collected.trailers().cloned().unwrap_or_default();
+        assert_eq!(collected.to_bytes().as_ref(), b"\0\0\0\0\x02hi");
+        assert_eq!(
+            trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+
+        // HTTP/2 to the SDK endpoint's name stays a bindings RPC call.
+        let stream = TcpStream::connect(proxy).await.unwrap_or_else(|e| fail(e));
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap_or_else(|e| fail(e));
+        tokio::spawn(connection);
+        let request = Request::builder()
+            .uri("http://opngw-bindings/v1/bindings")
+            .body(body(""))
+            .unwrap_or_else(|e| fail(e));
+        let response = sender
+            .send_request(request)
+            .await
+            .unwrap_or_else(|e| fail(e));
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

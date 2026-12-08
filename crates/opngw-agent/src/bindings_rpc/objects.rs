@@ -1240,7 +1240,7 @@ async fn isolate(
     if let Some(upgrade) = upgrade {
         return isolate_websocket(request, upgrade, caller, binding, &path).await;
     }
-    let response = super::service::forward(request, caller, binding, &path).await?;
+    let response = super::service::forward(request, caller, binding, &path, false).await?;
     Ok(response)
 }
 

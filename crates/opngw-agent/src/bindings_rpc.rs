@@ -181,6 +181,17 @@ pub(crate) fn json_response(status: u16, value: &Value) -> Response<Body> {
 
 async fn handle(request: Request<Incoming>, caller: &Caller) -> Response<Body> {
     let head = request.method() == Method::HEAD;
+    // HTTP/2 with prior knowledge to a service binding's name (`http://payments`, a gRPC
+    // channel): forwarded as HTTP/2 (opngw ADR-0162 §4).
+    if let Some(binding) = service::native_http2(&request, &caller.env.bindings) {
+        let target = request
+            .uri()
+            .path_and_query()
+            .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
+        return service::forward(request, caller, binding, &target, true)
+            .await
+            .unwrap_or_else(|failure| failure.response(head));
+    }
     let (method, path) = (request.method().clone(), request.uri().path().to_owned());
     match route(request, caller).await {
         Ok(response) => {
@@ -251,7 +262,8 @@ async fn route(request: Request<Incoming>, caller: &Caller) -> Result<Response<B
                 target.push('?');
                 target.push_str(query);
             }
-            service::forward(request, caller, binding, &target).await
+            // Isolates and the SDK endpoint call over HTTP/1.1 to the target.
+            service::forward(request, caller, binding, &target, false).await
         }
         "postgres" => {
             if rest.is_some() {

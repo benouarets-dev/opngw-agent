@@ -717,6 +717,25 @@ pub(crate) async fn connect(
     env: &Served,
     name: &str,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    connect_with(gateway, env, name, None).await
+}
+
+/// [`connect`] offering the application protocol `alpn`: `h2` tells the gateways that HTTP/2
+/// follows, so they ask a target with TLS for it as well (opngw ADR-0162 §4).
+pub(crate) async fn connect_with(
+    gateway: &str,
+    env: &Served,
+    name: &str,
+    alpn: Option<&[u8]>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let config = match alpn {
+        Some(protocol) => {
+            let mut config = (*env.tls).clone();
+            config.alpn_protocols = vec![protocol.to_vec()];
+            Arc::new(config)
+        }
+        None => Arc::clone(&env.tls),
+    };
     let upstream = tokio::time::timeout(CONNECT, TcpStream::connect(gateway))
         .await
         .map_err(|_| "gateway not reached in time")?
@@ -725,7 +744,7 @@ pub(crate) async fn connect(
     let server = ServerName::try_from(format!("{name}{SNI_SUFFIX}")).map_err(|e| e.to_string())?;
     tokio::time::timeout(
         CONNECT,
-        tokio_rustls::TlsConnector::from(Arc::clone(&env.tls)).connect(server, upstream),
+        tokio_rustls::TlsConnector::from(config).connect(server, upstream),
     )
     .await
     .map_err(|_| "no TLS handshake with the gateway in time".to_owned())?
