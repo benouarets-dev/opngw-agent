@@ -19,6 +19,7 @@ mod container_jobs;
 mod containerd;
 mod containers;
 mod database;
+mod disk;
 mod dns_server;
 mod docker;
 mod engine;

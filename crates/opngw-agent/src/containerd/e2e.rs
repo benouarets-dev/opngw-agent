@@ -872,3 +872,48 @@ async fn volumes_take_the_images_content_owner_and_mode_and_keep_their_data() {
     assert!(!volumes.contains("e2e-scratch") && !volumes.contains("e2e-etc"));
     assert!(engine.ensure_volume("../escape").await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_full_data_directory_becomes_a_runner_error() {
+    let engine = engine();
+    let dirs = engine.data_dirs();
+    assert_eq!(
+        dirs,
+        [
+            Path::new("/var/lib/opngw-e2e"),
+            Path::new("/var/lib/containerd")
+        ]
+    );
+    assert!(Path::new("/var/lib/containerd").is_dir());
+    // A small file system, nearly full.
+    let full = Path::new("/var/lib/opngw-e2e-full");
+    std::fs::create_dir_all(full).unwrap();
+    network::command(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=16m",
+            "tmpfs",
+            "/var/lib/opngw-e2e-full",
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::disk::warnings(&[full.to_owned()]),
+        Vec::<String>::new()
+    );
+    std::fs::write(full.join("fill"), vec![0u8; 15 << 20]).unwrap();
+    let warnings = crate::disk::warnings(&[full.to_owned(), full.join("fill")]);
+    network::command("umount", &["/var/lib/opngw-e2e-full"])
+        .await
+        .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("low disk space: /var/lib/opngw-e2e-full has "),
+        "{warnings:?}"
+    );
+}

@@ -31,6 +31,7 @@ prost-types.workspace = true
 rcgen.workspace = true
 # Request patterns of browser quick actions (opngw ADR-0130).
 regex.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }

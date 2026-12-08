@@ -490,6 +490,9 @@ pub struct Containerd {
     >,
 }
 
+/// containerd's own data: images and snapshots.
+const DATA_DIR: &str = "/var/lib/containerd";
+
 /// Where the host's init (tini) is installed (deploy/host/install-runner.sh).
 pub const INIT: &str = "/usr/libexec/opngw/tini";
 
@@ -577,6 +580,9 @@ fn unsupported<T>(what: &str) -> Result<T, String> {
 impl ContainerEngine for Containerd {
     fn name(&self) -> &'static str {
         "containerd"
+    }
+    fn data_dirs(&self) -> Vec<PathBuf> {
+        vec![self.layout.root.clone(), DATA_DIR.into()]
     }
     async fn version(&self) -> Result<String, String> {
         let version = self

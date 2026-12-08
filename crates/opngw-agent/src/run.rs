@@ -1104,6 +1104,9 @@ impl Runner {
         errors.extend(class_errors);
         // Last: the containers and object hosts of removed workloads are gone by now.
         self.remove_retired(&all.workloads).await;
+        let mut watched = vec![self.state_dir.clone()];
+        watched.extend(self.docker.data_dirs());
+        errors.extend(crate::disk::warnings(&watched));
         let error: String = errors.join("; ").chars().take(1024).collect();
         let report = RunnerReport {
             version: assignment.version,

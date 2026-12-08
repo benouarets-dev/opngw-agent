@@ -206,6 +206,10 @@ pub fn assert_parity(config: &Value) {
 pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
     /// `docker` or `containerd`, as the runner reports it.
     fn name(&self) -> &'static str;
+    /// Directories where the engine keeps its data on this host, watched for free space.
+    fn data_dirs(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
     /// The engine's version, to check the connection.
     async fn version(&self) -> Result<String, String>;
     /// The OCI runtimes the engine knows (`runc`, `runsc`, …).
