@@ -221,7 +221,7 @@ pub async fn copy_up(
         .mounts;
     let root = scratch.join(&key);
     let copied = async {
-        let image_root = mount_view(&view, &root).await?;
+        let image_root = mount_root(&view, &root, true).await?;
         let result = copy_all(&image_root, &empty).await;
         if image_root == root {
             super::network::command("umount", &[&root.to_string_lossy()]).await?;
@@ -243,11 +243,12 @@ pub async fn copy_up(
     copied
 }
 
-/// The image's root: the layer directory of a one-layer image (a bind mount), else an overlay
-/// mounted at `root`.
-async fn mount_view(
+/// A snapshot's root: the directory of a bind mount (a one-layer view, or an active snapshot
+/// without parent), else an overlay mounted at `root` (read-only with `read_only`).
+pub(super) async fn mount_root(
     view: &[containerd_client::types::Mount],
     root: &Path,
+    read_only: bool,
 ) -> Result<PathBuf, String> {
     match view {
         [mount] if mount.r#type == "bind" => Ok(PathBuf::from(&mount.source)),
@@ -256,9 +257,9 @@ async fn mount_view(
             let options = mount
                 .options
                 .iter()
-                .filter(|o| *o != "ro")
+                .filter(|o| *o != "ro" && *o != "rw")
                 .cloned()
-                .chain(["ro".to_owned()])
+                .chain([if read_only { "ro" } else { "rw" }.to_owned()])
                 .collect::<Vec<_>>()
                 .join(",");
             super::network::command(

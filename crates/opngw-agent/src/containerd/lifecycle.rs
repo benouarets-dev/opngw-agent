@@ -134,6 +134,7 @@ fn status_error(what: &str, id: &str, status: &tonic::Status) -> String {
 }
 
 /// Creates the container `id` from a pulled image.
+#[allow(clippy::too_many_lines)]
 pub async fn create(
     client: &Client,
     layout: &Layout,
@@ -202,6 +203,28 @@ pub async fn create(
         hosts: files.map(|f| f.1),
         init: layout.init.is_file().then(|| layout.init.clone()),
         volumes: layout.volumes(),
+        user: None,
+    };
+    // A user by name (or a uid with its group) as the image's /etc/passwd and /etc/group give it,
+    // as Docker resolves it.
+    let user = spec
+        .user
+        .clone()
+        .filter(|u| !u.is_empty())
+        .or_else(|| image.user.clone().filter(|u| !u.is_empty()));
+    let resolved = match user {
+        Some(user) => super::files::image_user(client, id, &chain, &layout.root.join("tmp"), &user)
+            .await
+            .map(Some),
+        None => Ok(None),
+    };
+    let prepared = match resolved {
+        Ok(user) => Prepared { user, ..prepared },
+        Err(error) => {
+            let _ = layout.networks.detach(id).await;
+            let _ = std::fs::remove_dir_all(layout.etc(id));
+            return Err(error);
+        }
     };
     // Named volumes exist (created as Docker does at create), the empty ones filled from the
     // image.
@@ -375,6 +398,13 @@ pub async fn container_exists(client: &Client, id: &str) -> Result<bool, String>
 }
 
 /// The task's process: `None` when the container has no task (never started, or removed).
+pub(super) async fn task(
+    client: &Client,
+    id: &str,
+) -> Result<Option<containerd_client::types::v1::Process>, String> {
+    process(client, id).await
+}
+
 async fn process(
     client: &Client,
     id: &str,
@@ -406,6 +436,11 @@ pub async fn status(client: &Client, id: &str) -> Result<(bool, Option<i64>), St
         Some(p) if p.status == Status::Stopped as i32 => (false, Some(i64::from(p.exit_status))),
         _ => (false, None),
     })
+}
+
+/// The container's record.
+pub(super) async fn container(client: &Client, id: &str) -> Result<Container, String> {
+    exists(client, id).await
 }
 
 async fn exists(client: &Client, id: &str) -> Result<Container, String> {

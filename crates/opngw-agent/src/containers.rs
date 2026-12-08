@@ -461,6 +461,10 @@ mod tests {
         };
         let config = container_config(&settings, &start, "app/production/C/abc", "opngw-n1");
         crate::engine::assert_parity(&config);
+        crate::engine::assert_group(
+            &config,
+            Some("the tenant's container image decides its user (Wrangler's containers)"),
+        );
         assert_eq!(config["HostConfig"]["Memory"], json!(MAX_MEMORY_MIB << 20));
         assert_eq!(config["HostConfig"]["NanoCpus"], json!(62_000_000));
         assert_eq!(config["HostConfig"]["NetworkMode"], "opngw-n1");

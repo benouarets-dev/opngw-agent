@@ -312,6 +312,12 @@ mod tests {
     fn the_container_has_the_defaults_labels_and_the_bridge() {
         let config = config(&job());
         crate::engine::assert_parity(&config);
+        crate::engine::assert_group(
+            &config,
+            Some(
+                "the job's image (the control plane's, such as the Stream transcoder) decides its user",
+            ),
+        );
         assert_eq!(config["Env"], json!(["A=1=x", "B=2"]));
         assert_eq!(config["Labels"][JOB_LABEL], "job-1");
         assert_eq!(config["Labels"][JOBS_LABEL], "true");

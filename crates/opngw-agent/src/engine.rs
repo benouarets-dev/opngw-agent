@@ -188,6 +188,31 @@ impl ContainerSpec {
     }
 }
 
+/// Checks the group a container of the runner runs with (opngw ADR-0169 addendum, B2b): an
+/// explicit numeric `uid:gid` without the root group, or no user at all for a stated reason (the
+/// image's own user, as for a tenant's application). Every builder's test calls it.
+#[cfg(test)]
+#[track_caller]
+pub fn assert_group(config: &Value, unset_because: Option<&str>) {
+    match config["User"].as_str().filter(|u| !u.is_empty()) {
+        Some(user) => {
+            let (uid, gid) = user
+                .split_once(':')
+                .unwrap_or_else(|| panic!("user {user:?} without a group"));
+            assert!(uid.parse::<u32>().is_ok(), "user {user:?} is not numeric");
+            let gid: u32 = gid
+                .parse()
+                .unwrap_or_else(|_| panic!("group of {user:?} is not numeric"));
+            assert_ne!(gid, 0, "user {user:?} runs with the root group");
+            assert!(unset_because.is_none(), "user {user:?} is set");
+        }
+        None => assert!(
+            unset_because.is_some_and(|r| !r.trim().is_empty()),
+            "a container without a user needs a reason"
+        ),
+    }
+}
+
 /// Checks that a Docker create body survives the spec unchanged (the Docker engine's parity).
 #[cfg(test)]
 #[track_caller]

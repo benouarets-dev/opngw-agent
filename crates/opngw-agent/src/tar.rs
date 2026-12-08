@@ -90,13 +90,19 @@ impl<W: Write> Writer<W> {
     pub fn file(&mut self, name: &str, path: &Path) -> Result<(), String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
+        self.reader(name, size, &mut file)
+            .map_err(|e| e.replace(name, &path.display().to_string()))
+    }
+
+    /// A regular file of `size` bytes read from `data`.
+    pub fn reader(&mut self, name: &str, size: u64, data: &mut dyn Read) -> Result<(), String> {
         self.name(name)?;
         let h = header(name, size, false);
         self.out.write_all(&h).map_err(|e| e.to_string())?;
         let copied =
-            std::io::copy(&mut (&mut file).take(size), &mut self.out).map_err(|e| e.to_string())?;
+            std::io::copy(&mut data.take(size), &mut self.out).map_err(|e| e.to_string())?;
         if copied != size {
-            return Err(format!("{} changed while archiving", path.display()));
+            return Err(format!("{name} changed while archiving"));
         }
         self.pad(size)
     }
@@ -199,9 +205,30 @@ fn read_block<R: Read>(reader: &mut R, block: &mut [u8; BLOCK]) -> Result<bool, 
 /// starts with `too_large:`, checked before the file is handed on). Memory stays bounded: only
 /// headers and long names are buffered.
 pub fn read<R: Read>(
+    reader: R,
+    max_files: usize,
+    max_bytes: u64,
+    file: impl FnMut(&str, &mut dyn Read, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    walk(reader, max_files, max_bytes, true, file)
+}
+
+/// Like [`read`] with each path whole (an archive the runner puts into a container, its names
+/// relative to the target directory).
+pub fn read_whole<R: Read>(
+    reader: R,
+    max_files: usize,
+    max_bytes: u64,
+    file: impl FnMut(&str, &mut dyn Read, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    walk(reader, max_files, max_bytes, false, file)
+}
+
+fn walk<R: Read>(
     mut reader: R,
     max_files: usize,
     max_bytes: u64,
+    strip_first: bool,
     mut file: impl FnMut(&str, &mut dyn Read, u64) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut count = 0usize;
@@ -252,12 +279,16 @@ pub fn read<R: Read>(
             b'0' | 0 => {}
             _ => return Err(format!("tar entry {name:?} is not a regular file")),
         }
-        let relative = name
-            .trim_start_matches("./")
-            .split_once('/')
-            .map_or_else(String::new, |(_, rest)| {
-                rest.trim_end_matches('/').to_owned()
-            });
+        let name_in = name.trim_start_matches("./");
+        let relative = if strip_first {
+            name_in
+                .split_once('/')
+                .map_or_else(String::new, |(_, rest)| {
+                    rest.trim_end_matches('/').to_owned()
+                })
+        } else {
+            name_in.trim_end_matches('/').to_owned()
+        };
         if relative.is_empty()
             || relative.starts_with('/')
             || relative

@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 use crate::docker::{HostContainer, Listed, LogEntry, SubnetPool};
 use crate::engine::{ContainerEngine, ContainerSpec, MountSpec};
 
+mod exec;
+mod files;
 mod images;
+mod inspect;
 mod lifecycle;
 mod network;
 mod supervisor;
@@ -55,6 +58,9 @@ pub struct Prepared {
     pub init: Option<PathBuf>,
     /// Where the engine keeps its named volumes (`<volumes>/<name>`).
     pub volumes: PathBuf,
+    /// The user resolved in the image's `/etc/passwd` and `/etc/group` (uid, gid, supplementary
+    /// groups); `None`: the user is numeric `uid[:gid]` as given.
+    pub user: Option<(u32, u32, Vec<u32>)>,
 }
 
 /// Docker's default capability set: what a container keeps unless the spec drops it.
@@ -135,7 +141,17 @@ pub fn oci_spec(
     }
 
     let args = process_args(spec, image, &host, prepared)?;
-    let (uid, gid) = user_ids(spec.user.as_deref().or(image.user.as_deref()))?;
+    let (uid, gid, additional) = if let Some(ids) = &prepared.user {
+        ids.clone()
+    } else {
+        let (uid, gid) = user_ids(spec.user.as_deref().or(image.user.as_deref()))?;
+        (uid, gid, Vec::new())
+    };
+    let user = if additional.is_empty() {
+        json!({ "uid": uid, "gid": gid })
+    } else {
+        json!({ "uid": uid, "gid": gid, "additionalGids": additional })
+    };
     let caps = capabilities(host.cap_drop.as_deref(), host.cap_add.as_deref())?;
     let no_new_privileges = no_new_privileges(host.security_opt.as_deref())?;
 
@@ -182,7 +198,7 @@ pub fn oci_spec(
         "ociVersion": "1.1.0",
         "process": {
             "terminal": false,
-            "user": { "uid": uid, "gid": gid },
+            "user": user,
             "args": args,
             "env": environment(image, spec.env.as_deref()),
             "cwd": spec.working_dir.clone().filter(|d| !d.is_empty())
@@ -572,10 +588,6 @@ impl Containerd {
     }
 }
 
-fn unsupported<T>(what: &str) -> Result<T, String> {
-    Err(format!("the containerd engine cannot {what} yet"))
-}
-
 #[async_trait::async_trait]
 impl ContainerEngine for Containerd {
     fn name(&self) -> &'static str {
@@ -681,40 +693,59 @@ impl ContainerEngine for Containerd {
     async fn exit_code(&self, id: &str) -> Result<Option<i64>, String> {
         Ok(lifecycle::status(&self.client().await?, id).await?.1)
     }
-    async fn inspect(&self, _id: &str) -> Result<Value, String> {
-        unsupported("inspect containers")
+    async fn inspect(&self, id: &str) -> Result<Value, String> {
+        inspect::inspect(self, &self.client().await?, id).await
     }
     async fn logs(&self, id: &str, tail: u32) -> Result<Vec<LogEntry>, String> {
         lifecycle::logs(&self.layout, id, tail)
     }
     async fn exec(
         &self,
-        _id: &str,
-        _user: &str,
-        _command: &[&str],
-        _out: &mut (dyn std::io::Write + Send),
+        id: &str,
+        user: &str,
+        command: &[&str],
+        out: &mut (dyn std::io::Write + Send),
     ) -> Result<(), String> {
-        unsupported("exec in containers")
+        exec::exec(&self.client().await?, &self.layout, id, user, command, out).await
     }
-    async fn exec_output(
-        &self,
-        _id: &str,
-        _user: &str,
-        _command: &[&str],
-    ) -> Result<Vec<u8>, String> {
-        unsupported("exec in containers")
+    async fn exec_output(&self, id: &str, user: &str, command: &[&str]) -> Result<Vec<u8>, String> {
+        let mut out = crate::docker::Bounded(Vec::new());
+        self.exec(id, user, command, &mut out).await?;
+        Ok(out.0)
     }
-    async fn put_archive(&self, _id: &str, _path: &str, _archive: &Path) -> Result<(), String> {
-        unsupported("copy into containers")
+    async fn put_archive(&self, id: &str, path: &str, archive: &Path) -> Result<(), String> {
+        let lock = self.lock(id);
+        let _guard = lock.lock().await;
+        let root = files::Root::open(&self.client().await?, &self.layout, id).await?;
+        let (path, archive) = (path.to_owned(), archive.to_owned());
+        let (root, put) = tokio::task::spawn_blocking(move || {
+            let put = files::put(&root, &path, &archive);
+            (root, put)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let closed = root.close().await;
+        put.and(closed)
     }
     async fn get_archive_to(
         &self,
-        _id: &str,
-        _path: &str,
-        _dest: &Path,
-        _max: u64,
+        id: &str,
+        path: &str,
+        dest: &Path,
+        max: u64,
     ) -> Result<(), String> {
-        unsupported("copy out of containers")
+        let lock = self.lock(id);
+        let _guard = lock.lock().await;
+        let root = files::Root::open(&self.client().await?, &self.layout, id).await?;
+        let (path, dest) = (path.to_owned(), dest.to_owned());
+        let (root, got) = tokio::task::spawn_blocking(move || {
+            let got = files::get(&root, &path, &dest, max);
+            (root, got)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let closed = root.close().await;
+        got.and(closed)
     }
     async fn ensure_network(&self, name: &str, pool: &SubnetPool) -> Result<(), String> {
         let _lock = self.network_lock.lock().await;

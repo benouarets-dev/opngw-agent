@@ -1220,6 +1220,7 @@ mod tests {
         w.env.remove("OPNGW_INVOCATION_TOKEN");
         let config = config(&w, "10.233.0.1", &secrets, &objects, &subdir(&w));
         crate::engine::assert_parity(&config);
+        crate::engine::assert_group(&config, None);
         assert_eq!(config["User"], "65534:65534");
         let env: Vec<&str> = config["Env"]
             .as_array()

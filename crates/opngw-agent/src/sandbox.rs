@@ -359,6 +359,10 @@ mod tests {
     #[test]
     fn sandbox_settings_keep_the_docker_configuration() {
         crate::engine::assert_parity(&probe_config("agent@sha256:abc"));
+        crate::engine::assert_group(
+            &probe_config("agent@sha256:abc"),
+            Some("the agent's own image; the probe only reads /proc/version and exits"),
+        );
         let workload = opngw_core::workload::Workload {
             id: "web".into(),
             image: "app@sha256:abc".into(),

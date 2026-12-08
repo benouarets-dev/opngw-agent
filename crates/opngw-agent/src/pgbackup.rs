@@ -592,6 +592,12 @@ mod tests {
             &workload,
             Some("2026-12-08T00:00:00Z"),
         ));
+        crate::engine::assert_group(
+            &super::helper_config(&workload, Some("2026-12-08T00:00:00Z")),
+            Some(
+                "the restore rebuilds the data directory with its ownership (root, then postgres)",
+            ),
+        );
     }
 
     use super::*;

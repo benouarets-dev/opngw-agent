@@ -35,6 +35,7 @@ fn hosts_are_hardened_containers_on_their_own_network() {
         (Some(&sockets), None),
     );
     crate::engine::assert_parity(&config);
+    crate::engine::assert_group(&config, None);
     let host = &config["HostConfig"];
     assert_eq!(config["User"], "65534:65534");
     assert_eq!(host["CapDrop"], json!(["ALL"]));
@@ -1387,6 +1388,10 @@ async fn a_failed_generation_leaves_the_previous_version_serving() {
 #[test]
 fn bundle_containers_keep_their_docker_configuration() {
     crate::engine::assert_parity(&bundle_config("registry/app@sha256:abc"));
+    crate::engine::assert_group(
+        &bundle_config("registry/app@sha256:abc"),
+        Some("created to copy its bundle out, never started"),
+    );
 }
 
 /// One isolate on a [`FakeDocker`] in a fresh state directory, with or without prepared host

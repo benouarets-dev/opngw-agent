@@ -13,6 +13,7 @@ fn prepared() -> Prepared {
         hosts: None,
         init: Some("/usr/libexec/opngw/tini".into()),
         volumes: "/var/lib/opngw/volumes".into(),
+        user: None,
     }
 }
 
@@ -236,6 +237,7 @@ fn settings_the_engine_cannot_honour_are_errors() {
         "VolumeOptions": { "Subpath": "../other" }
     }] }));
     assert!(refused(escape, &no_net).contains("subpath"));
+    // A name the image's /etc/passwd did not resolve (create resolves it first).
     let user = json!({ "Image": "i", "Cmd": ["x"], "User": "postgres", "HostConfig": { "NetworkMode": "none" } });
     assert!(refused(user, &no_net).contains("numeric"));
     assert!(runtime_type(Some("kata")).is_err());
@@ -258,4 +260,22 @@ fn every_container_the_runner_builds_translates() {
     oci_spec(&spec_of(&bundle), &image, &no_net).unwrap();
     let probe = crate::sandbox::probe_config("agent@sha256:abc");
     oci_spec(&spec_of(&probe), &image, &no_net).unwrap();
+}
+
+#[test]
+fn a_resolved_user_keeps_its_supplementary_groups() {
+    let spec = ContainerSpec::from_docker(&json!({
+        "Image": "i", "Cmd": ["x"], "User": "postgres", "HostConfig": { "NetworkMode": "none" }
+    }))
+    .unwrap();
+    let prepared = Prepared {
+        netns: None,
+        user: Some((70, 70, vec![101])),
+        ..prepared()
+    };
+    let oci = oci_spec(&spec, &ImageConfig::default(), &prepared).unwrap();
+    assert_eq!(
+        oci["process"]["user"],
+        json!({ "uid": 70, "gid": 70, "additionalGids": [101] })
+    );
 }

@@ -438,6 +438,10 @@ mod tests {
         web.env.insert("SSL_CERT_DIR".into(), "/own".into());
         let mut config = container_config(&web, 0, "10.0.0.5", &std::collections::HashMap::new());
         crate::engine::assert_parity(&config);
+        crate::engine::assert_group(
+            &config,
+            Some("the application's image decides its user, as under Docker"),
+        );
         let archive = trust(&mut config, b"PEM").unwrap();
         let env: Vec<&str> = config["Env"]
             .as_array()
@@ -462,6 +466,12 @@ mod tests {
         db.postgres_backup = true;
         let mut db = container_config(&db, 0, "10.0.0.5", &std::collections::HashMap::new());
         crate::engine::assert_parity(&db);
+        crate::engine::assert_group(
+            &db,
+            Some(
+                "PostgreSQL's entrypoint starts as root to own its data directory, then runs the server as postgres",
+            ),
+        );
         assert!(trust(&mut db, b"PEM").is_none());
     }
 

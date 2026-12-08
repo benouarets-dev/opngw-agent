@@ -890,7 +890,7 @@ impl SubnetPool {
 }
 
 /// Standard output kept in memory, with a limit.
-struct Bounded(Vec<u8>);
+pub(crate) struct Bounded(pub(crate) Vec<u8>);
 
 impl std::io::Write for Bounded {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
@@ -907,9 +907,9 @@ impl std::io::Write for Bounded {
 }
 
 /// Longest time of one command run in a container (base backups of large databases).
-const EXEC: Duration = Duration::from_hours(6);
+pub(crate) const EXEC: Duration = Duration::from_hours(6);
 /// Most bytes of a command's standard error kept for the message.
-const MAX_STDERR: usize = 16 * 1024;
+pub(crate) const MAX_STDERR: usize = 16 * 1024;
 
 /// Writes the frames of Docker's multiplexed stream: standard output to `out`, standard error
 /// (shortened) to `err`. Returns the unparsed rest of `buffer`.

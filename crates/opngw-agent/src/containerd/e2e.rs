@@ -953,3 +953,240 @@ async fn the_disk_report_measures_file_systems_and_volumes() {
     );
     engine.remove_volume("e2e-measured").await.unwrap();
 }
+
+/// A tar archive of `files` (name, content), as the runner builds them.
+fn archive(files: &[(&str, &str)]) -> std::path::PathBuf {
+    let mut writer = crate::tar::Writer::new(Vec::new());
+    for (name, content) in files {
+        writer.bytes(name, content.as_bytes()).unwrap();
+    }
+    let path =
+        std::env::temp_dir().join(format!("opngw-e2e-{}.tar", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, writer.finish().unwrap()).unwrap();
+    path
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn exec_runs_as_a_user_of_the_container_with_its_output_and_errors() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let spec = container(&image, "sleep 300");
+    started(&engine, "opngw-e2e-exec", &spec).await;
+    let id = "opngw-e2e-exec";
+    assert_eq!(
+        engine.exec_output(id, "root", &["id", "-u"]).await.unwrap(),
+        b"0\n"
+    );
+    assert_eq!(
+        engine
+            .exec_output(id, "nobody", &["id", "-u"])
+            .await
+            .unwrap(),
+        b"65534\n"
+    );
+    assert_eq!(
+        engine
+            .exec_output(id, "1000:1000", &["id", "-g"])
+            .await
+            .unwrap(),
+        b"1000\n"
+    );
+    // The container's environment and its hardening carry over.
+    let status = engine
+        .exec_output(id, "root", &["grep", "NoNewPrivs", "/proc/self/status"])
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status).contains('1'), "{status:?}");
+    let failed = engine
+        .exec_output(id, "root", &["sh", "-c", "echo broken >&2; exit 3"])
+        .await
+        .unwrap_err();
+    assert_eq!(failed, "sh exited with 3: broken");
+    assert!(engine.exec_output(id, "mysql", &["true"]).await.is_err());
+    // Large output streams through.
+    let big = engine
+        .exec_output(id, "root", &["sh", "-c", "head -c 3000000 /dev/zero"])
+        .await
+        .unwrap();
+    assert_eq!(big.len(), 3_000_000);
+    engine.kill_remove(id).await.unwrap();
+    assert!(engine.exec_output(id, "root", &["true"]).await.is_err());
+
+    // A user by name, from the image's /etc/passwd, as Docker resolves it at create.
+    let mut named = container(&image, "id -u; id -g");
+    named.user = Some("nobody".into());
+    let (code, out) = run(&engine, "opngw-e2e-named", &named).await;
+    assert_eq!(
+        (code, out),
+        (0, vec!["65534".to_owned(), "65534".to_owned()])
+    );
+    named.user = Some("mysql".into());
+    assert!(engine.create("opngw-e2e-named", &named).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn archives_go_into_a_created_container_before_it_starts() {
+    let engine = engine();
+    let image = public(&engine).await;
+    // Into a created container, before it starts (the runner's identities and restores).
+    let mut reader = container(
+        &image,
+        "cat /etc/opngw/identity.pem /etc/opngw/deep/a/b && echo",
+    );
+    reader.host_config.as_mut().unwrap().tmpfs = None;
+    engine.create("opngw-e2e-put", &reader).await.unwrap();
+    let tar = archive(&[("opngw/identity.pem", "pem"), ("opngw/deep/a/b", "deep")]);
+    engine
+        .put_archive("opngw-e2e-put", "/etc", &tar)
+        .await
+        .unwrap();
+    engine.start("opngw-e2e-put").await.unwrap();
+    let mut status = (true, None);
+    for _ in 0..100 {
+        status = engine.status("opngw-e2e-put").await.unwrap();
+        if !status.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The log driver may write the last line just after the process ended.
+    let logs = output(&engine, "opngw-e2e-put").await;
+    assert_eq!(
+        (status, logs),
+        ((false, Some(0)), vec!["pemdeep".to_owned()])
+    );
+    engine.remove("opngw-e2e-put").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn archives_go_into_a_running_containers_volume_and_out_again() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let _ = engine.remove_volume("e2e-archive").await;
+    let mut running = with_volumes(
+        &image,
+        "ln -s /etc /data/escape; ln -s /tmp /data/out; sleep 300",
+        &[("e2e-archive", "/data", false)],
+    );
+    running.user = Some("0:0".into());
+    running.host_config.as_mut().unwrap().tmpfs = Some(std::collections::BTreeMap::from([(
+        "/tmp".to_owned(),
+        "size=1m".to_owned(),
+    )]));
+    started(&engine, "opngw-e2e-files", &running).await;
+    let tar = archive(&[("jobs/run.sh", "echo job"), ("jobs/input.sql", "select 1")]);
+    engine
+        .put_archive("opngw-e2e-files", "/data", &tar)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .exec_output("opngw-e2e-files", "root", &["cat", "/data/jobs/run.sh"])
+            .await
+            .unwrap(),
+        b"echo job"
+    );
+    // A link of the container leads into the container, never to the host: its /etc is the
+    // container's read-only root, its /tmp the container's tmpfs.
+    let tar = archive(&[("opngw-escape", "inside")]);
+    let refused = engine
+        .put_archive("opngw-e2e-files", "/data/escape", &tar)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("Read-only file system"), "{refused}");
+    assert!(!Path::new("/etc/opngw-escape").exists());
+    let _ = std::fs::remove_file("/tmp/opngw-escape");
+    engine
+        .put_archive("opngw-e2e-files", "/data/out", &tar)
+        .await
+        .unwrap();
+    assert!(!Path::new("/tmp/opngw-escape").exists());
+    assert_eq!(
+        engine
+            .exec_output("opngw-e2e-files", "root", &["cat", "/tmp/opngw-escape"])
+            .await
+            .unwrap(),
+        b"inside"
+    );
+    let out = std::env::temp_dir().join("opngw-e2e-out.tar");
+    engine
+        .get_archive_to("opngw-e2e-files", "/data/jobs", &out, 1 << 20)
+        .await
+        .unwrap();
+    let files = crate::tar::files(&std::fs::read(&out).unwrap(), 10, 1 << 20).unwrap();
+    assert_eq!(
+        files,
+        [
+            ("input.sql".to_owned(), b"select 1".to_vec()),
+            ("run.sh".to_owned(), b"echo job".to_vec()),
+        ]
+    );
+    let small = engine
+        .get_archive_to("opngw-e2e-files", "/data/jobs", &out, 1024)
+        .await
+        .unwrap_err();
+    assert!(small.starts_with("too_large:"), "{small}");
+    engine.remove("opngw-e2e-files").await.unwrap();
+    engine.remove_volume("e2e-archive").await.unwrap();
+
+    // Out of a created container whose image has no command (the runner's bundles).
+    let bundle = container(&image, "true");
+    engine.create("opngw-e2e-bundle", &bundle).await.unwrap();
+    engine
+        .get_archive_to("opngw-e2e-bundle", "/etc/passwd", &out, 1 << 20)
+        .await
+        .unwrap();
+    let mut names = Vec::new();
+    crate::tar::read_whole(
+        std::fs::File::open(&out).unwrap(),
+        10,
+        1 << 20,
+        |name, _, _| {
+            names.push(name.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(names, ["passwd"]);
+    engine.remove("opngw-e2e-bundle").await.unwrap();
+    let _ = std::fs::remove_file(&out);
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn inspect_reports_state_addresses_and_memory_kills() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let pool = SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap();
+    engine.ensure_network("e2e-inspect", &pool).await.unwrap();
+    let served = networked(&image, "e2e-inspect", "sleep 300", None);
+    started(&engine, "opngw-e2e-inspect", &served).await;
+    let info = engine.inspect("opngw-e2e-inspect").await.unwrap();
+    assert_eq!(info["State"]["Running"], true);
+    assert_eq!(info["Config"]["Image"], image.as_str());
+    let address = info["NetworkSettings"]["Networks"]["e2e-inspect"]["IPAddress"]
+        .as_str()
+        .unwrap();
+    assert!(address.starts_with("10.234."), "{info}");
+    engine.remove("opngw-e2e-inspect").await.unwrap();
+    engine.remove_network("e2e-inspect").await.unwrap();
+
+    let mut hungry = container(&image, "head -c 209715200 /dev/zero | tail");
+    hungry.host_config.as_mut().unwrap().memory = Some(16 << 20);
+    engine.create("opngw-e2e-oom", &hungry).await.unwrap();
+    engine.start("opngw-e2e-oom").await.unwrap();
+    let mut info = Value::Null;
+    for _ in 0..100 {
+        info = engine.inspect("opngw-e2e-oom").await.unwrap();
+        if info["State"]["Running"] == false && info["State"]["Status"] == "exited" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(info["State"]["OOMKilled"], true, "{info}");
+    assert_eq!(info["HostConfig"]["Memory"], 16 << 20);
+    engine.remove("opngw-e2e-oom").await.unwrap();
+}
