@@ -213,6 +213,11 @@ pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
 
     // Images.
     async fn has_image(&self, image: &str) -> Result<bool, String>;
+    /// The local image's id (`sha256:…`) for `image`, `None` when it is not present or the
+    /// engine cannot tell (then nothing is restarted in place: opngw ADR-0086 addendum).
+    async fn image_id(&self, _image: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Pulls `image` with the registry login `auth` (never logged).
     async fn pull(&self, image: &str, auth: Option<&Value>) -> Result<(), String>;
 
@@ -399,6 +404,9 @@ impl ContainerEngine for Docker {
     }
     async fn has_image(&self, image: &str) -> Result<bool, String> {
         Docker::has_image(self, image).await
+    }
+    async fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        Docker::image_id(self, image).await
     }
     async fn pull(&self, image: &str, auth: Option<&Value>) -> Result<(), String> {
         Docker::pull(self, image, auth).await

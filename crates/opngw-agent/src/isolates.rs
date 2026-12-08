@@ -94,6 +94,20 @@ pub struct Settings {
     pub host_idle: Duration,
     /// Where Durable Objects are kept; without it environments with Durable Objects fail.
     pub objects: Option<Objects>,
+    /// Prepared host directories, one per spec (opngw ADR-0086 addendum 2026-12-08): mounted
+    /// read-only as the host's configuration directory instead of copying an archive into each
+    /// new container. Without it the archive is copied as before.
+    pub specs: Option<Specs>,
+}
+
+/// The volume that holds the runner's state directory, and the directory of prepared host
+/// directories in it: `<subpath>/<spec>/` is mounted into a host as `/etc/opngw-workerd`. On the
+/// volume of the bundles, so a prepared directory hard-links their files (no copy).
+#[derive(Debug, Clone)]
+pub struct Specs {
+    pub volume: String,
+    /// Relative to the volume's root and to the runner's state directory.
+    pub subpath: String,
 }
 
 /// The `objects` volume (opngw ADR-0091): `<tenant>/<application>/<environment>/` per object
@@ -103,6 +117,16 @@ pub struct Objects {
     pub volume: String,
     /// The volume in the runner's file system.
     pub local: PathBuf,
+}
+
+/// Marks a prepared host directory as complete.
+const PREPARED: &str = ".prepared";
+
+/// Sets the permission bits (`0o644` files, `0o755` directories): workerd runs as nobody.
+fn readable(path: &std::path::Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// User and group of workerd in a host container.
@@ -517,25 +541,23 @@ impl Hosts {
                     }
                 },
                 Some(g) if g.state != "running" => {
-                    // A generation that served before and stopped (a crash) is replaced; one
-                    // that never answered stays as the failure's evidence until the spec changes.
-                    if self.health.get(&g.id).is_some_and(|h| h.served) {
-                        self.health.remove(&g.id);
-                        let _ = self.docker.remove(&g.id).await;
-                    } else {
-                        let message = self.exit_message(&g.id).await;
-                        for workload in &g.members {
-                            failed.entry(workload.clone()).or_insert(message.clone());
-                        }
-                    }
+                    self.stopped(name, g, &mut failed, &mut errors).await;
                 }
                 Some(g) if self.stalled(&g.id) => {
-                    tracing::warn!(group = name, "isolate host stopped answering; replacing it");
+                    // Killed, not removed: the next pass starts it again in place (seconds)
+                    // like any serving host that stopped.
+                    tracing::warn!(
+                        event = "isolate_host_stalled",
+                        group = name,
+                        "isolate host stopped answering; restarting it"
+                    );
                     errors.push(format!(
-                        "isolate host {name} stopped answering and was replaced"
+                        "isolate host {name} stopped answering and was restarted"
                     ));
-                    self.health.remove(&g.id);
-                    let _ = self.docker.kill_remove(&g.id).await;
+                    if self.docker.signal(&g.id, 9).await.is_err() {
+                        self.health.remove(&g.id);
+                        let _ = self.docker.kill_remove(&g.id).await;
+                    }
                 }
                 Some(_) => {}
             }
@@ -552,6 +574,7 @@ impl Hosts {
                 }
             }
         }
+        self.prune_prepared(&generations, &current);
         let report = self.report(desired, &generations, &current, &failed);
         let present: BTreeSet<&str> = generations.iter().map(|g| g.id.as_str()).collect();
         self.health.retain(|id, _| present.contains(id.as_str()));
@@ -1310,6 +1333,18 @@ impl Hosts {
         );
         // The shared view of the internal resolver (opngw ADR-0118 addendum 2026-12-06).
         crate::internal_dns::configure_shared(&mut config);
+        if let Some(specs) = &self.settings.specs
+            && let Some(mounts) = config["HostConfig"]["Mounts"].as_array_mut()
+        {
+            // The prepared directory of this spec, read-only, as the configuration directory.
+            mounts.push(json!({
+                "Type": "volume",
+                "Source": specs.volume,
+                "Target": workerd::CONFIG_DIR,
+                "ReadOnly": true,
+                "VolumeOptions": { "Subpath": format!("{}/{}", specs.subpath, plan.spec) },
+            }));
+        }
         let build = HostBuild {
             docker: self.docker.clone(),
             image,
@@ -1317,6 +1352,11 @@ impl Hosts {
             config,
             archive: plan.archive.clone(),
             path: self.state_dir.join(format!(".isolates-{}.tar", plan.spec)),
+            prepared: self
+                .settings
+                .specs
+                .as_ref()
+                .map(|specs| self.state_dir.join(&specs.subpath).join(&plan.spec)),
             group: group.to_owned(),
             spec: plan.spec.clone(),
             isolates: plan.serves.len(),
@@ -1396,6 +1436,131 @@ impl Hosts {
             "Durable Objects restored"
         );
         Ok(files)
+    }
+
+    /// A generation that stopped: one that served before (a crash, e.g. out of memory) is
+    /// started again as it is, else replaced; one that never answered stays as the failure's
+    /// evidence until the spec changes.
+    async fn stopped(
+        &mut self,
+        group: &str,
+        g: &Generation,
+        failed: &mut BTreeMap<String, String>,
+        errors: &mut Vec<String>,
+    ) {
+        if self.health.get(&g.id).is_some_and(|h| h.served) {
+            if !self.restart(group, g, errors).await {
+                self.health.remove(&g.id);
+                let _ = self.docker.remove(&g.id).await;
+            }
+        } else {
+            let message = self.exit_message(&g.id).await;
+            for workload in &g.members {
+                failed.entry(workload.clone()).or_insert(message.clone());
+            }
+        }
+    }
+
+    /// Removes prepared host directories no generation, current spec or creation uses.
+    fn prune_prepared(&self, generations: &[Generation], current: &BTreeMap<String, String>) {
+        let Some(specs) = &self.settings.specs else {
+            return;
+        };
+        let dir = self.state_dir.join(&specs.subpath);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let used: BTreeSet<&str> = generations
+            .iter()
+            .map(|g| g.spec.as_str())
+            .chain(current.values().map(String::as_str))
+            .chain(self.creating.values().map(|c| c.spec.as_str()))
+            .collect();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && !used.contains(name.as_str()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    /// Starts a generation that served and stopped again as it is (opngw ADR-0086 addendum
+    /// 2026-12-08): its spec is the current one, which hashes the archive, the memory and the
+    /// image reference, and its image is still the one the reference names locally, so nothing
+    /// is packed or copied again and it answers within seconds instead of a rebuild's minute.
+    /// An out-of-memory kill is never silent: `isolate_host_oom` (warning) names the group, the
+    /// limit and the isolates, and the runner's report names it. `false`: replace it instead (another
+    /// image, or the start failed).
+    async fn restart(&mut self, group: &str, g: &Generation, errors: &mut Vec<String>) -> bool {
+        let info = match self.docker.inspect(&g.id).await {
+            Ok(info) => info,
+            Err(error) => {
+                tracing::warn!(group, %error, "stopped isolate host not inspected; replacing it");
+                return false;
+            }
+        };
+        let oom = info["State"]["OOMKilled"].as_bool().unwrap_or(false);
+        let exit_code = info["State"]["ExitCode"].as_i64();
+        let limit_mib = info["HostConfig"]["Memory"].as_u64().map(|b| b >> 20);
+        // In the runner's report too (its error), so the control plane shows it.
+        errors.push(if oom {
+            format!(
+                "isolate host {group} ran out of memory ({} MiB) and was started again",
+                limit_mib.unwrap_or_default()
+            )
+        } else {
+            format!("isolate host {group} stopped (exit code {exit_code:?}) and was started again")
+        });
+        if oom {
+            tracing::warn!(
+                event = "isolate_host_oom",
+                group,
+                spec = %g.spec,
+                limit_mib,
+                isolates = ?g.members,
+                "isolate host ran out of memory and was killed"
+            );
+        } else {
+            tracing::warn!(
+                event = "isolate_host_crashed",
+                group,
+                spec = %g.spec,
+                exit_code,
+                isolates = ?g.members,
+                "isolate host stopped"
+            );
+        }
+        let current = match &self.settings.image {
+            Some(image) => self.docker.image_id(image).await.ok().flatten(),
+            None => None,
+        };
+        if current.is_none() || info["Image"].as_str() != current.as_deref() {
+            tracing::info!(
+                group,
+                "the stopped isolate host's image changed; replacing it"
+            );
+            return false;
+        }
+        let started = Instant::now();
+        match self.docker.start(&g.id).await {
+            Ok(()) => {
+                // It has to answer again before it counts as ready.
+                self.health.remove(&g.id);
+                tracing::info!(
+                    event = "isolate_host_restarted",
+                    group,
+                    spec = %g.spec,
+                    oom,
+                    start_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "isolate host started again in place"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(group, %error, "isolate host not started again; replacing it");
+                false
+            }
+        }
     }
 
     async fn exit_message(&self, id: &str) -> String {
@@ -1527,6 +1692,8 @@ struct HostBuild {
     archive: Archive,
     /// Where the archive is written before it is copied into the container.
     path: PathBuf,
+    /// The prepared directory the host mounts instead (`None`: copy the archive).
+    prepared: Option<PathBuf>,
     group: String,
     spec: String,
     isolates: usize,
@@ -1541,6 +1708,7 @@ impl HostBuild {
             config,
             archive,
             path,
+            prepared,
             group,
             spec,
             isolates,
@@ -1548,6 +1716,19 @@ impl HostBuild {
         if !docker.has_image(&image).await? {
             tracing::info!(image, "pulling workerd");
             docker.pull(&image, None).await?;
+        }
+        if let Some(dir) = prepared {
+            // Once per spec: a rebuild of the same spec (after a crash or a stall) finds it.
+            tokio::task::spawn_blocking(move || archive.prepare(&dir))
+                .await
+                .map_err(|e| e.to_string())??;
+            let id = docker.create_config(&name, &config).await?;
+            if let Err(error) = docker.start(&id).await {
+                let _ = docker.remove(&id).await;
+                return Err(error);
+            }
+            tracing::info!(group, spec, isolates, "isolate host started");
+            return Ok(());
         }
         let id = docker.create_config(&name, &config).await?;
         let written = {
@@ -1872,6 +2053,60 @@ impl Archive {
             writer.file(&format!("opngw-workerd/{path}"), source)?;
         }
         writer.finish()
+    }
+
+    /// Lays the archive out as a directory at `dir` (the host's configuration directory),
+    /// unless a complete one is there: files hard-linked from their sources (copied where that
+    /// fails), readable by workerd. Built beside it and renamed into place, so a host never
+    /// mounts half a directory.
+    fn prepare(&self, dir: &std::path::Path) -> Result<(), String> {
+        if dir.join(PREPARED).is_file() {
+            return Ok(());
+        }
+        let parent = dir.parent().ok_or("no parent directory")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let name = dir
+            .file_name()
+            .ok_or("no directory name")?
+            .to_string_lossy();
+        let building = parent.join(format!(".{name}.building"));
+        let _ = std::fs::remove_dir_all(&building);
+        let result = (|| {
+            let write = |path: &str, bytes: &[u8]| -> Result<(), String> {
+                let target = building.join(path);
+                std::fs::write(&target, bytes).map_err(|e| format!("{path}: {e}"))?;
+                readable(&target, 0o644)
+            };
+            std::fs::create_dir_all(&building).map_err(|e| e.to_string())?;
+            readable(&building, 0o755)?;
+            write("config.capnp", self.config.as_bytes())?;
+            if self.bindings {
+                write(workerd::BINDINGS_FILE, workerd::BINDINGS_JS.as_bytes())?;
+                write(workerd::CLOUDFLARE_FILE, workerd::CLOUDFLARE_JS.as_bytes())?;
+            }
+            for (path, source) in &self.files {
+                let target = building.join(path);
+                if let Some(up) = target.parent() {
+                    std::fs::create_dir_all(up).map_err(|e| e.to_string())?;
+                    let mut at = up;
+                    while at != building.as_path() {
+                        readable(at, 0o755)?;
+                        at = at.parent().ok_or("outside the directory")?;
+                    }
+                }
+                if std::fs::hard_link(source, &target).is_err() {
+                    std::fs::copy(source, &target).map_err(|e| format!("{path}: {e}"))?;
+                }
+                readable(&target, 0o644)?;
+            }
+            std::fs::write(building.join(PREPARED), b"").map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::rename(&building, dir).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&building);
+        }
+        result
     }
 
     /// What the archive's bytes follow from: the configuration, the shims and which file goes

@@ -267,6 +267,27 @@ impl Docker {
         }
     }
 
+    /// The local image's id (`sha256:…`), `None` when it is not present.
+    pub async fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        let (status, bytes) = self
+            .call(
+                Method::GET,
+                &format!("/images/{}/json", encode(image)),
+                None,
+                &[],
+                CALL,
+            )
+            .await?;
+        match status {
+            s if s.is_success() => {
+                let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                Ok(value["Id"].as_str().map(str::to_owned))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            s => Err(engine_error(s, &bytes)),
+        }
+    }
+
     /// Pulls an image by digest; `auth` is the registry login, if any.
     pub async fn pull(&self, image: &str, auth: Option<&Value>) -> Result<(), String> {
         let headers: Vec<(&str, String)> = auth

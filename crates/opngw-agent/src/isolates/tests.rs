@@ -323,6 +323,7 @@ async fn hosts_run_generations_on_docker() {
             sockets: None,
             host_idle: Duration::from_secs(3),
             objects: None,
+            specs: None,
         },
         docker.clone(),
         publish,
@@ -598,6 +599,7 @@ fn hosts(host_idle: Duration) -> Hosts {
             sockets: None,
             host_idle,
             objects: None,
+            specs: None,
         },
         crate::engine::docker(std::path::Path::new("/nonexistent/docker.sock")),
         "10.0.0.5".into(),
@@ -852,11 +854,22 @@ struct FakeDocker {
     containers: std::sync::Mutex<Vec<FakeContainer>>,
     slow: std::sync::Mutex<Duration>,
     next: std::sync::atomic::AtomicUsize,
+    /// The id of the workerd image (`None`: the engine cannot tell).
+    image_id: std::sync::Mutex<Option<String>>,
+    /// Starting a container that ran before fails.
+    fail_restart: std::sync::atomic::AtomicBool,
+    creates: std::sync::atomic::AtomicUsize,
+    archives: std::sync::atomic::AtomicUsize,
 }
 
 struct FakeContainer {
     id: String,
     labels: Value,
+    /// The image id it was created from.
+    image: String,
+    mounts: Value,
+    oom: bool,
+    started: bool,
     state: String,
     /// Container port → host port.
     ports: Vec<(u16, u16)>,
@@ -864,6 +877,27 @@ struct FakeContainer {
 }
 
 impl FakeDocker {
+    /// Stops a container as the kernel would for its memory limit (`oom`) or a kill.
+    fn stop(&self, id: &str, oom: bool) {
+        for c in self
+            .containers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|c| c.id == id)
+        {
+            c.state = "exited".into();
+            c.oom = oom;
+            for listener in c.listeners.drain(..) {
+                listener.abort();
+            }
+        }
+    }
+
+    fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Serves the API on a Unix socket in `dir`; returns the client.
     fn serve(self: &Arc<Self>, dir: &std::path::Path) -> Engine {
         let socket = dir.join("docker.sock");
@@ -915,7 +949,27 @@ impl FakeDocker {
                     .collect();
                 ok(Value::Array(listed).to_string())
             }
-            (&Method::GET, ["networks", _] | ["images", .., "json"]) => ok("{}".into()),
+            (&Method::GET, ["images", .., "json"]) => ok(match &*self.image_id.lock().unwrap() {
+                Some(id) => json!({ "Id": id }).to_string(),
+                None => "{}".into(),
+            }),
+            (&Method::GET, ["networks", _]) => ok("{}".into()),
+            (&Method::GET, ["containers", id, "json"]) => {
+                let containers = self.containers.lock().unwrap();
+                let Some(c) = containers.iter().find(|c| c.id == *id) else {
+                    return (StatusCode::NOT_FOUND, "{}".into());
+                };
+                ok(json!({
+                    "Image": c.image,
+                    "State": { "OOMKilled": c.oom, "ExitCode": if c.oom { 137 } else { 0 } },
+                    "HostConfig": { "Memory": 384 << 20 },
+                })
+                .to_string())
+            }
+            (&Method::POST, ["containers", id, "kill"]) => {
+                self.stop(id, false);
+                (StatusCode::NO_CONTENT, String::new())
+            }
             (&Method::POST, ["containers", "create"]) => {
                 let config: Value = serde_json::from_slice(body).unwrap();
                 let ports = config["ExposedPorts"]
@@ -936,9 +990,16 @@ impl FakeDocker {
                     "c{}",
                     self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
+                self.creates
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let image = self.image_id.lock().unwrap().clone().unwrap_or_default();
                 self.containers.lock().unwrap().push(FakeContainer {
                     id: id.clone(),
                     labels: config["Labels"].clone(),
+                    image,
+                    mounts: config["HostConfig"]["Mounts"].clone(),
+                    oom: false,
+                    started: false,
                     state: "created".into(),
                     ports,
                     listeners: Vec::new(),
@@ -946,6 +1007,8 @@ impl FakeDocker {
                 (StatusCode::CREATED, json!({ "Id": id }).to_string())
             }
             (&Method::PUT, ["containers", _, "archive"]) => {
+                self.archives
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let slow = *self.slow.lock().unwrap();
                 tokio::time::sleep(slow).await;
                 ok(String::new())
@@ -958,6 +1021,14 @@ impl FakeDocker {
                         r#"{"message":"no such container"}"#.into(),
                     );
                 };
+                if c.started && self.fail_restart.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        r#"{"message":"cannot start"}"#.into(),
+                    );
+                }
+                c.started = true;
+                c.oom = false;
                 c.state = "running".into();
                 for (_, public) in &c.ports {
                     let listener = std::net::TcpListener::bind(("127.0.0.1", *public)).unwrap();
@@ -1030,6 +1101,7 @@ async fn a_slow_host_creation_blocks_neither_probes_nor_reports() {
             sockets: None,
             host_idle: Duration::from_secs(3600),
             objects: None,
+            specs: None,
         },
         docker,
         "127.0.0.1".into(),
@@ -1238,4 +1310,210 @@ async fn a_failed_generation_leaves_the_previous_version_serving() {
 #[test]
 fn bundle_containers_keep_their_docker_configuration() {
     crate::engine::assert_parity(&bundle_config("registry/app@sha256:abc"));
+}
+
+/// One isolate on a [`FakeDocker`] in a fresh state directory, with or without prepared host
+/// directories (opngw ADR-0086 addendum 2026-12-08).
+fn restart_setup(name: &str, specs: bool) -> (PathBuf, Arc<FakeDocker>, Hosts, Vec<Desired>) {
+    let dir = std::env::temp_dir().join(format!("opngw-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let digest = "cd".repeat(32);
+    let bundle = dir.join("bundles").join(&digest);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::create_dir_all(dir.join("bundles").join(format!("{digest}.opngw"))).unwrap();
+    std::fs::write(
+        bundle.join("index.js"),
+        "export default { fetch() { return new Response('hi'); } };",
+    )
+    .unwrap();
+    let fake = Arc::new(FakeDocker::default());
+    *fake.image_id.lock().unwrap() = Some("sha256:workerd-1".into());
+    let docker = fake.serve(&dir);
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+    let hosts = Hosts::new(
+        Settings {
+            image: Some("opngw-workerd@sha256:x".into()),
+            sharing: Sharing::Tenant,
+            sockets: None,
+            host_idle: Duration::from_secs(3600),
+            objects: None,
+            specs: specs.then(|| Specs {
+                volume: "opngw_runner-data".into(),
+                subpath: "isolate-specs".into(),
+            }),
+        },
+        docker,
+        "127.0.0.1".into(),
+        dir.clone(),
+        BTreeMap::new(),
+        RunnerClient::new(channel),
+        Arc::new(RwLock::new(String::new())),
+    );
+    let desired = vec![Desired {
+        workload: Workload {
+            id: "t1-a".into(),
+            tenant: "t1".into(),
+            application: "t1-a".into(),
+            environment: "production".into(),
+            component: "worker".into(),
+            image: format!("localhost/site@sha256:{digest}"),
+            publish: true,
+            replicas: 1,
+            network: "t1-a-net".into(),
+            ..Workload::default()
+        },
+        isolate: Isolate {
+            main: "index.js".into(),
+            compatibility_date: "2026-11-01".into(),
+            compatibility_flags: Vec::new(),
+            asleep: false,
+        },
+    }];
+    (dir, fake, hosts, desired)
+}
+
+/// Reconciles until the isolate is healthy; returns its report entry and every error reported.
+async fn until_healthy(
+    hosts: &mut Hosts,
+    desired: &[Desired],
+    within: Duration,
+) -> (Container, Vec<String>) {
+    let started = Instant::now();
+    let mut reported = Vec::new();
+    loop {
+        let (report, errors) = hosts.reconcile(desired).await;
+        reported.extend(errors.iter().cloned());
+        if report.len() == 1 && report[0].state == "healthy" {
+            return (report[0].clone(), reported);
+        }
+        assert!(started.elapsed() < within, "{report:?} {errors:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The ids of the fake's containers.
+fn container_ids(fake: &FakeDocker) -> Vec<String> {
+    fake.containers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// opngw ADR-0086 addendum 2026-12-08 (TST: a host killed for its memory was rebuilt, 78 s of
+/// archive copying): a serving host killed for its memory starts again in place, the same
+/// container with nothing copied again, answers within seconds, and the kill is never silent: the
+/// runner's report names it (and `isolate_host_oom` is logged as a warning).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
+    let (dir, fake, mut hosts, desired) = restart_setup("oom-restart", false);
+    until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+    let id = container_ids(&fake)[0].clone();
+    assert_eq!(FakeDocker::count(&fake.archives), 1);
+    fake.stop(&id, true);
+    let killed = Instant::now();
+    let (report, errors) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    let took = killed.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(
+        container_ids(&fake),
+        vec![id],
+        "the same container, started again"
+    );
+    assert_eq!(FakeDocker::count(&fake.creates), 1, "nothing created");
+    assert_eq!(FakeDocker::count(&fake.archives), 1, "nothing copied again");
+    assert!(
+        crate::docker::probe(&report.address, "/", Duration::from_secs(1))
+            .await
+            .is_ok()
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("ran out of memory (384 MiB) and was started again")),
+        "{errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host that cannot be started again, or whose image is not the one its reference names any
+/// more, is replaced by a new one as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_cannot_start_again_is_replaced() {
+    for case in ["start fails", "image changed"] {
+        let (dir, fake, mut hosts, desired) = restart_setup("restart-fallback", false);
+        until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+        let id = container_ids(&fake)[0].clone();
+        if case == "start fails" {
+            fake.fail_restart
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            *fake.image_id.lock().unwrap() = Some("sha256:workerd-2".into());
+        }
+        fake.stop(&id, true);
+        until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+        let ids = container_ids(&fake);
+        assert_eq!(ids.len(), 1, "{case}: {ids:?}");
+        assert_ne!(ids[0], id, "{case}: a new container");
+        assert_eq!(FakeDocker::count(&fake.creates), 2, "{case}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// With prepared host directories nothing is copied into a container: the spec's directory is
+/// built once (hard links to the bundle) and mounted read-only, so a host removed and created
+/// again (e.g. after a stall) answers within seconds; a spec nothing uses any more is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_host_directories_are_mounted_instead_of_copied() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, fake, mut hosts, desired) = restart_setup("prepared", true);
+    until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+    assert_eq!(FakeDocker::count(&fake.archives), 0, "nothing copied");
+    let (spec, mounts) = {
+        let containers = fake.containers.lock().unwrap();
+        let c = &containers[0];
+        (
+            c.labels[SPEC].as_str().unwrap().to_owned(),
+            c.mounts.clone(),
+        )
+    };
+    let mount = mounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["Target"] == workerd::CONFIG_DIR)
+        .expect("the configuration directory is mounted");
+    assert_eq!(mount["Source"], "opngw_runner-data");
+    assert_eq!(mount["ReadOnly"], true);
+    assert_eq!(
+        mount["VolumeOptions"]["Subpath"],
+        format!("isolate-specs/{spec}")
+    );
+    let prepared = dir.join("isolate-specs").join(&spec);
+    assert!(prepared.join("config.capnp").is_file());
+    assert!(prepared.join(PREPARED).is_file());
+    let source =
+        std::fs::metadata(dir.join("bundles").join("cd".repeat(32)).join("index.js")).unwrap();
+    let linked = std::fs::metadata(prepared.join("w/t1-a/index.js")).unwrap();
+    assert_eq!(linked.ino(), source.ino(), "hard-linked, not copied");
+    assert_eq!(linked.mode() & 0o777, 0o644);
+    // Removed (as after a stall that could not be restarted): created again from the directory.
+    let id = container_ids(&fake)[0].clone();
+    fake.containers.lock().unwrap().retain(|c| c.id != id);
+    let removed = Instant::now();
+    until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    assert!(removed.elapsed() < Duration::from_secs(10));
+    assert_eq!(FakeDocker::count(&fake.archives), 0);
+    // Taken away: the spec's directory goes once no generation uses it.
+    let started = Instant::now();
+    while prepared.exists() {
+        let _ = hosts.reconcile(&[]).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "unused spec kept"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

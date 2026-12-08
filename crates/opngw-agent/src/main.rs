@@ -268,6 +268,12 @@ struct RunArgs {
     /// which only its object host mounts. Without it such environments fail.
     #[arg(long, env = "OPNGW_OBJECTS_VOLUME")]
     objects_volume: Option<String>,
+    /// Docker volume mounted at `--state-dir` (opngw ADR-0086 addendum 2026-12-08): isolate hosts
+    /// mount their prepared directory `isolate-specs/<spec>` from it read-only, so a host of the
+    /// same spec starts again within seconds instead of copying its archive. Without it the
+    /// archive is copied into every new host.
+    #[arg(long, env = "OPNGW_STATE_VOLUME")]
+    state_volume: Option<String>,
     /// Where the runner mounts `--objects-volume`.
     #[arg(
         long,
@@ -835,6 +841,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         bindings_dir,
         bindings_volume,
         objects_volume,
+        state_volume,
         objects_dir,
         workerd_image,
         isolate_sharing,
@@ -883,6 +890,10 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
             objects: given(objects_volume).map(|volume| isolates::Objects {
                 volume,
                 local: objects_dir,
+            }),
+            specs: given(state_volume).map(|volume| isolates::Specs {
+                volume,
+                subpath: "isolate-specs".into(),
             }),
             sockets: given(bindings_volume).map(|volume| isolates::Sockets {
                 volume,
