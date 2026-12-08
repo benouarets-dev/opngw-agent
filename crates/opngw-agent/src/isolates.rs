@@ -1562,12 +1562,37 @@ impl Hosts {
                 return (false, false);
             }
         };
-        let oom = info["State"]["OOMKilled"].as_bool().unwrap_or(false) && !stalled;
+        let killed = info["State"]["OOMKilled"].as_bool().unwrap_or(false) && !stalled;
+        // workerd aborts the whole host when an isolate reaches its V8 heap limit: out of memory
+        // too, not a crash (opngw ADR-0086 addendum 2026-12-08).
+        // Only this run's output: a host started again keeps that of its earlier runs.
+        let rfc3339 = |t: &str| {
+            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+        };
+        let started_at = info["State"]["StartedAt"].as_str().and_then(rfc3339);
+        let heap = !killed
+            && !stalled
+            && self.docker.logs(&g.id, 40).await.is_ok_and(|lines| {
+                let run: Vec<_> = lines
+                    .into_iter()
+                    .filter(|l| match (started_at, rfc3339(&l.time)) {
+                        (Some(start), Some(at)) => at >= start,
+                        _ => true,
+                    })
+                    .collect();
+                v8_heap_exhausted(&run)
+            });
+        let oom = killed || heap;
         let exit_code = info["State"]["ExitCode"].as_i64();
         let limit_mib = info["HostConfig"]["Memory"].as_u64().map(|b| b >> 20);
         // In the runner's report too (its error), so the control plane shows it.
         if !stalled {
-            errors.push(if oom {
+            errors.push(if heap {
+                format!(
+                    "isolate host {group} ran out of memory (an isolate reached its V8 heap \
+                     limit) and was started again"
+                )
+            } else if oom {
                 format!(
                     "isolate host {group} ran out of memory ({} MiB) and was started again",
                     limit_mib.unwrap_or_default()
@@ -1583,6 +1608,7 @@ impl Hosts {
                 event = "isolate_host_oom",
                 group,
                 spec = %g.spec,
+                cause = if heap { "v8_heap" } else { "memory_limit" },
                 limit_mib,
                 isolates = ?g.members,
                 "isolate host ran out of memory and was killed"
@@ -2274,6 +2300,16 @@ impl Attempts {
     fn end(&self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Whether workerd's last output says an isolate reached its V8 heap limit (it then aborts the
+/// whole process: `V8 fatal error; location = Reached heap limit` or `Ineffective mark-compacts
+/// near heap limit`, `JavaScript heap out of memory`).
+fn v8_heap_exhausted(lines: &[crate::docker::LogEntry]) -> bool {
+    lines.iter().any(|l| {
+        l.text.contains("V8 fatal error")
+            && (l.text.contains("heap out of memory") || l.text.contains("heap limit"))
+    })
 }
 
 #[cfg(test)]

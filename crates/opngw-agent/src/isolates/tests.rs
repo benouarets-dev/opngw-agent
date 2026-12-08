@@ -880,6 +880,8 @@ struct FakeContainer {
     network: String,
     network_id: Option<usize>,
     oom: bool,
+    /// Stopped by workerd itself: an isolate reached its V8 heap limit (its last output says so).
+    heap: bool,
     started: bool,
     state: String,
     /// Container port → host port.
@@ -889,6 +891,20 @@ struct FakeContainer {
 
 impl FakeDocker {
     /// Stops a container as the kernel would for its memory limit (`oom`) or a kill.
+    /// workerd aborts: an isolate reached its V8 heap limit (exit code 1, not killed).
+    fn heap_abort(&self, id: &str) {
+        self.stop(id, false);
+        for c in self
+            .containers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|c| c.id == id)
+        {
+            c.heap = true;
+        }
+    }
+
     fn stop(&self, id: &str, oom: bool) {
         for c in self
             .containers
@@ -899,6 +915,7 @@ impl FakeDocker {
         {
             c.state = "exited".into();
             c.oom = oom;
+            c.heap = false;
             for listener in c.listeners.drain(..) {
                 listener.abort();
             }
@@ -1024,6 +1041,24 @@ impl FakeDocker {
                 })
                 .to_string())
             }
+            (&Method::GET, ["containers", id, "logs"]) => {
+                let containers = self.containers.lock().unwrap();
+                let heap = containers.iter().any(|c| c.id == *id && c.heap);
+                // Docker's multiplexed stream: stderr frames (short lines: the body is a String).
+                let frame = |line: &str| {
+                    let len = u8::try_from(line.len()).unwrap();
+                    assert!(len < 0x80);
+                    format!("\u{2}\0\0\0\0\0\0{}{line}", char::from(len))
+                };
+                let mut out = frame("2026-12-08T07:38:17Z [1:0x1] Mark-Compact 30.9 -> 30.9 MB\n");
+                if heap {
+                    out += &frame(
+                        "2026-12-08T07:38:17Z {\"level\":\"fatal\",\"message\":\"V8 fatal error; \
+                         location = Reached heap limit\"}\n",
+                    );
+                }
+                ok(out)
+            }
             (&Method::POST, ["containers", id, "kill"]) => {
                 self.stop(id, false);
                 (StatusCode::NO_CONTENT, String::new())
@@ -1068,6 +1103,7 @@ impl FakeDocker {
                         .as_ref()
                         .and_then(|n| n.get(&network).copied()),
                     oom: false,
+                    heap: false,
                     started: false,
                     state: "created".into(),
                     ports,
@@ -1535,6 +1571,65 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
         ("memory", 2)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// workerd aborts the whole host when an isolate reaches its V8 heap limit (exit code 1, not
+/// killed; TST 2026-12-08): reported as out of memory, never as a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_aborted_at_the_v8_heap_limit_counts_as_out_of_memory() {
+    let (dir, fake, mut hosts, desired) = restart_setup("heap-abort", false);
+    until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
+    let id = container_ids(&fake)[0].clone();
+    fake.heap_abort(&id);
+    let (_, mut errors) = hosts.reconcile(&desired).await;
+    let (report, later) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    errors.extend(later);
+    assert_eq!(
+        container_ids(&fake),
+        vec![id.clone()],
+        "started again in place"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("ran out of memory (an isolate reached its V8 heap limit)")),
+        "{errors:?}"
+    );
+    assert_eq!(
+        (report.restart_reason.as_str(), report.restarts),
+        ("memory", 1)
+    );
+    // A plain crash stays a crash.
+    fake.stop(&id, false);
+    let (report, _) = until_healthy(&mut hosts, &desired, Duration::from_secs(10)).await;
+    assert_eq!(
+        (report.restart_reason.as_str(), report.restarts),
+        ("crashed", 2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v8_heap_aborts_are_recognized_in_workerd_output() {
+    let line = |text: &str| crate::docker::LogEntry {
+        stream: "stderr",
+        time: String::new(),
+        text: text.into(),
+    };
+    // The lines of the host that TST's copy aborted with (2026-12-08).
+    for text in [
+        r#"{"timestamp":"1796715495753","level":"fatal","source":"workerd/jsg/setup.c++:43","message":"V8 fatal error; location = Reached heap limit; message = : allocation failed: JavaScript heap out of memory"}"#,
+        r#"{"timestamp":"1796716170720","level":"fatal","source":"workerd/jsg/setup.c++:43","message":"V8 fatal error; location = Ineffective mark-compacts near heap limit; message = : allocation failed: JavaScript heap out of memory"}"#,
+    ] {
+        assert!(super::v8_heap_exhausted(&[
+            line("*** Received signal #6: Aborted"),
+            line(text)
+        ]));
+    }
+    assert!(!super::v8_heap_exhausted(&[
+        line("[1:0x1] Mark-Compact 63.0 (64.3) -> 62.1 (64.6) MB, allocation failure"),
+        line("*** Received signal #6: Aborted"),
+    ]));
 }
 
 /// Both passes of a runner, one after the other (TST on 2026-12-08): while a host is stopped
