@@ -63,11 +63,39 @@ COPY NOTICE.workerd /usr/share/doc/workerd/NOTICE
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/workerd"]
 
+# git for build contexts on a Git server with its own CA (opngw [hosting] repository_ca_file):
+# the runner fetches those itself. A fixed version from a fixed Debian snapshot (the package
+# signatures are checked; bump version and snapshot together), copied with the libraries the
+# runtime image lacks.
+FROM debian:bookworm-slim AS git
+ARG DEBIAN_SNAPSHOT=20261201T000000Z
+ARG GIT_VERSION=1:2.39.5-0+deb12u3
+RUN rm -f /etc/apt/sources.list.d/* \
+    && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+       "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" >/etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends "git=$GIT_VERSION" \
+    && rm -rf /var/lib/apt/lists/*
+# The runtime image has the C library and libgcc; everything else git and its HTTPS helper link
+# against comes along.
+RUN set -eu; mkdir -p /out/usr/local/bin /out/usr/lib/git-core /out/usr/share/git-core; \
+    cp /usr/bin/git /out/usr/local/bin/git; \
+    cp /usr/lib/git-core/git-remote-https /out/usr/lib/git-core/; \
+    ln -s git-remote-https /out/usr/lib/git-core/git-remote-http; \
+    cp -r /usr/share/git-core/templates /out/usr/share/git-core/; \
+    for lib in $(ldd /usr/bin/git /usr/lib/git-core/git-remote-https | awk '/=> \//{print $3}' | sort -u); do \
+      case "$(basename "$lib")" in \
+        libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*|libgcc_s.so.*) ;; \
+        *) mkdir -p "/out$(dirname "$lib")"; cp -L "$lib" "/out$lib" ;; \
+      esac; \
+    done
+
 FROM ${RUNTIME_IMAGE}
 LABEL org.opencontainers.image.source="https://github.com/benouarets-dev/opngw-agent" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /out/opngw-agent /usr/local/bin/opngw-agent
 COPY --from=buildkit /usr/bin/buildctl /usr/local/bin/buildctl
+COPY --from=git /out/ /
 COPY --from=build --chown=65532:65532 /dirs/ /
 USER nonroot
 WORKDIR /var/lib/opngw-agent

@@ -23,6 +23,7 @@ mod disk;
 mod dns_server;
 mod docker;
 mod engine;
+mod git_fetch;
 mod identity;
 mod internal_dns;
 mod invocations;
@@ -258,6 +259,10 @@ struct RunArgs {
         default_value = "/usr/local/bin/buildctl"
     )]
     buildctl: PathBuf,
+    /// `git` binary, for build contexts on a Git server with its own CA (opngw
+    /// `[hosting] repository_ca_file`).
+    #[arg(long, env = "OPNGW_GIT", default_value = "/usr/local/bin/git")]
+    git: PathBuf,
     /// Container of the shared bindings proxy on this host (opngw ADR-0083); without it the
     /// runner takes no bindings.
     #[arg(long, env = "OPNGW_BINDINGS_CONTAINER")]
@@ -847,6 +852,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         buildkit_addr,
         buildkit_certs,
         buildctl,
+        git,
         bindings_container,
         bindings_dir,
         bindings_volume,
@@ -881,6 +887,7 @@ async fn run_command(options: RunArgs) -> Result<(), String> {
         address,
         certs: buildkit_certs,
         docker_config: state_dir.join("docker"),
+        git,
     });
     run::run(run::Options {
         endpoint,

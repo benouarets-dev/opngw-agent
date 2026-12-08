@@ -795,6 +795,7 @@ async fn build_one(
         args: job.args.into_iter().collect(),
         image: job.image,
         git_token: Some(job.git_token).filter(|t| !t.is_empty()),
+        git_ca: job.git_ca,
     };
     let (sink, live) = live.unzip();
     let outcome = builder.build(&spec, work, sink).await;
