@@ -150,6 +150,7 @@ fn both_engines_give_a_gvisor_workload_the_same_pids_limit() {
         ..crate::sandbox::Status::default()
     };
     crate::sandbox::apply(&mut config, Some(crate::sandbox::RUNSC), &verified).unwrap();
+    crate::engine::assert_parity(&config);
     let cpus = std::thread::available_parallelism().unwrap().get();
     let expected = crate::sandbox::gvisor_pids_limit(64, cpus);
     assert_eq!(config["HostConfig"]["PidsLimit"], expected);
@@ -165,6 +166,26 @@ fn both_engines_give_a_gvisor_workload_the_same_pids_limit() {
         oci["process"]["rlimits"],
         json!([{ "type": "RLIMIT_NPROC", "soft": 64, "hard": 64 }])
     );
+}
+
+#[test]
+fn a_runc_workload_gets_its_cgroup_limit_and_no_process_rlimit() {
+    // RLIMIT_NPROC counts per real user over the whole host: under runc, containers of one uid
+    // would share it. Only gVisor gets it; runc gets the cgroup's limit alone, on both engines.
+    for class in [None, Some("runc")] {
+        let mut config = json!({
+            "Image": "i", "Cmd": ["x"], "User": "65534:65534", "Labels": {},
+            "HostConfig": { "NetworkMode": "none", "PidsLimit": 64 }
+        });
+        crate::sandbox::apply(&mut config, class, &crate::sandbox::Status::default()).unwrap();
+        assert_eq!(config["HostConfig"]["PidsLimit"], 64, "{class:?}");
+        assert!(config["HostConfig"].get("Ulimits").is_none(), "{class:?}");
+        assert!(config["HostConfig"].get("Runtime").is_none(), "{class:?}");
+        crate::engine::assert_parity(&config);
+        let oci = oci_spec(&spec_of(&config), &ImageConfig::default(), &prepared()).unwrap();
+        assert_eq!(oci["linux"]["resources"]["pids"]["limit"], 64);
+        assert_eq!(oci["process"]["rlimits"], json!([]), "{class:?}");
+    }
 }
 
 #[test]

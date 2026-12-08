@@ -257,6 +257,17 @@ pub fn assert_parity(config: &Value) {
             .any(|c| c == "CAP_SYS_RESOURCE" || c == "CAP_SYS_ADMIN"),
         "{caps:?}"
     );
+    // RLIMIT_NPROC counts per real user over the whole host under runc: containers that share a
+    // uid (65534) would share one count, and one at its limit would stop the others' forks. Only
+    // gVisor's kernel counts it inside the sandbox; under runc the cgroup's pids.max alone
+    // limits a container.
+    if host.ulimits.iter().flatten().any(|u| u.name == "nproc") {
+        assert_eq!(
+            host.runtime.as_deref(),
+            Some(crate::sandbox::RUNSC),
+            "nproc outside gVisor"
+        );
+    }
 }
 
 /// What the runner asks of the engine that runs its containers (opngw ADR-0169 addendum, B1).
@@ -613,6 +624,15 @@ impl ContainerEngine for Docker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "nproc outside gVisor")]
+    fn a_process_rlimit_under_runc_fails_the_parity_check() {
+        assert_parity(&serde_json::json!({
+            "Image": "i", "User": "65534:65534",
+            "HostConfig": { "Ulimits": [{ "Name": "nproc", "Soft": 64, "Hard": 64 }] }
+        }));
+    }
 
     #[test]
     fn a_runner_keeps_the_engine_it_was_enrolled_with() {

@@ -1843,3 +1843,83 @@ async fn jobs_and_browser_sessions_run_as_nobody() {
         engine.kill_remove(id).await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn under_runc_containers_of_one_uid_do_not_share_a_process_limit() {
+    // RLIMIT_NPROC counts per real user over the whole host: were it set under runc, two
+    // tenants' containers that both run as 65534 would share one count. Under runc only each
+    // container's cgroup (pids.max) limits it, so one at its limit leaves the other's forks be.
+    let engine = engine();
+    let image = public(&engine).await;
+    let script = |n: u32| {
+        format!(
+            "echo \"nproc: $(ulimit -u)\"; \
+             sh -c 'ok=0; i=0; while [ $i -lt {n} ]; do i=$((i+1)); last=$!; \
+             sleep 300 2>/dev/null & [ \"$!\" != \"$last\" ] && ok=$((ok+1)) && \
+             echo \"running: $ok\"; done; echo \"started: $ok\"; wait'; echo ended; exec sleep 300"
+        )
+    };
+    let limited = |n: u32, pids: i64| {
+        let mut config = json!({
+            "Image": image,
+            "Cmd": ["sh", "-c", script(n)],
+            "User": "65534:65534",
+            "Labels": { "com.opngw.e2e": "true" },
+            "HostConfig": {
+                "NetworkMode": "none",
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "ReadonlyRootfs": true,
+                "PidsLimit": pids,
+                "Memory": 128 << 20,
+                "MemorySwap": 128 << 20,
+                "Init": true,
+            },
+        });
+        // What every runc workload goes through: no runtime, no ulimit.
+        crate::sandbox::apply(&mut config, None, &crate::sandbox::Status::default()).unwrap();
+        assert!(config["HostConfig"].get("Ulimits").is_none());
+        ContainerSpec::from_docker(&config).unwrap()
+    };
+    // The first one forks far beyond its limit and stays there.
+    let full = "opngw-e2e-runc-uid-full";
+    started(&engine, full, &limited(200, 32)).await;
+    line(&engine, full, "ended")
+        .await
+        .expect("the inner shell ended at the limit");
+    let events = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{full}/pids.events"))
+        .unwrap_or_default();
+    assert_ne!(
+        events.trim(),
+        "max 0",
+        "the first container reached its limit"
+    );
+    let current = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{full}/pids.current"))
+        .unwrap_or_default();
+    // The second one, same uid, starts all of its processes meanwhile.
+    let other = "opngw-e2e-runc-uid-other";
+    started(&engine, other, &limited(40, 64)).await;
+    let count = line(&engine, other, "started: ")
+        .await
+        .expect("the second container ran");
+    let nproc = line(&engine, other, "nproc: ").await;
+    assert_eq!(
+        count,
+        "started: 40",
+        "{nproc:?}, first: {} pids, {}",
+        current.trim(),
+        events.trim()
+    );
+    assert!(
+        engine.status(full).await.unwrap().0,
+        "the first one runs on"
+    );
+    println!(
+        "runc, uid 65534: first at {} pids ({}), second {count}, {nproc:?}",
+        current.trim(),
+        events.trim()
+    );
+    engine.remove(full).await.unwrap();
+    engine.remove(other).await.unwrap();
+}
