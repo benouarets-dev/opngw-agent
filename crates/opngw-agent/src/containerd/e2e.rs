@@ -2,11 +2,13 @@
 //! Ignored: `scripts/e2e-containerd.sh` runs them in a privileged container with containerd and a
 //! TLS registry with a login, and sets `OPNGW_E2E_*`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::json;
 
 use super::*;
+use crate::docker::SubnetPool;
 
 fn env(name: &str) -> String {
     std::env::var(name)
@@ -178,7 +180,7 @@ async fn reports_its_version() {
 async fn pulls_and_resolves_a_public_image() {
     let engine = engine();
     let image = env("OPNGW_E2E_PUBLIC");
-    assert!(!engine.has_image(&image).await.unwrap());
+    // Pulled again if another test pulled it already: the pull is idempotent.
     engine.pull(&image, None).await.unwrap();
     assert!(engine.has_image(&image).await.unwrap());
     let client = engine.client().await.unwrap();
@@ -206,4 +208,194 @@ async fn pulls_from_a_registry_with_a_login() {
     let (config, chain) = images::resolve(&client, &image).await.unwrap();
     assert_eq!(config.cmd.as_deref(), Some(&["sh".to_owned()][..]));
     assert!(unpacked(&engine, &chain).await, "no snapshot {chain}");
+}
+
+/// A hardened container in an application network.
+fn networked(image: &str, network: &str, script: &str, publish: Option<&str>) -> ContainerSpec {
+    let mut config = json!({
+        "Image": image,
+        "Cmd": ["sh", "-c", script],
+        "User": "65534:65534",
+        "HostConfig": {
+            "NetworkMode": network,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"],
+            "ReadonlyRootfs": true,
+            "PidsLimit": 64,
+            "Init": true,
+            "Tmpfs": { "/tmp": "size=1m" },
+        },
+    });
+    if let Some(host_ip) = publish {
+        config["ExposedPorts"] = json!({ "8080/tcp": {} });
+        config["HostConfig"]["PortBindings"] =
+            json!({ "8080/tcp": [{ "HostIp": host_ip, "HostPort": "" }] });
+    }
+    ContainerSpec::from_docker(&config).unwrap()
+}
+
+/// Runs a container to its end; its exit code and output.
+async fn run(engine: &Containerd, id: &str, spec: &ContainerSpec) -> (i64, Vec<String>) {
+    engine.create(id, spec).await.unwrap();
+    engine.start(id).await.unwrap();
+    for _ in 0..200 {
+        if let (false, Some(code)) = engine.status(id).await.unwrap() {
+            let logs = engine.logs(id, 50).await.unwrap();
+            engine.remove(id).await.unwrap();
+            return (code, logs.into_iter().map(|e| e.text).collect());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{id} did not end");
+}
+
+fn address(attachments: &BTreeMap<String, (String, Vec<String>)>, network: &str) -> String {
+    attachments[network].0.split('/').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn networks_connect_within_an_environment_and_isolate_the_rest() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let pool = SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap();
+    engine.ensure_network("e2e-a", &pool).await.unwrap();
+    engine.ensure_network("e2e-b", &pool).await.unwrap();
+    let networks = engine.networks().await.unwrap();
+    assert!(networks.contains(&"e2e-a".to_owned()) && networks.contains(&"e2e-b".to_owned()));
+
+    // A server in network a that prints what one connection sends.
+    let server = networked(&image, "e2e-a", "nc -l -p 8080", None);
+    engine.create("opngw-e2e-server", &server).await.unwrap();
+    engine.start("opngw-e2e-server").await.unwrap();
+    let attached = engine.attachments("opngw-e2e-server").await.unwrap();
+    let server_ip = address(&attached, "e2e-a");
+    assert!(attached["e2e-a"].0.ends_with("/24"), "{attached:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Another environment's network: dropped by the host firewall.
+    let other = networked(
+        &image,
+        "e2e-b",
+        &format!("echo other | nc -w 3 {server_ip} 8080"),
+        None,
+    );
+    let (code, _) = run(&engine, "opngw-e2e-other", &other).await;
+    assert_ne!(code, 0, "network b reached network a");
+
+    // The host itself (the bridge's gateway address): dropped as well.
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gateway = engine
+        .layout
+        .networks
+        .get("e2e-a")
+        .unwrap()
+        .unwrap()
+        .gateway;
+    let host = networked(
+        &image,
+        "e2e-a",
+        &format!("echo host | nc -w 3 {gateway} {port}"),
+        None,
+    );
+    let (code, _) = run(&engine, "opngw-e2e-host", &host).await;
+    assert_ne!(code, 0, "a container reached the host");
+    let reached =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(reached.is_err(), "the host got a connection from the pool");
+
+    // The same network: through.
+    let same = networked(
+        &image,
+        "e2e-a",
+        &format!("echo same | nc -w 3 {server_ip} 8080"),
+        None,
+    );
+    let (code, _) = run(&engine, "opngw-e2e-same", &same).await;
+    assert_eq!(code, 0);
+    let mut output = Vec::new();
+    for _ in 0..50 {
+        output = engine.logs("opngw-e2e-server", 10).await.unwrap();
+        if !output.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let texts: Vec<&str> = output.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["same"]);
+
+    engine.kill_remove("opngw-e2e-server").await.unwrap();
+    assert!(
+        engine
+            .attachments("opngw-e2e-server")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    engine.remove_network("e2e-a").await.unwrap();
+    engine.remove_network("e2e-b").await.unwrap();
+    assert!(
+        engine
+            .networks()
+            .await
+            .unwrap()
+            .iter()
+            .all(|n| !n.starts_with("e2e-"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn publishes_a_port_on_the_runners_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let engine = engine();
+    let image = public(&engine).await;
+    let pool = SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap();
+    engine.ensure_network("e2e-web", &pool).await.unwrap();
+    let host_ip = env("OPNGW_E2E_HOST_IP");
+    let web = networked(
+        &image,
+        "e2e-web",
+        "mkdir -p /tmp/w && echo ok > /tmp/w/index.html && httpd -f -p 8080 -h /tmp/w",
+        Some(&host_ip),
+    );
+    let id = engine.create("opngw-e2e-web", &web).await.unwrap();
+    engine.start(&id).await.unwrap();
+    let listed = engine.containers().await.unwrap();
+    let port = listed
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap()
+        .published
+        .unwrap();
+    let mut answer = String::new();
+    for _ in 0..50 {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect((host_ip.as_str(), port)).await {
+            stream
+                .write_all(b"GET / HTTP/1.0\r\nHost: e2e\r\n\r\n")
+                .await
+                .unwrap();
+            answer.clear();
+            let _ = stream.read_to_string(&mut answer).await;
+            if answer.contains("200") {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        answer.starts_with("HTTP/1.") && answer.contains(" 200 ") && answer.ends_with("ok\n"),
+        "{answer:?}"
+    );
+    let labeled = engine.labeled("com.opngw.none").await.unwrap();
+    assert_eq!(labeled.len(), 0);
+    engine.kill_remove(&id).await.unwrap();
+    assert!(
+        tokio::net::TcpStream::connect((host_ip.as_str(), port))
+            .await
+            .is_err(),
+        "the port is closed again"
+    );
+    engine.remove_network("e2e-web").await.unwrap();
 }

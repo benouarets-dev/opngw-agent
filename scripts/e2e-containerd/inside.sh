@@ -45,6 +45,13 @@ containerd >"$work/containerd.log" 2>&1 &
 for _ in $(seq 100); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.1; done
 [ -S /run/containerd/containerd.sock ] || { cat "$work/containerd.log"; exit 1; }
 
+# The pool of application networks, isolated by opngw's host firewall on the FORWARD hook (the
+# containerd engine's setup, ADR-0072 and ADR-0169 addendum).
+OPNGW_TENANT_SUBNETS=10.234.0.0/16 OPNGW_FIREWALL_HOOK=FORWARD bash /e2e/opngw-firewall
+export OPNGW_E2E_POOL=10.234.0.0/16
+OPNGW_E2E_HOST_IP="$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)"
+export OPNGW_E2E_HOST_IP
+
 # Seed the registry with the public image's manifest of this platform (pushing the whole index
 # would need every platform's blobs), in a namespace of its own.
 arch="$(case "$(uname -m)" in x86_64) echo amd64 ;; aarch64) echo arm64 ;; esac)"

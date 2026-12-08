@@ -29,10 +29,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The host firewall of opngw main (ADR-0072), run in the test container with the FORWARD hook:
+# OPNGW_FIREWALL_SCRIPT, else the sibling checkout's, else origin/main of ~/Projects/opngw.
+firewall="${OPNGW_FIREWALL_SCRIPT:-}"
+if [ -z "$firewall" ]; then
+  [ -n "$build" ] || build="$(mktemp -d)"
+  firewall="$build/opngw-firewall"
+  if [ -f "$ROOT/../opngw/deploy/host/opngw-firewall.sh" ]; then
+    cp "$ROOT/../opngw/deploy/host/opngw-firewall.sh" "$firewall"
+  else
+    git -C "$HOME/Projects/opngw" show origin/main:deploy/host/opngw-firewall.sh >"$firewall"
+  fi
+fi
+grep -q OPNGW_FIREWALL_HOOK "$firewall" || { echo "$firewall has no FORWARD hook (opngw main too old)" >&2; exit 1; }
+
 context="$ROOT/scripts/e2e-containerd"
 tag="opngw-e2e-containerd:$(cat "$context/Dockerfile" "$context/inside.sh" scripts/containerd-pins.sh | sha256sum | cut -c1-16)"
 if ! docker image inspect "$tag" >/dev/null 2>&1; then
-  build="$(mktemp -d)"
+  [ -n "$build" ] || build="$(mktemp -d)"
   cp "$context/Dockerfile" "$context/inside.sh" scripts/containerd-pins.sh "$build/"
   docker build -q -t "$tag" "$build" >/dev/null
 fi
@@ -41,4 +55,5 @@ docker run --rm --name "$name" --privileged --cgroupns=private \
   --tmpfs /run --tmpfs /var/lib/containerd:exec \
   -v "$tests:/e2e/tests:ro" \
   -v "$agent:/e2e/opngw-agent:ro" \
+  -v "$firewall:/e2e/opngw-firewall:ro" \
   "$tag"

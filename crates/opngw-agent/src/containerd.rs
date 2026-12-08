@@ -22,6 +22,7 @@ use crate::engine::{ContainerEngine, ContainerSpec, MountSpec};
 
 mod images;
 mod lifecycle;
+mod network;
 
 /// The containerd namespace of the runner's containers, images and snapshots.
 pub const NAMESPACE: &str = "opngw";
@@ -456,6 +457,8 @@ pub fn runtime_type(runtime: Option<&str>) -> Result<&'static str, String> {
 pub struct Containerd {
     socket: PathBuf,
     layout: lifecycle::Layout,
+    /// One network change at a time (two networks never take one subnet).
+    network_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Directories searched for shims.
     shim_dirs: Vec<PathBuf>,
 }
@@ -473,7 +476,12 @@ impl Containerd {
                 init: INIT.into(),
                 logger: std::env::current_exe()
                     .unwrap_or_else(|_| "/usr/local/bin/opngw-agent".into()),
+                networks: network::Networks {
+                    root: root.to_owned(),
+                    cni_bin: network::CNI_BIN.into(),
+                },
             },
+            network_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             shim_dirs: vec!["/usr/local/bin".into(), "/usr/bin".into()],
         }
     }
@@ -543,10 +551,10 @@ impl ContainerEngine for Containerd {
         images::pull(&self.client().await?, image, auth).await
     }
     async fn containers(&self) -> Result<Vec<Listed>, String> {
-        lifecycle::list(&self.client().await?).await
+        lifecycle::list(&self.client().await?, &self.layout).await
     }
-    async fn labeled(&self, _label: &str) -> Result<Vec<HostContainer>, String> {
-        unsupported("list containers")
+    async fn labeled(&self, label: &str) -> Result<Vec<HostContainer>, String> {
+        lifecycle::labeled(&self.client().await?, &self.layout, label).await
     }
     async fn create(&self, name: &str, spec: &ContainerSpec) -> Result<String, String> {
         lifecycle::create(&self.client().await?, &self.layout, name, spec).await
@@ -604,8 +612,9 @@ impl ContainerEngine for Containerd {
     ) -> Result<(), String> {
         unsupported("copy out of containers")
     }
-    async fn ensure_network(&self, _name: &str, _pool: &SubnetPool) -> Result<(), String> {
-        unsupported("create networks")
+    async fn ensure_network(&self, name: &str, pool: &SubnetPool) -> Result<(), String> {
+        let _lock = self.network_lock.lock().await;
+        self.layout.networks.ensure(name, *pool).map(|_| ())
     }
     async fn ensure_internal_network(
         &self,
@@ -618,7 +627,13 @@ impl ContainerEngine for Containerd {
         unsupported("create networks")
     }
     async fn networks(&self) -> Result<Vec<String>, String> {
-        unsupported("list networks")
+        Ok(self
+            .layout
+            .networks
+            .list()?
+            .into_iter()
+            .map(|n| n.name)
+            .collect())
     }
     async fn network(&self, _name: &str) -> Result<Value, String> {
         unsupported("describe networks")
@@ -644,12 +659,22 @@ impl ContainerEngine for Containerd {
     }
     async fn attachments(
         &self,
-        _container: &str,
+        container: &str,
     ) -> Result<BTreeMap<String, (String, Vec<String>)>, String> {
-        unsupported("list a container's networks")
+        Ok(self
+            .layout
+            .networks
+            .attachment(container)?
+            .map_or_default(|a| {
+                a.endpoints
+                    .into_iter()
+                    .map(|(name, e)| (name, (e.address, e.aliases)))
+                    .collect()
+            }))
     }
-    async fn remove_network(&self, _name: &str) -> Result<(), String> {
-        unsupported("remove networks")
+    async fn remove_network(&self, name: &str) -> Result<(), String> {
+        let _lock = self.network_lock.lock().await;
+        self.layout.networks.remove(name).await
     }
     async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String> {
         unsupported("list volumes")

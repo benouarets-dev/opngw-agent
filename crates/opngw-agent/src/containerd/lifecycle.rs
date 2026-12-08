@@ -35,6 +35,7 @@ pub struct Layout {
     pub init: PathBuf,
     /// The agent binary, which containerd's shim starts as the log driver of each task.
     pub logger: PathBuf,
+    pub networks: super::network::Networks,
 }
 
 impl Layout {
@@ -49,11 +50,14 @@ impl Layout {
 /// Settings of a create body this step of the engine does not run yet; an error, never dropped.
 fn unsupported_settings(spec: &ContainerSpec) -> Result<(), String> {
     let host = spec.host_config.clone().unwrap_or_default();
-    if host.port_bindings.as_ref().is_some_and(|p| !p.is_empty()) {
-        return Err("the containerd engine cannot publish ports yet".into());
-    }
-    if spec.networking_config.is_some() {
-        return Err("the containerd engine cannot join networks yet".into());
+    for endpoint in spec
+        .networking_config
+        .iter()
+        .flat_map(|n| n.endpoints_config.values())
+    {
+        if endpoint.ipam_config.is_some() {
+            return Err("the containerd engine cannot give containers fixed addresses yet".into());
+        }
     }
     if host
         .restart_policy
@@ -89,18 +93,63 @@ pub async fn create(
     let host = spec.host_config.clone().unwrap_or_default();
     let isolated =
         host.network_mode.as_deref() == Some("none") || spec.network_disabled == Some(true);
-    if !isolated {
-        return Err("the containerd engine runs containers without network only yet".into());
-    }
+    let ports = super::network::published(&host.port_bindings.clone().unwrap_or_default())?;
+    let netns = if isolated {
+        if !ports.is_empty() {
+            return Err("a container without network publishes no ports".into());
+        }
+        None
+    } else {
+        let network = host
+            .network_mode
+            .clone()
+            .filter(|m| !matches!(m.as_str(), "" | "default" | "bridge" | "host"))
+            .ok_or("the containerd engine runs containers in application networks only")?;
+        let mut aliases = Vec::new();
+        for (name, endpoint) in spec
+            .networking_config
+            .iter()
+            .flat_map(|n| &n.endpoints_config)
+        {
+            if *name != network {
+                return Err(format!(
+                    "network {name}: a container joins one network at creation"
+                ));
+            }
+            aliases.extend(endpoint.aliases.iter().flatten().cloned());
+        }
+        let attachment = layout
+            .networks
+            .attach(id, &network, &aliases, &ports)
+            .await?;
+        Some(PathBuf::from(attachment.netns))
+    };
     let prepared = Prepared {
         id: id.to_owned(),
         hostname: id.chars().take(63).collect(),
-        netns: None,
+        netns,
         resolv_conf: None,
         init: layout.init.is_file().then(|| layout.init.clone()),
         volumes: layout.volumes(),
     };
-    let oci = oci_spec(spec, &image, &prepared)?;
+    let created = create_record(client, id, spec, &host, &image, &chain, &prepared).await;
+    if created.is_err() {
+        let _ = layout.networks.detach(id).await;
+    }
+    created
+}
+
+/// The container record and its root filesystem.
+async fn create_record(
+    client: &Client,
+    id: &str,
+    spec: &ContainerSpec,
+    host: &crate::engine::HostSpec,
+    image: &super::ImageConfig,
+    chain: &str,
+    prepared: &Prepared,
+) -> Result<String, String> {
+    let oci = oci_spec(spec, image, prepared)?;
     let container = Container {
         id: id.to_owned(),
         labels: spec
@@ -139,7 +188,7 @@ pub async fn create(
             PrepareSnapshotRequest {
                 snapshotter: images::SNAPSHOTTER.into(),
                 key: id.to_owned(),
-                parent: chain,
+                parent: chain.to_owned(),
                 labels: std::collections::HashMap::new(),
             },
             NAMESPACE
@@ -370,6 +419,7 @@ async fn delete_container(client: &Client, id: &str) -> Result<(), String> {
 pub async fn remove(client: &Client, layout: &Layout, id: &str, kill: bool) -> Result<(), String> {
     stop(client, id, (!kill).then_some(STOP_GRACE)).await?;
     delete_container(client, id).await?;
+    layout.networks.detach(id).await?;
     let logs = layout.logs(id);
     if logs.starts_with(&layout.root) {
         let _ = std::fs::remove_dir_all(logs);
@@ -378,7 +428,7 @@ pub async fn remove(client: &Client, layout: &Layout, id: &str, kill: bool) -> R
 }
 
 /// The runner's containers (every container in the namespace).
-pub async fn list(client: &Client) -> Result<Vec<Listed>, String> {
+pub async fn list(client: &Client, layout: &Layout) -> Result<Vec<Listed>, String> {
     let containers = client
         .containers()
         .list(with_namespace!(
@@ -400,11 +450,15 @@ pub async fn list(client: &Client) -> Result<Vec<Listed>, String> {
             Some(p) if p.status == Status::Created as i32 => "created",
             Some(_) => "paused",
         };
+        let published = layout
+            .networks
+            .attachment(&container.id)?
+            .and_then(|a| a.ports.values().next().copied());
         listed.push(Listed {
             id: container.id,
             labels: container.labels.into_iter().collect::<BTreeMap<_, _>>(),
             state: state.into(),
-            published: None,
+            published,
         });
     }
     Ok(listed)
@@ -424,4 +478,29 @@ pub fn logs(layout: &Layout, id: &str, tail: u32) -> Result<Vec<LogEntry>, Strin
             text,
         })
         .collect())
+}
+
+/// The containers with `label=true`, with their published ports.
+pub async fn labeled(
+    client: &Client,
+    layout: &Layout,
+    label: &str,
+) -> Result<Vec<crate::docker::HostContainer>, String> {
+    let mut found = Vec::new();
+    for container in list(client, layout).await? {
+        if container.labels.get(label).map(String::as_str) != Some("true") {
+            continue;
+        }
+        let ports = layout
+            .networks
+            .attachment(&container.id)?
+            .map_or_default(|a| a.ports);
+        found.push(crate::docker::HostContainer {
+            id: container.id,
+            labels: container.labels,
+            state: container.state,
+            ports,
+        });
+    }
+    Ok(found)
 }
