@@ -100,9 +100,10 @@ export OPNGW_E2E_PUBLIC="$OPEN_REGISTRY/e2e/busybox:1.37.0@$manifest"
 export OPNGW_E2E_PRIVATE="$REGISTRY/e2e/busybox:1.37.0"
 export OPNGW_E2E_LOGIN="$USER_NAME:$PASSWORD"
 status=0
-# OPNGW_E2E_FILTER narrows the run to some cases, OPNGW_E2E_REPEAT runs them again (flakes).
+# OPNGW_E2E_FILTER narrows the run to some cases, OPNGW_E2E_REPEAT runs them again (flakes),
+# OPNGW_E2E_NOCAPTURE=1 shows what the cases print.
 for _ in $(seq "${OPNGW_E2E_REPEAT:-1}"); do
-  /e2e/tests "${OPNGW_E2E_FILTER:-containerd::e2e}" --ignored --test-threads=1 || { status=$?; break; }
+  /e2e/tests "${OPNGW_E2E_FILTER:-containerd::e2e}" --ignored --test-threads=1 ${OPNGW_E2E_NOCAPTURE:+--nocapture} || { status=$?; break; }
 done
 if [ "$status" != 0 ]; then
   echo "--- containerd log (tail)"; tail -n 40 "$work/containerd.log"

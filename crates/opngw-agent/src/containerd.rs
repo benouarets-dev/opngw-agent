@@ -211,6 +211,11 @@ pub fn oci_spec(
                 "permitted": caps,
             },
             "noNewPrivileges": no_new_privileges,
+            "rlimits": host.ulimits.iter().flatten().map(|u| json!({
+                "type": format!("RLIMIT_{}", u.name.to_ascii_uppercase()),
+                "soft": u.soft,
+                "hard": u.hard,
+            })).collect::<Vec<_>>(),
         },
         "root": { "path": "rootfs", "readonly": host.readonly_rootfs == Some(true) },
         "hostname": prepared.hostname,
@@ -341,7 +346,10 @@ fn user_ids(user: Option<&str>) -> Result<(u32, u32), String> {
 }
 
 /// Docker's default set without `drop`, plus `add`; `ALL` as in Docker.
-fn capabilities(drop: Option<&[String]>, add: Option<&[String]>) -> Result<Vec<String>, String> {
+pub(crate) fn capabilities(
+    drop: Option<&[String]>,
+    add: Option<&[String]>,
+) -> Result<Vec<String>, String> {
     let name = |cap: &str| {
         let cap = cap.trim_start_matches("CAP_").to_ascii_uppercase();
         if cap.is_empty() || !cap.chars().all(|c| c.is_ascii_uppercase() || c == '_') {

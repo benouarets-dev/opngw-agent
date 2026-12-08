@@ -90,7 +90,7 @@ fn spec(runtime: &str, command: &[&str]) -> Result<ContainerSpec, String> {
             "ReadonlyRootfs": true,
             "Memory": crate::sandbox::PROBE_MEMORY,
             "MemorySwap": crate::sandbox::PROBE_MEMORY,
-            "PidsLimit": crate::sandbox::PROBE_PIDS,
+            "PidsLimit": crate::sandbox::pids_limit(runtime, crate::sandbox::PROBE_PIDS),
         },
     }))
 }

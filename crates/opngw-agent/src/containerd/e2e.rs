@@ -1552,3 +1552,205 @@ async fn a_gvisor_container_over_its_memory_is_reported_as_killed_for_it() {
     assert_ne!(info["State"]["ExitCode"], 0, "{info}");
     engine.remove(id).await.unwrap();
 }
+
+/// A hardened container limited to `pids` processes under gVisor, as the runner builds it
+/// (`sandbox::apply` raises the cgroup's limit by gVisor's share).
+fn gvisor_limited(image: &str, script: &str, pids: i64) -> (ContainerSpec, i64) {
+    gvisor_limited_as(image, script, pids, "65534:65534")
+}
+
+/// [`gvisor_limited`] as `user`; as root with an application's capabilities (Docker's default
+/// set less the runner's drops, as `reconcile` builds them).
+fn gvisor_limited_as(image: &str, script: &str, pids: i64, user: &str) -> (ContainerSpec, i64) {
+    let mut config = json!({
+        "Image": image,
+        "Cmd": ["sh", "-c", script],
+        "User": user,
+        "Labels": { "com.opngw.e2e": "true" },
+        "HostConfig": {
+            "NetworkMode": "none",
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"],
+            "ReadonlyRootfs": true,
+            "PidsLimit": pids,
+            "Memory": 256 << 20,
+            "MemorySwap": 256 << 20,
+            "Init": true,
+        },
+    });
+    if user.starts_with("0:") {
+        config["HostConfig"]["CapDrop"] =
+            json!(["NET_RAW", "MKNOD", "AUDIT_WRITE", "SETFCAP", "SYS_CHROOT"]);
+    }
+    let verified = crate::sandbox::Status {
+        verified: true,
+        ..crate::sandbox::Status::default()
+    };
+    crate::sandbox::apply(&mut config, Some(crate::sandbox::RUNSC), &verified).unwrap();
+    let host = config["HostConfig"]["PidsLimit"].as_i64().unwrap();
+    (ContainerSpec::from_docker(&config).unwrap(), host)
+}
+
+/// Waits until the container's output has a line starting with `prefix`.
+async fn line(engine: &Containerd, id: &str, prefix: &str) -> Option<String> {
+    for _ in 0..300 {
+        let lines = engine.logs(id, 1000).await.unwrap();
+        if let Some(found) = lines.iter().find(|l| l.text.starts_with(prefix)) {
+            return Some(found.text.clone());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    None
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_gvisor_workload_runs_its_processes_up_to_its_limit_and_not_far_beyond() {
+    let engine = engine();
+    let image = public(&engine).await;
+    // Counts the `sleep`s that started (each a process of its own) with shell builtins only:
+    // at the limit nothing else forks.
+    let script = |n: u32| {
+        format!(
+            "read -r max < /sys/fs/cgroup/pids/pids.max; echo \"inside: $max $(ulimit -u)\"; \
+             sh -c 'ok=0; i=0; while [ $i -lt {n} ]; do i=$((i+1)); last=$!; \
+             sleep 300 2>/dev/null & [ \"$!\" != \"$last\" ] && ok=$((ok+1)) && \
+             echo \"running: $ok\"; done; echo \"started: $ok\"; wait'; echo ended; exec sleep 300"
+        )
+    };
+    // At its own limit: tini, two shells and 60 `sleep`s start, all of them.
+    let (at_limit, host) = gvisor_limited(&image, &script(60), 64);
+    let id = "opngw-e2e-gvisor-pids";
+    started(&engine, id, &at_limit).await;
+    let inside = line(&engine, id, "inside: ").await;
+    let count = line(&engine, id, "started: ")
+        .await
+        .expect("the workload ran");
+    let alive = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.events"))
+        .unwrap_or_default();
+    assert_eq!(
+        std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.max"))
+            .unwrap()
+            .trim(),
+        host.to_string()
+    );
+    assert_eq!(count, "started: 60", "inside the sandbox: {inside:?}");
+    // No fork failed against the host's limit.
+    assert!(alive.trim().ends_with(" 0") || alive.is_empty(), "{alive}");
+    println!("gVisor pids: limit 64, host pids.max {host}, inside {inside:?}, {count}");
+    engine.remove(id).await.unwrap();
+
+    // Three times its limit: refused inside the sandbox at the limit (the inner shell ends at its
+    // failed fork, as under runc; the outer one runs on); the cgroup's limit, which would end
+    // the whole sandbox, is not reached.
+    let (beyond, _) = gvisor_limited(&image, &script(192), 64);
+    let id = "opngw-e2e-gvisor-pids-beyond";
+    started(&engine, id, &beyond).await;
+    line(&engine, id, "ended")
+        .await
+        .expect("the inner shell ended");
+    let ran = engine
+        .logs(id, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.text.strip_prefix("running: ")?.trim().parse::<u32>().ok())
+        .max()
+        .unwrap_or_default();
+    let events = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.events"))
+        .unwrap_or_default();
+    assert!((56..64).contains(&ran), "{ran} of 192 started");
+    assert_eq!(events.trim(), "max 0");
+    assert!(engine.status(id).await.unwrap().0, "the sandbox runs on");
+    let count = format!("{ran} started");
+    println!(
+        "gVisor pids: 192 asked of 64, {count}, host {}",
+        events.trim()
+    );
+    engine.remove(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_fork_bomb_under_gvisor_ends_at_the_limit() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let (bomb, host) = gvisor_limited(&image, "b() { b | b & }; b; sleep 300", 64);
+    let id = "opngw-e2e-gvisor-bomb";
+    started(&engine, id, &bomb).await;
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let peak: i64 = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.peak"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let events = std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.events"))
+        .unwrap_or_default();
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(host, crate::sandbox::gvisor_pids_limit(64, cpus));
+    // It ends inside the sandbox at the workload's limit: the host's tasks stay below twice the
+    // limit and gVisor's share, the cgroup refused nothing, the sandbox runs on.
+    assert!(peak <= host, "peak {peak} > {host}");
+    assert_eq!(events.trim(), "max 0", "pids.peak {peak}");
+    assert!(engine.status(id).await.unwrap().0, "the sandbox runs on");
+    println!(
+        "gVisor fork bomb: pids.peak {peak} of {host}; {}",
+        events.trim()
+    );
+    // The engine stays in control of it.
+    engine.remove(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_fork_bomb_as_root_under_gvisor_ends_inside_too() {
+    // Linux exempts uid 0 from RLIMIT_NPROC; gVisor's kernel does not, without CAP_SYS_RESOURCE
+    // and CAP_SYS_ADMIN (which no container of the runner gets: engine::assert_parity).
+    let engine = engine();
+    let image = public(&engine).await;
+    let (bomb, host) = gvisor_limited_as(&image, "b() { b | b & }; b; sleep 300", 64, "0:0");
+    let id = "opngw-e2e-gvisor-root-bomb";
+    started(&engine, id, &bomb).await;
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    let read = |f: &str| {
+        std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/{f}")).unwrap_or_default()
+    };
+    let peak: i64 = read("pids.peak").trim().parse().unwrap();
+    assert!(peak <= host, "peak {peak} > {host}");
+    assert_eq!(read("pids.events").trim(), "max 0", "pids.peak {peak}");
+    assert!(engine.status(id).await.unwrap().0, "the sandbox runs on");
+    println!("gVisor root fork bomb: pids.peak {peak} of {host}");
+    engine.remove(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_sandbox_ended_by_its_pids_limit_restarts_with_back_off_and_says_why() {
+    // Without the limit inside (as for a workload that forks as several users), a fork bomb
+    // reaches the cgroup's limit, which ends the whole sandbox: only it, restarted by its
+    // policy with Docker's back-off, the reason recorded.
+    let engine = engine();
+    let image = public(&engine).await;
+    let (mut bomb, _) = gvisor_limited(&image, "b() { b | b & }; b; sleep 300", 64);
+    let host = bomb.host_config.as_mut().unwrap();
+    host.ulimits = None;
+    host.restart_policy = Some(crate::engine::RestartPolicy {
+        name: "unless-stopped".into(),
+        maximum_retry_count: None,
+    });
+    let id = "opngw-e2e-gvisor-pids-restart";
+    started(&engine, id, &bomb).await;
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    let record = supervisor::read(&engine, id).unwrap();
+    println!(
+        "gVisor pids restart: {} restarts in 20 s, reason {:?}",
+        record.count, record.reason
+    );
+    assert_eq!(record.reason.as_deref(), Some("pids_limit"));
+    assert!(
+        (1..=8).contains(&record.count),
+        "{} restarts in 20 s",
+        record.count
+    );
+    engine.remove(id).await.unwrap();
+}

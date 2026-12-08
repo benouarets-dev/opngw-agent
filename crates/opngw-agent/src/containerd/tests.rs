@@ -123,6 +123,36 @@ fn an_application_container_keeps_dockers_hardening() {
 }
 
 #[test]
+fn both_engines_give_a_gvisor_workload_the_same_pids_limit() {
+    // The Docker Engine gets the configuration's PidsLimit; containerd its OCI pids limit; both
+    // from sandbox::apply, under gVisor raised by sandbox::gvisor_pids_limit.
+    let mut config = json!({
+        "Image": "i", "Cmd": ["x"], "User": "1000:1000", "Labels": {},
+        "HostConfig": { "NetworkMode": "none", "PidsLimit": 64 }
+    });
+    let verified = crate::sandbox::Status {
+        verified: true,
+        ..crate::sandbox::Status::default()
+    };
+    crate::sandbox::apply(&mut config, Some(crate::sandbox::RUNSC), &verified).unwrap();
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let expected = crate::sandbox::gvisor_pids_limit(64, cpus);
+    assert_eq!(config["HostConfig"]["PidsLimit"], expected);
+    let image = ImageConfig::default();
+    let oci = oci_spec(&spec_of(&config), &image, &prepared()).unwrap();
+    assert_eq!(oci["linux"]["resources"]["pids"]["limit"], expected);
+    // The workload's own limit inside the sandbox, for both engines.
+    assert_eq!(
+        config["HostConfig"]["Ulimits"],
+        json!([{ "Name": "nproc", "Soft": 64, "Hard": 64 }])
+    );
+    assert_eq!(
+        oci["process"]["rlimits"],
+        json!([{ "type": "RLIMIT_NPROC", "soft": 64, "hard": 64 }])
+    );
+}
+
+#[test]
 fn a_postgres_instance_gets_its_read_only_root_and_scratch_directories() {
     let mut workload = app();
     workload.postgres_backup = true;

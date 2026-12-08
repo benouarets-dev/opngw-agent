@@ -76,6 +76,8 @@ pub struct HostSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pids_limit: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ulimits: Option<Vec<Ulimit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_size: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounts: Option<Vec<MountSpec>>,
@@ -124,6 +126,15 @@ pub struct VolumeOptions {
 pub struct PortBinding {
     pub host_ip: String,
     pub host_port: String,
+}
+
+/// A resource limit of the container's processes (`nproc`, `nofile`, ...), Docker's `Ulimits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Ulimit {
+    pub name: String,
+    pub soft: i64,
+    pub hard: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +233,29 @@ pub fn assert_parity(config: &Value) {
         &spec.to_docker(),
         config,
         "the spec changes the Docker configuration"
+    );
+    // No container of the runner may raise its limits or administer the host's kernel: with
+    // these capabilities RLIMIT_NPROC, the process limit inside a gVisor sandbox, would not
+    // hold. The Docker Engine's default set has neither; containerd's translation neither.
+    let host = spec.host_config.clone().unwrap_or_default();
+    assert_ne!(host.privileged, Some(true), "privileged");
+    for forbidden in ["SYS_RESOURCE", "SYS_ADMIN", "ALL"] {
+        assert!(
+            !host
+                .cap_add
+                .iter()
+                .flatten()
+                .any(|c| c.trim_start_matches("CAP_") == forbidden),
+            "CapAdd {forbidden}"
+        );
+    }
+    let caps =
+        crate::containerd::capabilities(host.cap_drop.as_deref(), host.cap_add.as_deref()).unwrap();
+    assert!(
+        !caps
+            .iter()
+            .any(|c| c == "CAP_SYS_RESOURCE" || c == "CAP_SYS_ADMIN"),
+        "{caps:?}"
     );
 }
 

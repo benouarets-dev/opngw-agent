@@ -31,11 +31,54 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_LABEL: &str = "com.opngw.sandbox-probe";
 /// The probe container's memory, without swap.
 pub(crate) const PROBE_MEMORY: i64 = 64 << 20;
-/// The probe container's processes and threads: gVisor's kernel runs in the container's cgroup
-/// with its own threads (Go's, and systrap's stub threads, per CPU), so 32 is too few on a host
-/// with many CPUs ("createSysmsgThread: failed to get clone", then "creating process: out of
-/// memory").
-pub(crate) const PROBE_PIDS: i64 = 256;
+/// The probe container's processes (as for any workload, raised under gVisor by
+/// [`gvisor_pids_limit`]).
+pub(crate) const PROBE_PIDS: i64 = 32;
+
+/// The most host processes and threads [`sentry_pids`] reserves for gVisor's own kernel.
+pub const SENTRY_PIDS_MAX: i64 = 1024;
+
+/// The host processes and threads gVisor's kernel itself takes in a container's cgroup on a host
+/// with `cpus` CPUs: Go's threads and systrap's stub threads. Measured with gVisor 20261130.0:
+/// about 20 + CPUs / 2 idle and 2.6 more per CPU under load; a fork bomb held at 64 processes
+/// took at most 160, 217, 260, 262 and 260 host tasks on 2, 4, 8, 16 and 20 CPUs (30 runs), so
+/// with [`gvisor_pids_limit`]'s three per process this leaves headroom.
+#[must_use]
+pub fn sentry_pids(cpus: usize) -> i64 {
+    i64::try_from(cpus)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(8)
+        .saturating_add(64)
+        .min(SENTRY_PIDS_MAX)
+}
+
+/// The cgroup's `pids.max` of a workload limited to `limit` processes under gVisor, the same for
+/// both engines. Each process of the workload is two host tasks (a systrap stub process and its
+/// thread), three while many contend for the CPUs (a fork bomb at its limit); its threads are
+/// gVisor's; gVisor's kernel takes [`sentry_pids`]. Reaching the cgroup's limit ends the whole
+/// sandbox (its kernel cannot clone), so [`apply`] also sets the workload's own limit inside it
+/// (`RLIMIT_NPROC`): there a fork beyond the limit fails as under runc. gVisor does not show the
+/// cgroup's limit inside (its `pids.max` reads `max`).
+#[must_use]
+pub fn gvisor_pids_limit(limit: i64, cpus: usize) -> i64 {
+    limit.saturating_mul(3).saturating_add(sentry_pids(cpus))
+}
+
+/// The CPUs gVisor's kernel sizes itself for: the host's.
+fn host_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// A container's `PidsLimit` under `runtime`: unchanged under runc, [`gvisor_pids_limit`] under
+/// gVisor.
+#[must_use]
+pub fn pids_limit(runtime: &str, limit: i64) -> i64 {
+    if runtime == RUNSC && limit > 0 {
+        gvisor_pids_limit(limit, host_cpus())
+    } else {
+        limit
+    }
+}
 
 /// The line the probe prints when it runs under gVisor.
 const PROBE_PASSED: &str = "opngw-sandbox-probe: gvisor";
@@ -110,6 +153,21 @@ pub fn apply(config: &mut Value, class: Option<&str>, status: &Status) -> Result
         ));
     }
     config["HostConfig"]["Runtime"] = json!(class);
+    if let Some(limit) = config["HostConfig"]["PidsLimit"]
+        .as_i64()
+        .filter(|l| *l > 0)
+    {
+        config["HostConfig"]["PidsLimit"] = json!(pids_limit(class, limit));
+        // Inside the sandbox the workload's own limit, per user (gVisor's kernel keeps it): a
+        // fork beyond it fails there, before the cgroup's limit ends the whole sandbox.
+        let mut ulimits: Vec<Value> = config["HostConfig"]["Ulimits"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        ulimits.retain(|u| u["Name"] != "nproc");
+        ulimits.push(json!({ "Name": "nproc", "Soft": limit, "Hard": limit }));
+        config["HostConfig"]["Ulimits"] = json!(ulimits);
+    }
     if let Some(labels) = config["Labels"].as_object_mut() {
         labels.insert(RUNTIME_LABEL.to_owned(), json!(class));
     }
@@ -286,7 +344,7 @@ pub(crate) fn probe_config(image: &str, runtime: &str) -> Value {
             "ReadonlyRootfs": true,
             "Memory": PROBE_MEMORY,
             "MemorySwap": PROBE_MEMORY,
-            "PidsLimit": PROBE_PIDS,
+            "PidsLimit": pids_limit(runtime, PROBE_PIDS),
         },
     })
 }
@@ -340,6 +398,24 @@ mod tests {
     }
 
     #[test]
+    fn gvisors_kernel_gets_its_share_of_the_pids_on_top_of_the_workloads() {
+        // A fork bomb held at 64 processes: at most 160, 260 and 260 host tasks on 2, 8, 20 CPUs.
+        for (cpus, peak) in [(2, 160), (8, 260), (20, 260)] {
+            assert!(gvisor_pids_limit(64, cpus) > peak + 32, "{cpus} CPUs");
+        }
+        assert_eq!(sentry_pids(1), 72);
+        assert_eq!(sentry_pids(20), 224);
+        // A host with many cores gets the cap, not thousands more per sandbox.
+        assert_eq!(sentry_pids(100), 864);
+        assert_eq!(sentry_pids(128), SENTRY_PIDS_MAX);
+        assert_eq!(sentry_pids(4096), SENTRY_PIDS_MAX);
+        assert_eq!(gvisor_pids_limit(64, 100), 3 * 64 + 8 * 100 + 64);
+        assert_eq!(pids_limit("runc", 64), 64);
+        assert_eq!(pids_limit(RUNSC, 64), gvisor_pids_limit(64, host_cpus()));
+        assert_eq!(pids_limit(RUNSC, 0), 0);
+    }
+
+    #[test]
     fn a_sandboxed_workload_never_starts_without_a_verified_sandbox() {
         let mut config = json!({ "HostConfig": {}, "Labels": {} });
         let unverified = Status {
@@ -357,8 +433,13 @@ mod tests {
             verified: true,
             ..Status::default()
         };
+        config["HostConfig"]["PidsLimit"] = json!(64);
         apply(&mut config, Some(RUNSC), &verified).unwrap();
         assert_eq!(config["HostConfig"]["Runtime"], RUNSC);
+        assert_eq!(
+            config["HostConfig"]["PidsLimit"],
+            gvisor_pids_limit(64, host_cpus())
+        );
         assert_eq!(config["Labels"][RUNTIME_LABEL], RUNSC);
     }
 

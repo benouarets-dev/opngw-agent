@@ -48,6 +48,10 @@ pub struct Record {
     /// Started by the runner: only started containers are supervised.
     #[serde(default)]
     pub started: bool,
+    /// Why the last restart was needed: `memory`, `pids_limit` or `exited`
+    /// ([`lifecycle::Exit::reason`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl Record {
@@ -87,6 +91,7 @@ impl Record {
             max: u32::try_from(max).unwrap_or(u32::MAX),
             count: 0,
             started: false,
+            reason: None,
         }))
     }
 
@@ -234,6 +239,12 @@ async fn supervise(containerd: &Containerd, id: &str) {
             continue;
         }
         record.count = record.count.saturating_add(1);
+        // What ended it (recorded from its cgroup as the task is reaped), read before the start
+        // forgets it.
+        let _ = lifecycle::reap(&client, &containerd.layout, id).await;
+        let reason =
+            lifecycle::recorded_exit(&containerd.layout, id).map_or("exited", |e| e.reason());
+        record.reason = Some(reason.to_owned());
         if let Err(error) = write(containerd, id, &record) {
             tracing::warn!(container = id, %error, "restart count not stored");
         }
@@ -242,6 +253,7 @@ async fn supervise(containerd: &Containerd, id: &str) {
             Ok(()) => tracing::info!(
                 container = id,
                 exit_code,
+                reason,
                 restarts = record.count,
                 "container started again by its restart policy"
             ),

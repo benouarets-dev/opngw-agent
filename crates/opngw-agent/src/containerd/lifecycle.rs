@@ -470,6 +470,24 @@ pub struct Exit {
     pub code: i64,
     /// The kernel killed a process of it for its memory limit.
     pub oom_killed: bool,
+    /// Its cgroup refused a process for its limit (`pids.events`): under gVisor that ends the
+    /// whole sandbox (opngw ADR-0169 B2b).
+    #[serde(default)]
+    pub pids_limited: bool,
+}
+
+impl Exit {
+    /// Why it ended, as the runner reports a restart: `memory`, `pids_limit` or `exited`.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        if self.oom_killed {
+            "memory"
+        } else if self.pids_limited {
+            "pids_limit"
+        } else {
+            "exited"
+        }
+    }
 }
 
 fn exit_path(layout: &Layout, id: &str) -> PathBuf {
@@ -501,6 +519,7 @@ pub async fn reap(client: &Client, layout: &Layout, id: &str) -> Result<(), Stri
         code: i64::from(p.exit_status),
         // The cgroup goes with the task.
         oom_killed: super::inspect::oom_killed(id),
+        pids_limited: super::inspect::pids_limited(id),
     };
     let path = exit_path(layout, id);
     if let Some(dir) = path.parent() {

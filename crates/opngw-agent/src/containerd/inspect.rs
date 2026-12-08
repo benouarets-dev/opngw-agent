@@ -15,6 +15,23 @@ pub(super) fn oom_killed(id: &str) -> bool {
         .is_ok_and(|events| oom_kills(&events) > 0)
 }
 
+/// Whether the container's cgroup refused a process for its `pids.max` (`pids.events`, kept
+/// until the task is deleted).
+pub(super) fn pids_limited(id: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/pids.events"))
+        .is_ok_and(|events| refused_forks(&events) > 0)
+}
+
+/// The `max` count of a cgroup's `pids.events`.
+#[must_use]
+pub fn refused_forks(events: &str) -> u64 {
+    events
+        .lines()
+        .find_map(|l| l.strip_prefix("max "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The `oom_kill` count of a cgroup's `memory.events`.
 #[must_use]
 pub fn oom_kills(events: &str) -> u64 {
@@ -48,9 +65,10 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
             None => ("created", false, 0, 0),
         },
     };
-    let oom_killed = match &process {
-        Some(_) => oom_killed(id),
-        None => lifecycle::recorded_exit(&containerd.layout, id).is_some_and(|e| e.oom_killed),
+    let (oom_killed, pids_limited) = match &process {
+        Some(_) => (oom_killed(id), pids_limited(id)),
+        None => lifecycle::recorded_exit(&containerd.layout, id)
+            .map_or((false, false), |e| (e.oom_killed, e.pids_limited)),
     };
     let restarts = supervisor::read(containerd, id).map_or(0, |r| r.count);
     // Docker's name of the OCI runtime: gVisor's runsc runs behind runc's shim, with options.
@@ -92,6 +110,8 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
             "Paused": status == "paused",
             "ExitCode": exit_code,
             "OOMKilled": oom_killed,
+            // Not Docker's: the cgroup refused a process for its limit (opngw ADR-0169 B2b).
+            "PidsLimited": pids_limited,
             "Pid": pid,
         },
         "HostConfig": {
@@ -114,5 +134,8 @@ mod tests {
         );
         assert_eq!(oom_kills("low 0\noom 0\noom_kill 0\n"), 0);
         assert_eq!(oom_kills(""), 0);
+        assert_eq!(refused_forks("max 3\n"), 3);
+        assert_eq!(refused_forks("max 0\n"), 0);
+        assert_eq!(refused_forks(""), 0);
     }
 }

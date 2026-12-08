@@ -76,7 +76,8 @@ if ! docker image inspect "$tag" >/dev/null 2>&1; then
 fi
 
 docker run --rm --name "$name" --privileged --cgroupns=private \
-  -e OPNGW_E2E_FILTER -e OPNGW_E2E_REPEAT \
+  -e OPNGW_E2E_FILTER -e OPNGW_E2E_REPEAT -e OPNGW_E2E_NOCAPTURE \
+  ${OPNGW_E2E_CPUSET:+--cpuset-cpus="$OPNGW_E2E_CPUSET"} \
   --tmpfs /run --tmpfs /var/lib/containerd:exec \
   -v "$tests:/e2e/tests:ro" \
   -v "$agent:/e2e/opngw-agent:ro" \
