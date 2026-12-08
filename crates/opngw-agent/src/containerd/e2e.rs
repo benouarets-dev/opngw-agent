@@ -917,3 +917,39 @@ async fn a_full_data_directory_becomes_a_runner_error() {
         "{warnings:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn the_disk_report_measures_file_systems_and_volumes() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let _ = engine.remove_volume("e2e-measured").await;
+    let mut writer = with_volumes(
+        &image,
+        "dd if=/dev/zero of=/data/blob bs=1M count=2 2>/dev/null",
+        &[("e2e-measured", "/data", false)],
+    );
+    writer.user = Some("0:0".into());
+    let (code, _) = run(&engine, "opngw-e2e-measure", &writer).await;
+    assert_eq!(code, 0);
+    let shared: crate::engine::Engine = std::sync::Arc::new(self::engine());
+    let report = crate::disk::measure(&engine.data_dirs(), &shared).await;
+    assert!(report.measured_at > 0);
+    assert!(!report.file_systems.is_empty(), "{report:?}");
+    assert!(
+        report
+            .file_systems
+            .iter()
+            .all(|f| f.available_bytes <= f.total_bytes && f.total_bytes > 0)
+    );
+    let used = report
+        .volumes
+        .iter()
+        .find(|v| v.name == "e2e-measured")
+        .map(|v| v.used_bytes);
+    assert!(
+        used.is_some_and(|u| (2 << 20..3 << 20).contains(&u)),
+        "{report:?}"
+    );
+    engine.remove_volume("e2e-measured").await.unwrap();
+}

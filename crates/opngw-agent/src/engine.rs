@@ -305,6 +305,10 @@ pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
 
     // Volumes.
     async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String>;
+    /// The space each volume uses, in bytes (measured: slow on large volumes).
+    async fn volume_usage(&self) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        Ok(std::collections::BTreeMap::new())
+    }
     async fn ensure_volume(&self, name: &str) -> Result<(), String>;
     async fn remove_volume(&self, name: &str) -> Result<(), String>;
 }
@@ -527,6 +531,9 @@ impl ContainerEngine for Docker {
     }
     async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String> {
         Docker::volumes(self).await
+    }
+    async fn volume_usage(&self) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        Docker::volume_usage(self).await
     }
     async fn ensure_volume(&self, name: &str) -> Result<(), String> {
         Docker::ensure_volume(self, name).await

@@ -807,6 +807,12 @@ impl ContainerEngine for Containerd {
     async fn volumes(&self) -> Result<std::collections::BTreeSet<String>, String> {
         volumes::list(&self.layout.volumes())
     }
+    async fn volume_usage(&self) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        let dir = self.layout.volumes();
+        tokio::task::spawn_blocking(move || volumes::usage(&dir))
+            .await
+            .map_err(|e| e.to_string())?
+    }
     async fn ensure_volume(&self, name: &str) -> Result<(), String> {
         volumes::ensure(&self.layout.volumes(), name)
     }

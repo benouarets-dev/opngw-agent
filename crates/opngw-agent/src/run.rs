@@ -412,7 +412,17 @@ pub async fn run(options: Options) -> Result<(), String> {
         Arc::clone(&token),
     )
     .with_backups(channel.clone(), Arc::clone(&objects_lock), restores);
+    let mut watched = vec![options.state_dir.clone()];
+    watched.extend(docker.data_dirs());
+    let disk = crate::disk::Latest::default();
+    tokio::spawn(crate::disk::watch(
+        watched.clone(),
+        docker.clone(),
+        std::sync::Arc::clone(&disk),
+    ));
     let mut runner = Runner {
+        watched,
+        disk,
         pulls: hosts.pulls.clone(),
         hosts,
         channel,
@@ -489,6 +499,7 @@ pub async fn run(options: Options) -> Result<(), String> {
                     ..runner.sandbox.info()
                 }),
                 capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+                disk: report.disk,
             };
             // While a previous isolate host waits for the gateways to route away from it, every
             // pass reports: the answer says what they route to (opngw ADR-0086 addendum).
@@ -878,6 +889,10 @@ struct Runner {
     sandbox: crate::sandbox::Sandbox,
     /// The runtime class of each workload of the assignment (opngw ADR-0169).
     runtimes: Arc<crate::sandbox::Runtimes>,
+    /// The state directory and the engine's data directories, watched for free space.
+    watched: Vec<PathBuf>,
+    /// The latest measurement of the disk, for the next report.
+    disk: crate::disk::Latest,
 }
 
 /// Whether a running container's readiness check is due: every `interval` once it passed, every
@@ -1104,14 +1119,17 @@ impl Runner {
         errors.extend(class_errors);
         // Last: the containers and object hosts of removed workloads are gone by now.
         self.remove_retired(&all.workloads).await;
-        let mut watched = vec![self.state_dir.clone()];
-        watched.extend(self.docker.data_dirs());
-        errors.extend(crate::disk::warnings(&watched));
+        errors.extend(crate::disk::warnings(&self.watched));
         let error: String = errors.join("; ").chars().take(1024).collect();
         let report = RunnerReport {
             version: assignment.version,
             error,
             containers,
+            disk: self
+                .disk
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
             ..Default::default()
         };
         (report, object_hosts)

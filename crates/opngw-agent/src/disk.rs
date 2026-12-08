@@ -45,12 +45,11 @@ fn mib(bytes: u64) -> u64 {
     bytes >> 20
 }
 
-/// A runner error for each file system of `paths` with low free space (each file system once,
-/// named by its first path); paths that do not exist are skipped.
-#[must_use]
-pub fn warnings(paths: &[PathBuf]) -> Vec<String> {
+/// Each file system of `paths` once, named by its first path, with its space; paths that do not
+/// exist are skipped.
+fn file_systems(paths: &[PathBuf]) -> Vec<(PathBuf, Result<Space, String>)> {
     let mut seen = Vec::new();
-    let mut warnings = Vec::new();
+    let mut found = Vec::new();
     for path in paths {
         let Ok(stat) = rustix::fs::stat(path) else {
             continue;
@@ -59,18 +58,81 @@ pub fn warnings(paths: &[PathBuf]) -> Vec<String> {
             continue;
         }
         seen.push(stat.st_dev);
-        match space(path) {
-            Ok(space) if space.low() => warnings.push(format!(
+        found.push((path.clone(), space(path)));
+    }
+    found
+}
+
+/// A runner error for each file system of `paths` with low free space (each file system once,
+/// named by its first path); paths that do not exist are skipped.
+#[must_use]
+pub fn warnings(paths: &[PathBuf]) -> Vec<String> {
+    file_systems(paths)
+        .into_iter()
+        .filter_map(|(path, space)| match space {
+            Ok(space) if space.low() => Some(format!(
                 "low disk space: {} has {} MiB of {} MiB free",
                 path.display(),
                 mib(space.available),
                 mib(space.total)
             )),
-            Ok(_) => {}
-            Err(error) => warnings.push(format!("disk space unknown: {error}")),
+            Ok(_) => None,
+            Err(error) => Some(format!("disk space unknown: {error}")),
+        })
+        .collect()
+}
+
+/// How often the runner measures its disk for its report.
+const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The latest measurement, sent with the next report (then taken: the control plane keeps it).
+pub type Latest = std::sync::Arc<std::sync::Mutex<Option<opngw_proto::runner::DiskReport>>>;
+
+/// The file systems of `paths` and the engine's volumes, now.
+pub async fn measure(
+    paths: &[PathBuf],
+    engine: &crate::engine::Engine,
+) -> opngw_proto::runner::DiskReport {
+    let file_systems = file_systems(paths)
+        .into_iter()
+        .filter_map(|(path, space)| {
+            let space = space.ok()?;
+            Some(opngw_proto::runner::FileSystemSpace {
+                path: path.to_string_lossy().into_owned(),
+                total_bytes: space.total,
+                available_bytes: space.available,
+            })
+        })
+        .collect();
+    let volumes = match engine.volume_usage().await {
+        Ok(usage) => usage
+            .into_iter()
+            .map(|(name, used_bytes)| opngw_proto::runner::VolumeUsage { name, used_bytes })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "volume usage not measured");
+            Vec::new()
         }
+    };
+    let measured_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    opngw_proto::runner::DiskReport {
+        file_systems,
+        volumes,
+        measured_at,
     }
-    warnings
+}
+
+/// Measures the disk every few minutes into `latest`.
+pub async fn watch(paths: Vec<PathBuf>, engine: crate::engine::Engine, latest: Latest) {
+    loop {
+        let report = measure(&paths, &engine).await;
+        *latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        tokio::time::sleep(MEASURE_EVERY).await;
+    }
 }
 
 #[cfg(test)]

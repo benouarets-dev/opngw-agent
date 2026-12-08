@@ -524,6 +524,36 @@ impl Docker {
         Ok(names)
     }
 
+    /// The space each managed volume uses (`GET /system/df`; the engine walks every volume, so
+    /// with a long time limit); volumes the engine has not measured are left out.
+    pub async fn volume_usage(&self) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        let managed = self.volumes().await?;
+        let (status, bytes) = self
+            .call(
+                Method::GET,
+                "/system/df?type=volume",
+                None,
+                &[],
+                std::time::Duration::from_secs(300),
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(engine_error(status, &bytes));
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Ok(value["Volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                let name = v["Name"].as_str()?;
+                let size = v["UsageData"]["Size"].as_i64()?;
+                (managed.contains(name) && size >= 0)
+                    .then(|| (name.to_owned(), u64::try_from(size).unwrap_or_default()))
+            })
+            .collect())
+    }
+
     /// Removes a volume; one that is gone already counts as removed. Docker refuses a volume a
     /// container still uses (opngw ADR-0120 addendum: only retired volumes are removed).
     pub async fn remove_volume(&self, name: &str) -> Result<(), String> {

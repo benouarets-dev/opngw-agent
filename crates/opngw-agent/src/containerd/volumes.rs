@@ -62,6 +62,47 @@ pub fn list(volumes: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
+/// The space each volume uses: the allocated blocks of its files, each file once (hard links),
+/// without following links or crossing into other file systems.
+///
+/// # Errors
+///
+/// The volumes directory cannot be read.
+pub fn usage(volumes: &Path) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let mut usage = std::collections::BTreeMap::new();
+    for name in list(volumes)? {
+        let root = volumes.join(&name);
+        let Ok(top) = std::fs::symlink_metadata(&root) else {
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut used = 0u64;
+        let mut pending = vec![root];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.dev() != top.dev() {
+                    continue;
+                }
+                if metadata.nlink() > 1 && !seen.insert(metadata.ino()) {
+                    continue;
+                }
+                used = used.saturating_add(metadata.blocks().saturating_mul(512));
+                if metadata.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        usage.insert(name, used.saturating_add(top.blocks().saturating_mul(512)));
+    }
+    Ok(usage)
+}
+
 /// Removes a volume no container uses (Docker refuses one in use, also by a stopped
 /// container); one that is gone counts as removed.
 ///
@@ -313,6 +354,16 @@ mod tests {
         );
         assert!(dir.join("shop-uploads").is_dir());
         assert!(empty(&dir.join("shop-uploads")));
+        std::fs::write(dir.join("shop-uploads/a"), vec![1u8; 64 << 10]).unwrap();
+        std::fs::hard_link(dir.join("shop-uploads/a"), dir.join("shop-uploads/b")).unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("shop-uploads/etc")).unwrap();
+        let usage = usage(&dir).unwrap();
+        // The file once (64 KiB), the directory and the link: well under twice the file.
+        assert!(
+            (64 << 10..100 << 10).contains(&usage["shop-uploads"]),
+            "{usage:?}"
+        );
+        assert!(usage["shop-data"] < 64 << 10, "{usage:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
