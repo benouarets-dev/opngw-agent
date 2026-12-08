@@ -839,10 +839,16 @@ fn describe(session: &Session) -> Value {
     value
 }
 
+/// The user a browser session runs as (opngw ADR-0169 notes, B2b): nobody, as isolates and class
+/// hosts. The image itself runs as root; Chromium needs only `/tmp` (profile, `HOME`) and
+/// `/dev/shm`, both writable for any user.
+pub(crate) const BROWSER_USER: &str = "65534:65534";
+
 /// A browser container (opngw ADR-0130 §2): the container is the sandbox.
-fn container_config(image: &str, tenant: &str, id: &str, proxy: SocketAddr) -> Value {
+pub(crate) fn container_config(image: &str, tenant: &str, id: &str, proxy: SocketAddr) -> Value {
     json!({
         "Image": image,
+        "User": BROWSER_USER,
         // The image's run.sh starts Chromium (`--no-sandbox`, DevTools on 127.0.0.1:9223: newer
         // Chromium ignores `--remote-debugging-address`) and socat from 0.0.0.0:9222 to it.
         "Cmd": [

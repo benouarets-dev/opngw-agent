@@ -1794,3 +1794,52 @@ async fn a_sandbox_ended_by_its_pids_limit_restarts_with_back_off_and_says_why()
     );
     engine.remove(id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn jobs_and_browser_sessions_run_as_nobody() {
+    // The configurations the runner builds for container jobs and browser sessions (opngw
+    // ADR-0169 notes, B2b), with the test image and a command that only waits: their main
+    // process runs as 65534:65534, never as root, whatever user the image names.
+    let engine = engine();
+    let image = public(&engine).await;
+    let job = crate::container_jobs::config(&crate::container_jobs::ContainerJob {
+        id: "job-1".into(),
+        image: image.clone(),
+        ..Default::default()
+    });
+    let proxy: std::net::SocketAddr = "127.0.0.1:3128".parse().unwrap();
+    let browser = crate::browser::container_config(&image, "t1", "s1", proxy);
+    for (id, config) in [
+        ("opngw-e2e-job-user", job),
+        ("opngw-e2e-browser-user", browser),
+    ] {
+        let mut spec = ContainerSpec::from_docker(&config).unwrap();
+        spec.entrypoint = None;
+        spec.cmd = Some(vec!["sleep".into(), "300".into()]);
+        let host = spec.host_config.get_or_insert_with(Default::default);
+        host.network_mode = Some("none".into());
+        started(&engine, id, &spec).await;
+        let status = engine
+            .exec_output(id, "root", &["cat", "/proc/1/status"])
+            .await
+            .unwrap();
+        let status = String::from_utf8_lossy(&status);
+        let ids = |key: &str| {
+            status
+                .lines()
+                .find(|l| l.starts_with(key))
+                .map_or_default(|l| l.split_whitespace().skip(1).collect::<Vec<_>>())
+        };
+        assert!(ids("Uid:").iter().all(|u| *u == "65534"), "{id}: {status}");
+        assert!(ids("Gid:").iter().all(|g| *g == "65534"), "{id}: {status}");
+        assert_ne!(
+            engine
+                .exec_output(id, "65534:65534", &["id", "-u"])
+                .await
+                .unwrap(),
+            b"0\n"
+        );
+        engine.kill_remove(id).await.unwrap();
+    }
+}

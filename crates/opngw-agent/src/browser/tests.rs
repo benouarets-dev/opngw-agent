@@ -423,8 +423,9 @@ async fn sessions_cdp_and_quick_actions_in_chromium() {
 fn browser_sessions_keep_their_docker_configuration() {
     let proxy: std::net::SocketAddr = "10.233.0.1:3128".parse().unwrap();
     crate::engine::assert_parity(&container_config("chromium@sha256:abc", "t1", "s1", proxy));
-    crate::engine::assert_group(
-        &container_config("chromium@sha256:abc", "t1", "s1", proxy),
-        Some("the browser image runs Chromium as its own user"),
-    );
+    // The image runs as root; the session runs as nobody (checked on containerd by the e2e
+    // `jobs_and_browser_sessions_run_as_nobody`).
+    let config = container_config("chromium@sha256:abc", "t1", "s1", proxy);
+    crate::engine::assert_group(&config, None);
+    assert_eq!(config["User"], "65534:65534");
 }

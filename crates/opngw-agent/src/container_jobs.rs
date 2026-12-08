@@ -169,8 +169,13 @@ fn timeout(job: &ContainerJob) -> Duration {
     }
 }
 
+/// The user every job runs as (opngw ADR-0169 notes, B2b): nobody, as isolates and class hosts,
+/// whatever user the job's image names. Jobs mount nothing; they read their input and write their
+/// results over the job API, so the image only needs a writable `/tmp`.
+pub(crate) const JOB_USER: &str = "65534:65534";
+
 /// The container's configuration (`POST /containers/create`).
-fn config(job: &ContainerJob) -> Value {
+pub(crate) fn config(job: &ContainerJob) -> Value {
     let mut env: Vec<String> = job.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     env.sort();
     let memory = if job.memory_bytes == 0 {
@@ -185,6 +190,7 @@ fn config(job: &ContainerJob) -> Value {
     };
     json!({
         "Image": job.image,
+        "User": JOB_USER,
         "Env": env,
         "Labels": { JOB_LABEL: job.id, JOBS_LABEL: "true" },
         "HostConfig": {
@@ -312,12 +318,11 @@ mod tests {
     fn the_container_has_the_defaults_labels_and_the_bridge() {
         let config = config(&job());
         crate::engine::assert_parity(&config);
-        crate::engine::assert_group(
-            &config,
-            Some(
-                "the job's image (the control plane's, such as the Stream transcoder) decides its user",
-            ),
-        );
+        crate::engine::assert_group(&config, None);
+        assert_eq!(config["User"], "65534:65534");
+        // Nothing is mounted that nobody would have to write to.
+        assert!(config["HostConfig"].get("Binds").is_none());
+        assert!(config["HostConfig"].get("Mounts").is_none());
         assert_eq!(config["Env"], json!(["A=1=x", "B=2"]));
         assert_eq!(config["Labels"][JOB_LABEL], "job-1");
         assert_eq!(config["Labels"][JOBS_LABEL], "true");
