@@ -61,7 +61,7 @@ async fn runs_a_container_to_its_exit_code_with_its_output() {
     let image = public(&engine).await;
     let spec = container(
         &image,
-        "echo out; echo err >&2; id -u; touch /x 2>/dev/null || echo ro; exit 3",
+        "echo out; echo err >&2; id -u; touch /x 2>/dev/null || echo ro; printf tail >&2; printf last; exit 3",
     );
     let id = engine.create("opngw-e2e-exit", &spec).await.unwrap();
     assert_eq!(
@@ -79,7 +79,15 @@ async fn runs_a_container_to_its_exit_code_with_its_output() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(exit, Some(3));
-    let logs = engine.logs(&id, 10).await.unwrap();
+    // The last lines end without a newline: the log driver keeps them when the shim ends it.
+    let mut logs = Vec::new();
+    for _ in 0..50 {
+        logs = engine.logs(&id, 10).await.unwrap();
+        if logs.len() >= 6 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let text = |stream: &str| -> Vec<String> {
         logs.iter()
             .filter(|e| e.stream == stream)
@@ -88,10 +96,10 @@ async fn runs_a_container_to_its_exit_code_with_its_output() {
     };
     assert_eq!(
         text("stdout"),
-        ["out", "65534", "ro"],
+        ["out", "65534", "ro", "last"],
         "user and read-only root apply"
     );
-    assert_eq!(text("stderr"), ["err"]);
+    assert_eq!(text("stderr"), ["err", "tail"]);
     let listed = engine.containers().await.unwrap();
     let entry = listed.iter().find(|c| c.id == id).unwrap();
     assert_eq!(entry.state, "exited");
@@ -406,15 +414,21 @@ async fn started(engine: &Containerd, id: &str, spec: &ContainerSpec) {
 }
 
 /// The output of a container once it printed something.
+/// The container's output once it has ended (all of it), or what it printed after 5 s.
 async fn output(engine: &Containerd, id: &str) -> Vec<String> {
     for _ in 0..50 {
-        let logs = engine.logs(id, 20).await.unwrap();
-        if !logs.is_empty() {
-            return logs.into_iter().map(|e| e.text).collect();
+        if !engine.status(id).await.unwrap().0 {
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    Vec::new()
+    engine
+        .logs(id, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.text)
+        .collect()
 }
 
 #[tokio::test]
@@ -1188,5 +1202,79 @@ async fn inspect_reports_state_addresses_and_memory_kills() {
     }
     assert_eq!(info["State"]["OOMKilled"], true, "{info}");
     assert_eq!(info["HostConfig"]["Memory"], 16 << 20);
+    // The ended task is reaped as Docker does (by the next look at it, when inspect saw it end
+    // first); its end is recorded until the next start, its memory kill included.
+    assert_eq!(
+        engine.status("opngw-e2e-oom").await.unwrap().1,
+        info["State"]["ExitCode"].as_i64()
+    );
+    let exits = engine.layout.root.join("exits").join("opngw-e2e-oom.json");
+    assert!(exits.exists());
+    assert_eq!(
+        engine.inspect("opngw-e2e-oom").await.unwrap()["State"]["OOMKilled"],
+        true
+    );
     engine.remove("opngw-e2e-oom").await.unwrap();
+    assert!(!exits.exists(), "removed with the container");
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn an_ended_container_starts_again_with_a_new_task() {
+    let engine = engine();
+    let image = public(&engine).await;
+    // `docker start` of an exited container: a new task on the same container.
+    let spec = container(&image, "echo run; exit 4");
+    let (code, out) = (
+        {
+            engine.create("opngw-e2e-again", &spec).await.unwrap();
+            engine.start("opngw-e2e-again").await.unwrap();
+            let mut code = None;
+            for _ in 0..100 {
+                if let (false, Some(c)) = engine.status("opngw-e2e-again").await.unwrap() {
+                    code = Some(c);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            code
+        },
+        output(&engine, "opngw-e2e-again").await,
+    );
+    assert_eq!((code, out), (Some(4), vec!["run".to_owned()]));
+    let exits = engine
+        .layout
+        .root
+        .join("exits")
+        .join("opngw-e2e-again.json");
+    assert!(exits.exists());
+    engine.start("opngw-e2e-again").await.unwrap();
+    assert!(!exits.exists(), "a new run forgets the last end");
+    assert_eq!(output(&engine, "opngw-e2e-again").await, ["run", "run"]);
+    assert_eq!(
+        engine.status("opngw-e2e-again").await.unwrap(),
+        (false, Some(4))
+    );
+    engine.remove("opngw-e2e-again").await.unwrap();
+
+    // A restart policy keeps restarting while every status call reaps the ended task.
+    let failing = restarting(&image, "echo run; exit 3", "on-failure", Some(3));
+    engine.create("opngw-e2e-reaped", &failing).await.unwrap();
+    engine.start("opngw-e2e-reaped").await.unwrap();
+    for _ in 0..100 {
+        let _ = engine.status("opngw-e2e-reaped").await.unwrap();
+        if supervisor::read(&engine, "opngw-e2e-reaped").is_some_and(|r| r.count == 3)
+            && !engine.status("opngw-e2e-reaped").await.unwrap().0
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let info = engine.inspect("opngw-e2e-reaped").await.unwrap();
+    assert_eq!(info["RestartCount"], 3, "{info}");
+    assert_eq!(info["State"]["ExitCode"], 3, "{info}");
+    assert_eq!(info["State"]["Status"], "exited", "{info}");
+    assert_eq!(engine.logs("opngw-e2e-reaped", 100).await.unwrap().len(), 4);
+    engine.remove("opngw-e2e-reaped").await.unwrap();
 }

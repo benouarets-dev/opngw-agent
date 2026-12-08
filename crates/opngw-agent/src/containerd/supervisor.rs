@@ -191,7 +191,7 @@ async fn supervise(containerd: &Containerd, id: &str) {
     let mut since = Instant::now();
     loop {
         let exit_code = match containerd.client().await {
-            Ok(client) => lifecycle::exited(&client, id).await,
+            Ok(client) => lifecycle::exited(&client, &containerd.layout, id).await,
             Err(error) => Err(error),
         };
         let exit_code = match exit_code {
@@ -227,7 +227,10 @@ async fn supervise(containerd: &Containerd, id: &str) {
             }
             Err(_) => continue,
         }
-        if matches!(lifecycle::status(&client, id).await, Ok((true, _))) {
+        if matches!(
+            lifecycle::status(&client, &containerd.layout, id).await,
+            Ok((true, _))
+        ) {
             continue;
         }
         record.count = record.count.saturating_add(1);

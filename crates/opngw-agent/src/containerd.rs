@@ -546,6 +546,14 @@ impl Containerd {
     }
 
     /// Removes a container after forgetting its restart policy (no supervisor starts it again).
+    /// Reaps the container's task if it ended (Docker's state after an exit: the output
+    /// written, the task gone), under the container's lock.
+    async fn settle(&self, client: &containerd_client::Client, id: &str) -> Result<(), String> {
+        let lock = self.lock(id);
+        let _guard = lock.lock().await;
+        lifecycle::reap(client, &self.layout, id).await
+    }
+
     async fn remove_container(&self, id: &str, kill: bool) -> Result<(), String> {
         supervisor::forget(self, id);
         let lock = self.lock(id);
@@ -688,15 +696,22 @@ impl ContainerEngine for Containerd {
         lifecycle::signal(&self.client().await?, id, signal).await
     }
     async fn status(&self, id: &str) -> Result<(bool, Option<i64>), String> {
-        lifecycle::status(&self.client().await?, id).await
+        let client = self.client().await?;
+        self.settle(&client, id).await?;
+        lifecycle::status(&client, &self.layout, id).await
     }
     async fn exit_code(&self, id: &str) -> Result<Option<i64>, String> {
-        Ok(lifecycle::status(&self.client().await?, id).await?.1)
+        Ok(self.status(id).await?.1)
     }
     async fn inspect(&self, id: &str) -> Result<Value, String> {
-        inspect::inspect(self, &self.client().await?, id).await
+        let client = self.client().await?;
+        self.settle(&client, id).await?;
+        inspect::inspect(self, &client, id).await
     }
     async fn logs(&self, id: &str, tail: u32) -> Result<Vec<LogEntry>, String> {
+        if let Ok(client) = self.client().await {
+            self.settle(&client, id).await?;
+        }
         lifecycle::logs(&self.layout, id, tail)
     }
     async fn exec(

@@ -142,6 +142,7 @@ pub async fn create(
     spec: &ContainerSpec,
 ) -> Result<String, String> {
     unsupported_settings(spec)?;
+    forget_exit(layout, id);
     let (image, chain) = images::resolve(client, &spec.image).await?;
     let host = spec.host_config.clone().unwrap_or_default();
     let isolated =
@@ -322,8 +323,9 @@ pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), Str
         .map_err(|s| status_error("root filesystem of", id, &s))?
         .into_inner()
         .mounts;
-    // A task left by an earlier run of the container.
+    // A task left by an earlier run of the container, and what its end left.
     delete_task(client, id).await?;
+    forget_exit(layout, id);
     let logs = layout.logs(id);
     std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
     // One driver per task gets both streams (`binary://`: the query becomes its arguments).
@@ -366,7 +368,7 @@ pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), Str
 
 /// Waits for the task's process to exit: its exit code, `None` when the container has no task
 /// (never started, removed, or lost with the host).
-pub async fn exited(client: &Client, id: &str) -> Result<Option<i64>, String> {
+pub async fn exited(client: &Client, layout: &Layout, id: &str) -> Result<Option<i64>, String> {
     let request = with_namespace!(
         WaitRequest {
             container_id: id.to_owned(),
@@ -376,7 +378,10 @@ pub async fn exited(client: &Client, id: &str) -> Result<Option<i64>, String> {
     );
     match client.tasks().wait(request).await {
         Ok(response) => Ok(Some(i64::from(response.into_inner().exit_status))),
-        Err(status) if status.code() == Code::NotFound => Ok(None),
+        // Reaped already: its end is recorded.
+        Err(status) if status.code() == Code::NotFound => {
+            Ok(recorded_exit(layout, id).map(|e| e.code))
+        }
         Err(status) => Err(status_error("wait for", id, &status)),
     }
 }
@@ -427,15 +432,69 @@ async fn process(
 }
 
 /// Whether the container runs, and its exit code once it stopped (as the Docker engine reports).
-pub async fn status(client: &Client, id: &str) -> Result<(bool, Option<i64>), String> {
+pub async fn status(
+    client: &Client,
+    layout: &Layout,
+    id: &str,
+) -> Result<(bool, Option<i64>), String> {
     exists(client, id).await?;
     Ok(match process(client, id).await? {
         Some(p) if p.status == Status::Running as i32 || p.status == Status::Pausing as i32 => {
             (true, None)
         }
         Some(p) if p.status == Status::Stopped as i32 => (false, Some(i64::from(p.exit_status))),
-        _ => (false, None),
+        Some(_) => (false, None),
+        None => (false, recorded_exit(layout, id).map(|e| e.code)),
     })
+}
+
+/// How a container's last task ended, kept after the task is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Exit {
+    pub code: i64,
+    /// The kernel killed a process of it for its memory limit.
+    pub oom_killed: bool,
+}
+
+fn exit_path(layout: &Layout, id: &str) -> PathBuf {
+    layout.root.join("exits").join(format!("{id}.json"))
+}
+
+/// How the container's last task ended, once it was reaped.
+pub fn recorded_exit(layout: &Layout, id: &str) -> Option<Exit> {
+    let text = std::fs::read(exit_path(layout, id)).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+fn forget_exit(layout: &Layout, id: &str) {
+    let _ = std::fs::remove_file(exit_path(layout, id));
+}
+
+/// Reaps the container's ended task, as Docker does when a container exits: records how it
+/// ended, deletes the task (the shim then closes the output streams, and the log driver writes
+/// what is left, a last line without a newline included), and waits for the log driver. A
+/// container whose task runs, or that has none, is left alone.
+pub async fn reap(client: &Client, layout: &Layout, id: &str) -> Result<(), String> {
+    let Some(p) = process(client, id).await? else {
+        return Ok(());
+    };
+    if p.status != Status::Stopped as i32 {
+        return Ok(());
+    }
+    let exit = Exit {
+        code: i64::from(p.exit_status),
+        // The cgroup goes with the task.
+        oom_killed: super::inspect::oom_killed(id),
+    };
+    let path = exit_path(layout, id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let json = serde_json::to_vec(&exit).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    delete_task(client, id).await?;
+    drained(layout, id).await;
+    Ok(())
 }
 
 /// The container's record.
@@ -498,8 +557,24 @@ async fn stop(client: &Client, id: &str, grace: Option<Duration>) -> Result<(), 
     if process.status != Status::Stopped as i32 {
         let stopped = match grace {
             Some(grace) => {
-                signal(client, id, 15).await?;
-                wait(client, id, grace).await
+                let sent = client
+                    .tasks()
+                    .kill(with_namespace!(
+                        KillRequest {
+                            container_id: id.to_owned(),
+                            exec_id: String::new(),
+                            signal: 15,
+                            all: false,
+                        },
+                        NAMESPACE
+                    ))
+                    .await;
+                match sent {
+                    Ok(_) => wait(client, id, grace).await,
+                    // Ended between the look and the signal.
+                    Err(status) if status.code() == Code::NotFound => true,
+                    Err(status) => return Err(status_error("signal", id, &status)),
+                }
             }
             None => false,
         };
@@ -574,6 +649,7 @@ async fn delete_container(client: &Client, id: &str) -> Result<(), String> {
 pub async fn remove(client: &Client, layout: &Layout, id: &str, kill: bool) -> Result<(), String> {
     stop(client, id, (!kill).then_some(STOP_GRACE)).await?;
     delete_container(client, id).await?;
+    forget_exit(layout, id);
     layout.networks.detach(id).await?;
     let _ = std::fs::remove_dir_all(layout.etc(id));
     let logs = layout.logs(id);
@@ -600,6 +676,7 @@ pub async fn list(client: &Client, layout: &Layout) -> Result<Vec<Listed>, Strin
     let mut listed = Vec::new();
     for container in containers {
         let state = match process(client, &container.id).await? {
+            None if recorded_exit(layout, &container.id).is_some() => "exited",
             None => "created",
             Some(p) if p.status == Status::Running as i32 => "running",
             Some(p) if p.status == Status::Stopped as i32 => "exited",
@@ -619,6 +696,17 @@ pub async fn list(client: &Client, layout: &Layout) -> Result<Vec<Listed>, Strin
     }
     Ok(listed)
 }
+
+/// Waits until the log driver of the container's ended task has written its output, at most
+/// [`DRAIN`] (Docker waits for its log copiers before it reports an exit).
+async fn drained(layout: &Layout, id: &str) {
+    if !crate::log_driver::drained(&layout.logs(id), DRAIN).await {
+        tracing::warn!(container = id, "the log driver did not finish in time");
+    }
+}
+
+/// How long an exit waits for the container's output.
+const DRAIN: Duration = Duration::from_secs(2);
 
 /// The last `tail` entries of the container's log, both streams in order.
 pub fn logs(layout: &Layout, id: &str, tail: u32) -> Result<Vec<LogEntry>, String> {

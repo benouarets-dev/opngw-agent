@@ -10,7 +10,7 @@ use super::{Containerd, lifecycle, supervisor};
 
 /// Whether the kernel killed a process of the container's cgroup for its memory limit
 /// (`memory.events`, kept until the task is deleted).
-fn oom_killed(id: &str) -> bool {
+pub(super) fn oom_killed(id: &str) -> bool {
     std::fs::read_to_string(format!("/sys/fs/cgroup/opngw/{id}/memory.events"))
         .is_ok_and(|events| oom_kills(&events) > 0)
 }
@@ -42,7 +42,15 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
         Some(p) if p.status == Status::Stopped as i32 => {
             ("exited", false, i64::from(p.exit_status), 0)
         }
-        _ => ("created", false, 0, 0),
+        Some(_) => ("created", false, 0, 0),
+        None => match lifecycle::recorded_exit(&containerd.layout, id) {
+            Some(exit) => ("exited", false, exit.code, 0),
+            None => ("created", false, 0, 0),
+        },
+    };
+    let oom_killed = match &process {
+        Some(_) => oom_killed(id),
+        None => lifecycle::recorded_exit(&containerd.layout, id).is_some_and(|e| e.oom_killed),
     };
     let restarts = supervisor::read(containerd, id).map_or(0, |r| r.count);
     let mut networks = serde_json::Map::new();
@@ -77,7 +85,7 @@ pub async fn inspect(containerd: &Containerd, client: &Client, id: &str) -> Resu
             "Running": running,
             "Paused": status == "paused",
             "ExitCode": exit_code,
-            "OOMKilled": oom_killed(id),
+            "OOMKilled": oom_killed,
             "Pid": pid,
         },
         "HostConfig": {

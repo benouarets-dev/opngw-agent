@@ -6,6 +6,11 @@
 //!
 //! The descriptors are opened through `/proc/self/fd` (no unsafe code); the shim takes one byte on
 //! the readiness pipe as "ready".
+//!
+//! The driver holds an exclusive lock on `<dir>/driver.lock` while it runs, so the engine can
+//! report a container's exit only once its output is written (as Docker waits for its log
+//! copiers); and it ignores the shim's `SIGTERM` after the task ended, so it drains both streams
+//! to their end, a last line without a newline included.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read as _, Write};
@@ -17,6 +22,8 @@ pub const FILE: &str = "output.log";
 /// Rotation: size of one file, and how many are kept.
 pub const MAX_SIZE: u64 = 10 << 20;
 pub const MAX_FILES: usize = 3;
+/// The lock a running driver holds.
+const LOCK: &str = "driver.lock";
 /// The longest line kept whole; longer ones are split (as Docker does at 16 KiB).
 const MAX_LINE: usize = 16 << 10;
 
@@ -118,6 +125,13 @@ fn copy(input: impl std::io::Read, stream: &str, log: &Mutex<Rotating>) {
 /// The log directory or a descriptor of the shim cannot be opened.
 pub fn run(dir: &Path) -> Result<(), String> {
     let log = Arc::new(Mutex::new(Rotating::open(dir, MAX_SIZE)?));
+    let lock = lock_file(dir)?;
+    // Held until the driver ends: a driver of the container's previous task finishes first.
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| format!("{LOCK}: {e}"))?;
+    // The shim closes the streams, then sends SIGTERM "to flush and exit" (and SIGKILL 12 s
+    // later): the driver ends at the streams' end instead, with everything written.
+    let _terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let open =
         |fd: u8| File::open(format!("/proc/self/fd/{fd}")).map_err(|e| format!("fd {fd}: {e}"));
     let (stdout, stderr) = (open(3)?, open(4)?);
@@ -138,6 +152,35 @@ pub fn run(dir: &Path) -> Result<(), String> {
         let _ = thread.join();
     }
     Ok(())
+}
+
+fn lock_file(dir: &Path) -> Result<File, String> {
+    let path = dir.join(LOCK);
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Whether no driver writes into `dir` any more, after waiting at most `limit` for it (a
+/// directory without a driver: at once).
+pub async fn drained(dir: &Path, limit: std::time::Duration) -> bool {
+    let Ok(lock) = File::open(dir.join(LOCK)) else {
+        return true;
+    };
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockShared).is_ok() {
+            let _ = rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock);
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 /// The last `tail` entries of a container's log, oldest first: `(stream, time, text)`.
