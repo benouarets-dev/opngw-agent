@@ -1626,7 +1626,7 @@ async fn a_host_killed_for_its_memory_starts_again_in_place_and_warns() {
 /// workerd aborts the whole host when an isolate reaches its V8 heap limit (exit code 1, not
 /// killed; TST 2026-12-08): reported as out of memory, never as a crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_host_aborted_at_the_v8_heap_limit_counts_as_out_of_memory() {
+async fn a_host_aborted_at_the_v8_heap_limit_reports_its_isolates_out_of_heap() {
     let (dir, fake, mut hosts, desired) = restart_setup("heap-abort", false);
     until_healthy(&mut hosts, &desired, Duration::from_secs(20)).await;
     let id = container_ids(&fake)[0].clone();
@@ -1645,9 +1645,10 @@ async fn a_host_aborted_at_the_v8_heap_limit_counts_as_out_of_memory() {
             .any(|e| e.contains("ran out of memory (an isolate reached its V8 heap limit)")),
         "{errors:?}"
     );
+    // workerd's abort names no isolate; the host's only one is the culprit.
     assert_eq!(
         (report.restart_reason.as_str(), report.restarts),
-        ("memory", 1)
+        ("heap", 1)
     );
     // A plain crash stays a crash.
     fake.stop(&id, false);

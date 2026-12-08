@@ -381,9 +381,20 @@ pub struct Hosts {
 struct Restarted {
     /// Unix seconds.
     at: i64,
-    /// `memory`, `crashed` or `stalled`.
+    /// `memory`, `heap`, `crashed` or `stalled`.
     reason: &'static str,
     count: u32,
+}
+
+/// Why a serving host stopped, as far as its state and output tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Killed for its memory limit.
+    Memory,
+    /// workerd aborted because an isolate reached its V8 heap limit.
+    Heap,
+    /// Exited otherwise.
+    Crashed,
 }
 
 /// A generation being created in the background.
@@ -1493,11 +1504,14 @@ impl Hosts {
     ) {
         if self.health.get(&g.id).is_some_and(|h| h.served) {
             let stalled = self.stalled.remove(&g.id);
-            let (restarted, oom) = self.restart(group, g, stalled, errors).await;
-            let reason = match (stalled, oom) {
+            let (restarted, stop) = self.restart(group, g, stalled, errors).await;
+            let reason = match (stalled, stop) {
                 (true, _) => "stalled",
-                (false, true) => "memory",
-                (false, false) => "crashed",
+                // workerd's abort does not name the isolate: every isolate of the host is a
+                // candidate (opngw ADR-0086 addendum 2026-12-08), the culprit when it is alone.
+                (false, Stop::Heap) => "heap",
+                (false, Stop::Memory) => "memory",
+                (false, Stop::Crashed) => "crashed",
             };
             self.record_restart(group, &g.spec, reason);
             if !restarted {
@@ -1582,42 +1596,23 @@ impl Hosts {
     /// An out-of-memory kill is never silent: `isolate_host_oom` (warning) names the group, the
     /// limit and the isolates, and the runner's report names it. A host killed because it
     /// stalled was reported then. Answers whether it started again (else: replace it, another
-    /// image or the start failed) and whether it was killed for its memory.
+    /// image or the start failed) and why it stopped.
     async fn restart(
         &mut self,
         group: &str,
         g: &Generation,
         stalled: bool,
         errors: &mut Vec<String>,
-    ) -> (bool, bool) {
+    ) -> (bool, Stop) {
         let info = match self.docker.inspect(&g.id).await {
             Ok(info) => info,
             Err(error) => {
                 tracing::warn!(group, %error, "stopped isolate host not inspected; replacing it");
-                return (false, false);
+                return (false, Stop::Crashed);
             }
         };
-        let killed = info["State"]["OOMKilled"].as_bool().unwrap_or(false) && !stalled;
-        // workerd aborts the whole host when an isolate reaches its V8 heap limit: out of memory
-        // too, not a crash (opngw ADR-0086 addendum 2026-12-08).
-        // Only this run's output: a host started again keeps that of its earlier runs.
-        let rfc3339 = |t: &str| {
-            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
-        };
-        let started_at = info["State"]["StartedAt"].as_str().and_then(rfc3339);
-        let heap = !killed
-            && !stalled
-            && self.docker.logs(&g.id, 40).await.is_ok_and(|lines| {
-                let run: Vec<_> = lines
-                    .into_iter()
-                    .filter(|l| match (started_at, rfc3339(&l.time)) {
-                        (Some(start), Some(at)) => at >= start,
-                        _ => true,
-                    })
-                    .collect();
-                v8_heap_exhausted(&run)
-            });
-        let oom = killed || heap;
+        let stop = self.stop_cause(&g.id, &info, stalled).await;
+        let (heap, oom) = (stop == Stop::Heap, stop != Stop::Crashed);
         let exit_code = info["State"]["ExitCode"].as_i64();
         let limit_mib = info["HostConfig"]["Memory"].as_u64().map(|b| b >> 20);
         // In the runner's report too (its error), so the control plane shows it.
@@ -1667,7 +1662,7 @@ impl Hosts {
                 group,
                 "the stopped isolate host's image changed; replacing it"
             );
-            return (false, oom);
+            return (false, stop);
         }
         let started = Instant::now();
         match self.docker.start(&g.id).await {
@@ -1685,13 +1680,41 @@ impl Hosts {
                     start_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "isolate host started again in place"
                 );
-                (true, oom)
+                (true, stop)
             }
             Err(error) => {
                 tracing::warn!(group, %error, "isolate host not started again; replacing it");
-                (false, oom)
+                (false, stop)
             }
         }
+    }
+
+    /// Why a host stopped: killed for its memory limit, aborted by workerd at an isolate's V8
+    /// heap limit (out of memory too, not a crash; opngw ADR-0086 addendum 2026-12-08), or
+    /// otherwise. A host killed because it stalled is neither.
+    async fn stop_cause(&self, id: &str, info: &serde_json::Value, stalled: bool) -> Stop {
+        if stalled {
+            return Stop::Crashed;
+        }
+        if info["State"]["OOMKilled"].as_bool().unwrap_or(false) {
+            return Stop::Memory;
+        }
+        // Only this run's output: a host started again keeps that of its earlier runs.
+        let rfc3339 = |t: &str| {
+            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+        };
+        let started_at = info["State"]["StartedAt"].as_str().and_then(rfc3339);
+        let heap = self.docker.logs(id, 40).await.is_ok_and(|lines| {
+            let run: Vec<_> = lines
+                .into_iter()
+                .filter(|l| match (started_at, rfc3339(&l.time)) {
+                    (Some(start), Some(at)) => at >= start,
+                    _ => true,
+                })
+                .collect();
+            v8_heap_exhausted(&run)
+        });
+        if heap { Stop::Heap } else { Stop::Crashed }
     }
 
     async fn exit_message(&self, id: &str) -> String {
@@ -1745,6 +1768,9 @@ impl Hosts {
                 restart_reason: restarted.map_or_else(String::new, |r| r.reason.to_owned()),
                 restarts: restarted.map_or(0, |r| r.count),
                 isolate_host: name.clone(),
+                restart_exit_code: None,
+                heap_used_peak_bytes: 0,
+                heap_limit_bytes: 0,
             };
             // The version a ready generation runs; an unchanged isolate keeps serving from it
             // while a generation with another tenant isolate's broken version fails.
