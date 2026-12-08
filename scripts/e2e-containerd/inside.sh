@@ -26,6 +26,21 @@ auth: { htpasswd: { realm: e2e, path: $work/htpasswd } }
 YAML
 registry serve "$work/registry.yml" >"$work/registry.log" 2>&1 &
 
+# cgroup v2 allows no processes in a cgroup that delegates controllers: move this container's own
+# processes into a leaf and delegate every controller (as Docker-in-Docker does).
+mkdir -p /sys/fs/cgroup/init
+controllers="$(sed -e 's/ / +/g' -e 's/^/+/' </sys/fs/cgroup/cgroup.controllers)"
+delegated=0
+for _ in 1 2 3 4 5; do
+  while read -r pid; do echo "$pid" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done </sys/fs/cgroup/cgroup.procs
+  if echo "$controllers" >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then delegated=1; break; fi
+done
+if [ "$delegated" != 1 ]; then
+  echo "cannot delegate the cgroup controllers; left in the root cgroup:" >&2
+  while read -r pid; do echo "  $pid $(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null)" >&2; done </sys/fs/cgroup/cgroup.procs
+  exit 1
+fi
+
 containerd >"$work/containerd.log" 2>&1 &
 for _ in $(seq 100); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.1; done
 [ -S /run/containerd/containerd.sock ] || { cat "$work/containerd.log"; exit 1; }

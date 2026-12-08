@@ -6,6 +6,7 @@ use super::*;
 
 fn prepared() -> Prepared {
     Prepared {
+        id: "opngw-web-0".into(),
         hostname: "web-0".into(),
         netns: Some("/run/netns/opngw-web-0".into()),
         resolv_conf: None,
@@ -95,6 +96,7 @@ fn an_application_container_keeps_dockers_hardening() {
         json!(nano * 100_000 / 1_000_000_000)
     );
     assert!(strings(&linux["maskedPaths"]).contains(&"/proc/kcore"));
+    assert_eq!(linux["cgroupsPath"], "/opngw/opngw-web-0");
     assert!(strings(&linux["readonlyPaths"]).contains(&"/proc/sys"));
     let network = linux["namespaces"]
         .as_array()

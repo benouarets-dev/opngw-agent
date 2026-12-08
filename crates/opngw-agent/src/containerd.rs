@@ -21,6 +21,7 @@ use crate::docker::{HostContainer, Listed, LogEntry, SubnetPool};
 use crate::engine::{ContainerEngine, ContainerSpec, MountSpec};
 
 mod images;
+mod lifecycle;
 
 /// The containerd namespace of the runner's containers, images and snapshots.
 pub const NAMESPACE: &str = "opngw";
@@ -38,6 +39,8 @@ pub struct ImageConfig {
 /// What the engine prepared on the host for one container before its spec is written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prepared {
+    /// The container's id: its cgroup is `/opngw/<id>`.
+    pub id: String,
     pub hostname: String,
     /// The network namespace CNI set up; `None` with network mode `none` (a fresh empty one).
     pub netns: Option<PathBuf>,
@@ -190,6 +193,8 @@ pub fn oci_spec(
         "linux": {
             "namespaces": namespaces,
             "resources": resources,
+            // Every container of the runner below one parent (cgroup v2).
+            "cgroupsPath": format!("/opngw/{}", prepared.id),
             "maskedPaths": MASKED_PATHS,
             "readonlyPaths": READONLY_PATHS,
         },
@@ -446,21 +451,38 @@ pub fn runtime_type(runtime: Option<&str>) -> Result<&'static str, String> {
     }
 }
 
-/// containerd at a Unix socket.
+/// containerd at a Unix socket, with the engine's own files (volumes, logs) below `root`.
 #[derive(Debug, Clone)]
 pub struct Containerd {
     socket: PathBuf,
+    layout: lifecycle::Layout,
     /// Directories searched for shims.
     shim_dirs: Vec<PathBuf>,
 }
 
+/// Where the host's init (tini) is installed (deploy/host/install-runner.sh).
+pub const INIT: &str = "/usr/libexec/opngw/tini";
+
 impl Containerd {
     #[must_use]
-    pub fn new(socket: &Path) -> Self {
+    pub fn new(socket: &Path, root: &Path) -> Self {
         Self {
             socket: socket.to_owned(),
+            layout: lifecycle::Layout {
+                root: root.to_owned(),
+                init: INIT.into(),
+                logger: std::env::current_exe()
+                    .unwrap_or_else(|_| "/usr/local/bin/opngw-agent".into()),
+            },
             shim_dirs: vec!["/usr/local/bin".into(), "/usr/bin".into()],
         }
+    }
+
+    /// The agent binary containerd's shim starts as the log driver.
+    #[must_use]
+    pub fn with_logger(mut self, logger: &Path) -> Self {
+        logger.clone_into(&mut self.layout.logger);
+        self
     }
 
     async fn client(&self) -> Result<containerd_client::Client, String> {
@@ -521,37 +543,37 @@ impl ContainerEngine for Containerd {
         images::pull(&self.client().await?, image, auth).await
     }
     async fn containers(&self) -> Result<Vec<Listed>, String> {
-        unsupported("list containers")
+        lifecycle::list(&self.client().await?).await
     }
     async fn labeled(&self, _label: &str) -> Result<Vec<HostContainer>, String> {
         unsupported("list containers")
     }
-    async fn create(&self, _name: &str, _spec: &ContainerSpec) -> Result<String, String> {
-        unsupported("create containers")
+    async fn create(&self, name: &str, spec: &ContainerSpec) -> Result<String, String> {
+        lifecycle::create(&self.client().await?, &self.layout, name, spec).await
     }
-    async fn start(&self, _id: &str) -> Result<(), String> {
-        unsupported("start containers")
+    async fn start(&self, id: &str) -> Result<(), String> {
+        lifecycle::start(&self.client().await?, &self.layout, id).await
     }
-    async fn remove(&self, _id: &str) -> Result<(), String> {
-        unsupported("remove containers")
+    async fn remove(&self, id: &str) -> Result<(), String> {
+        lifecycle::remove(&self.client().await?, &self.layout, id, false).await
     }
-    async fn kill_remove(&self, _id: &str) -> Result<(), String> {
-        unsupported("remove containers")
+    async fn kill_remove(&self, id: &str) -> Result<(), String> {
+        lifecycle::remove(&self.client().await?, &self.layout, id, true).await
     }
-    async fn signal(&self, _id: &str, _signal: u8) -> Result<(), String> {
-        unsupported("signal containers")
+    async fn signal(&self, id: &str, signal: u8) -> Result<(), String> {
+        lifecycle::signal(&self.client().await?, id, signal).await
     }
-    async fn status(&self, _id: &str) -> Result<(bool, Option<i64>), String> {
-        unsupported("read a container's status")
+    async fn status(&self, id: &str) -> Result<(bool, Option<i64>), String> {
+        lifecycle::status(&self.client().await?, id).await
     }
-    async fn exit_code(&self, _id: &str) -> Result<Option<i64>, String> {
-        unsupported("read a container's exit code")
+    async fn exit_code(&self, id: &str) -> Result<Option<i64>, String> {
+        Ok(lifecycle::status(&self.client().await?, id).await?.1)
     }
     async fn inspect(&self, _id: &str) -> Result<Value, String> {
         unsupported("inspect containers")
     }
-    async fn logs(&self, _id: &str, _tail: u32) -> Result<Vec<LogEntry>, String> {
-        unsupported("read logs")
+    async fn logs(&self, id: &str, tail: u32) -> Result<Vec<LogEntry>, String> {
+        lifecycle::logs(&self.layout, id, tail)
     }
     async fn exec(
         &self,

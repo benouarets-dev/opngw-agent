@@ -15,6 +15,11 @@ tests="$(cargo test -p opngw-agent --locked --no-run --message-format=json 2>/de
   | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "opngw-agent") | .executable' \
   | tail -n 1)"
 [ -x "$tests" ] || { echo "the agent's test binary was not built" >&2; exit 1; }
+# The agent itself: containerd's shim starts it as the log driver.
+agent="$(cargo build -p opngw-agent --locked --message-format=json 2>/dev/null \
+  | jq -r 'select(.reason == "compiler-artifact" and .target.name == "opngw-agent" and .executable != null) | .executable' \
+  | tail -n 1)"
+[ -x "$agent" ] || { echo "the agent was not built" >&2; exit 1; }
 
 build=""
 name="opngw-e2e-containerd-$$"
@@ -35,4 +40,5 @@ fi
 docker run --rm --name "$name" --privileged --cgroupns=private \
   --tmpfs /run --tmpfs /var/lib/containerd:exec \
   -v "$tests:/e2e/tests:ro" \
+  -v "$agent:/e2e/opngw-agent:ro" \
   "$tag"

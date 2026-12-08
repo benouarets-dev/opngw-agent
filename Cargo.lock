@@ -1892,6 +1892,7 @@ dependencies = [
  "opngw-storage 0.3.0-dev.2",
  "opngw-workerd",
  "prost",
+ "prost-types",
  "rcgen",
  "regex",
  "ring",

@@ -26,6 +26,7 @@ mod identity;
 mod internal_dns;
 mod invocations;
 mod isolates;
+mod log_driver;
 mod media;
 mod objects_backup;
 mod pgbackup;
@@ -158,6 +159,13 @@ enum Command {
         /// Absolute containerd gRPC Unix socket.
         #[arg(long, default_value = "/run/containerd/containerd.sock")]
         containerd_socket: PathBuf,
+    },
+    /// The containerd engine's log driver: containerd's shim starts it per task with the task's
+    /// output (opngw ADR-0169 addendum, requirement 3).
+    #[command(hide = true)]
+    LogDriver {
+        /// Directory of the container's log files.
+        dir: PathBuf,
     },
     /// Check the local containerd API and locate the shim for a workload type.
     CheckRuntime {
@@ -1094,6 +1102,7 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        Command::LogDriver { dir } => log_driver::run(&dir),
         Command::CheckRuntime {
             containerd_socket,
             shim_dir,

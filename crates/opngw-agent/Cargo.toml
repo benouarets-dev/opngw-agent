@@ -27,6 +27,7 @@ opngw-proto.workspace = true
 opngw-storage.workspace = true
 opngw-workerd.workspace = true
 prost.workspace = true
+prost-types.workspace = true
 rcgen.workspace = true
 # Request patterns of browser quick actions (opngw ADR-0130).
 regex.workspace = true
