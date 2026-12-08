@@ -1230,6 +1230,9 @@ async fn inspect_reports_state_addresses_and_memory_kills() {
 
     let mut hungry = container(&image, "head -c 209715200 /dev/zero | tail");
     hungry.host_config.as_mut().unwrap().memory = Some(16 << 20);
+    // Without swap, as the runner builds its containers (MemorySwap = Memory): on a host with swap
+    // the process would page out and end normally instead of being killed.
+    hungry.host_config.as_mut().unwrap().memory_swap = Some(16 << 20);
     engine.create("opngw-e2e-oom", &hungry).await.unwrap();
     engine.start("opngw-e2e-oom").await.unwrap();
     let mut info = Value::Null;
