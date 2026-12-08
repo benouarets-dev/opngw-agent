@@ -663,3 +663,131 @@ async fn masquerading_adds_no_accept_rule_ahead_of_the_firewall() {
     engine.kill_remove("opngw-e2e-masq").await.unwrap();
     engine.remove_network("e2e-masq").await.unwrap();
 }
+
+/// A container with a restart policy.
+fn restarting(image: &str, script: &str, name: &str, max: Option<i64>) -> ContainerSpec {
+    let mut spec = container(image, script);
+    spec.host_config.as_mut().unwrap().restart_policy = Some(crate::engine::RestartPolicy {
+        name: name.to_owned(),
+        maximum_retry_count: max,
+    });
+    spec
+}
+
+/// Waits up to ten seconds until the container printed `runs` lines.
+async fn runs(engine: &Containerd, id: &str, runs: usize) -> usize {
+    let mut seen = 0;
+    for _ in 0..100 {
+        seen = engine.logs(id, 100).await.unwrap().len();
+        if seen >= runs {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    seen
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn on_failure_restarts_up_to_its_count_and_not_after_success() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let failing = restarting(&image, "echo run; exit 3", "on-failure", Some(2));
+    engine.create("opngw-e2e-fail", &failing).await.unwrap();
+    engine.start("opngw-e2e-fail").await.unwrap();
+    // The first run and two restarts (100 ms and 200 ms later), then no more.
+    assert_eq!(runs(&engine, "opngw-e2e-fail", 3).await, 3);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(engine.logs("opngw-e2e-fail", 100).await.unwrap().len(), 3);
+    assert_eq!(
+        engine.status("opngw-e2e-fail").await.unwrap(),
+        (false, Some(3))
+    );
+    assert_eq!(
+        supervisor::read(&engine, "opngw-e2e-fail").unwrap().count,
+        2
+    );
+    engine.remove("opngw-e2e-fail").await.unwrap();
+
+    let succeeding = restarting(&image, "echo run", "on-failure", None);
+    engine.create("opngw-e2e-done", &succeeding).await.unwrap();
+    engine.start("opngw-e2e-done").await.unwrap();
+    assert_eq!(runs(&engine, "opngw-e2e-done", 1).await, 1);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(engine.logs("opngw-e2e-done", 100).await.unwrap().len(), 1);
+    assert_eq!(
+        engine.status("opngw-e2e-done").await.unwrap(),
+        (false, Some(0))
+    );
+    engine.remove("opngw-e2e-done").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn unless_stopped_restarts_until_the_container_is_removed() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let spec = restarting(&image, "echo run; sleep 0.2", "unless-stopped", None);
+    engine.create("opngw-e2e-service", &spec).await.unwrap();
+    engine.start("opngw-e2e-service").await.unwrap();
+    assert!(runs(&engine, "opngw-e2e-service", 3).await >= 3);
+    // A signal that ends the process is no manual stop: it starts again.
+    let before = engine.logs("opngw-e2e-service", 100).await.unwrap().len();
+    let _ = engine.signal("opngw-e2e-service", 9).await;
+    assert!(runs(&engine, "opngw-e2e-service", before + 1).await > before);
+    engine.remove("opngw-e2e-service").await.unwrap();
+    // Removed in any phase (running or waiting out its delay), it never comes back.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        engine
+            .containers()
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.id != "opngw-e2e-service")
+    );
+    assert!(supervisor::read(&engine, "opngw-e2e-service").is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn a_new_agent_starts_what_stopped_while_it_was_away() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let spec = restarting(&image, "echo run", "unless-stopped", None);
+    engine.create("opngw-e2e-away", &spec).await.unwrap();
+    // Started by an agent that went away before its process exited: the task, its record,
+    // no supervisor.
+    lifecycle::start(
+        &engine.client().await.unwrap(),
+        &engine.layout,
+        "opngw-e2e-away",
+    )
+    .await
+    .unwrap();
+    let record = supervisor::read(&engine, "opngw-e2e-away").unwrap();
+    supervisor::write(
+        &engine,
+        "opngw-e2e-away",
+        &supervisor::Record {
+            started: true,
+            ..record
+        },
+    )
+    .unwrap();
+    assert_eq!(runs(&engine, "opngw-e2e-away", 1).await, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!engine.status("opngw-e2e-away").await.unwrap().0);
+
+    // A created container that was never started stays as it is.
+    let idle = restarting(&image, "echo run", "unless-stopped", None);
+    engine.create("opngw-e2e-idle", &idle).await.unwrap();
+
+    let agent = self::engine();
+    agent.supervise().await.unwrap();
+    assert!(runs(&agent, "opngw-e2e-away", 2).await >= 2);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(agent.logs("opngw-e2e-idle", 100).await.unwrap().len(), 0);
+    agent.remove("opngw-e2e-away").await.unwrap();
+    agent.remove("opngw-e2e-idle").await.unwrap();
+}

@@ -23,6 +23,7 @@ use crate::engine::{ContainerEngine, ContainerSpec, MountSpec};
 mod images;
 mod lifecycle;
 mod network;
+mod supervisor;
 
 /// The containerd namespace of the runner's containers, images and snapshots.
 pub const NAMESPACE: &str = "opngw";
@@ -480,6 +481,12 @@ pub struct Containerd {
     network_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Directories searched for shims.
     shim_dirs: Vec<PathBuf>,
+    /// The containers whose restart policy a task of the agent carries out.
+    supervised: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// One start or removal of a container at a time (the runner's and its supervisor's).
+    locks: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
 }
 
 /// Where the host's init (tini) is installed (deploy/host/install-runner.sh).
@@ -503,7 +510,36 @@ impl Containerd {
             network_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             pool: None,
             shim_dirs: vec!["/usr/local/bin".into(), "/usr/bin".into()],
+            supervised: std::sync::Arc::default(),
+            locks: std::sync::Arc::default(),
         }
+    }
+
+    /// The lock of one container's lifecycle.
+    fn lock(&self, id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Removes a container after forgetting its restart policy (no supervisor starts it again).
+    async fn remove_container(&self, id: &str, kill: bool) -> Result<(), String> {
+        supervisor::forget(self, id);
+        let lock = self.lock(id);
+        let removed = {
+            let _guard = lock.lock().await;
+            lifecycle::remove(&self.client().await?, &self.layout, id, kill).await
+        };
+        if removed.is_ok() {
+            self.locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id);
+        }
+        removed
     }
 
     /// The runner's pool of application networks (`--tenant-subnets`).
@@ -584,16 +620,50 @@ impl ContainerEngine for Containerd {
         lifecycle::labeled(&self.client().await?, &self.layout, label).await
     }
     async fn create(&self, name: &str, spec: &ContainerSpec) -> Result<String, String> {
-        lifecycle::create(&self.client().await?, &self.layout, name, spec).await
+        let restart = supervisor::Record::of(spec)?;
+        let id = lifecycle::create(&self.client().await?, &self.layout, name, spec).await?;
+        if let Some(record) = restart
+            && let Err(error) = supervisor::write(self, &id, &record)
+        {
+            let _ = self.remove_container(&id, true).await;
+            return Err(error);
+        }
+        Ok(id)
     }
     async fn start(&self, id: &str) -> Result<(), String> {
-        lifecycle::start(&self.client().await?, &self.layout, id).await
+        let lock = self.lock(id);
+        let _guard = lock.lock().await;
+        lifecycle::start(&self.client().await?, &self.layout, id).await?;
+        // Started by the runner: supervised, its restart count back to 0 (as Docker does).
+        if let Some(record) = supervisor::read(self, id) {
+            let record = supervisor::Record {
+                count: 0,
+                started: true,
+                ..record
+            };
+            supervisor::write(self, id, &record)?;
+            supervisor::spawn(self, id);
+        }
+        Ok(())
     }
     async fn remove(&self, id: &str) -> Result<(), String> {
-        lifecycle::remove(&self.client().await?, &self.layout, id, false).await
+        self.remove_container(id, false).await
     }
     async fn kill_remove(&self, id: &str) -> Result<(), String> {
-        lifecycle::remove(&self.client().await?, &self.layout, id, true).await
+        self.remove_container(id, true).await
+    }
+    async fn supervise(&self) -> Result<(), String> {
+        let client = self.client().await?;
+        for id in supervisor::recorded(self) {
+            if !lifecycle::container_exists(&client, &id).await? {
+                supervisor::forget(self, &id);
+                continue;
+            }
+            if supervisor::read(self, &id).is_some_and(|r| r.started) {
+                supervisor::spawn(self, &id);
+            }
+        }
+        Ok(())
     }
     async fn signal(&self, id: &str, signal: u8) -> Result<(), String> {
         lifecycle::signal(&self.client().await?, id, signal).await

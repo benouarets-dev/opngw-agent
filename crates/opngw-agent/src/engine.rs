@@ -234,6 +234,12 @@ pub trait ContainerEngine: std::fmt::Debug + Send + Sync {
             .await
     }
     async fn start(&self, id: &str) -> Result<(), String>;
+    /// Carries out the restart policies of the containers the engine does not restart itself
+    /// (containerd: the agent does, also for those that stopped while it was away); called
+    /// once when the agent starts.
+    async fn supervise(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Stops (with a grace period) and removes a container.
     async fn remove(&self, id: &str) -> Result<(), String>;
     /// Kills and removes a container at once.

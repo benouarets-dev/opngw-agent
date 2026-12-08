@@ -242,6 +242,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         version,
         "connected to the container engine"
     );
+    docker.supervise().await?;
 
     let ca = std::fs::read(&options.ca).map_err(|e| format!("{}: {e}", options.ca.display()))?;
     let channel = Endpoint::from_shared(options.endpoint.clone())

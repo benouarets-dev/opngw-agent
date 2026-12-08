@@ -118,13 +118,6 @@ fn unsupported_settings(spec: &ContainerSpec) -> Result<(), String> {
             return Err("the containerd engine cannot give containers fixed addresses yet".into());
         }
     }
-    if host
-        .restart_policy
-        .as_ref()
-        .is_some_and(|r| !matches!(r.name.as_str(), "" | "no"))
-    {
-        return Err("the containerd engine cannot restart containers yet".into());
-    }
     if host.auto_remove == Some(true) {
         return Err("the containerd engine cannot remove containers on exit yet".into());
     }
@@ -319,7 +312,7 @@ pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), Str
         ))
         .await
         .map_err(|s| status_error("start", id, &s))?;
-    client
+    if let Err(status) = client
         .tasks()
         .start(with_namespace!(
             StartRequest {
@@ -329,8 +322,45 @@ pub async fn start(client: &Client, layout: &Layout, id: &str) -> Result<(), Str
             NAMESPACE
         ))
         .await
-        .map_err(|s| status_error("start", id, &s))?;
+    {
+        // No task left that never runs (its supervisor would wait on it forever).
+        let _ = delete_task(client, id).await;
+        return Err(status_error("start", id, &status));
+    }
     Ok(())
+}
+
+/// Waits for the task's process to exit: its exit code, `None` when the container has no task
+/// (never started, removed, or lost with the host).
+pub async fn exited(client: &Client, id: &str) -> Result<Option<i64>, String> {
+    let request = with_namespace!(
+        WaitRequest {
+            container_id: id.to_owned(),
+            exec_id: String::new(),
+        },
+        NAMESPACE
+    );
+    match client.tasks().wait(request).await {
+        Ok(response) => Ok(Some(i64::from(response.into_inner().exit_status))),
+        Err(status) if status.code() == Code::NotFound => Ok(None),
+        Err(status) => Err(status_error("wait for", id, &status)),
+    }
+}
+
+/// Whether the container record exists.
+pub async fn container_exists(client: &Client, id: &str) -> Result<bool, String> {
+    match client
+        .containers()
+        .get(with_namespace!(
+            GetContainerRequest { id: id.to_owned() },
+            NAMESPACE
+        ))
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(status) if status.code() == Code::NotFound => Ok(false),
+        Err(status) => Err(status_error("container", id, &status)),
+    }
 }
 
 /// The task's process: `None` when the container has no task (never started, or removed).
