@@ -131,7 +131,11 @@ pub fn arguments(job: &Job, dockerfile_dir: Option<&Path>, metadata: &Path) -> V
     ];
     match dockerfile_dir {
         Some(dir) => {
+            // With a Git context the frontend reads the Dockerfile from the repository unless
+            // `dockerfilekey` names the local input (BuildKit v0.20: "failed to read
+            // dockerfile: open Dockerfile" for every generated Dockerfile otherwise).
             args.push(format!("--local=dockerfile={}", dir.display()));
+            args.push("--opt=dockerfilekey=dockerfile".to_owned());
         }
         None if !job.dockerfile.is_empty() => {
             args.push(format!("--opt=filename={}", job.dockerfile));
@@ -323,6 +327,7 @@ mod tests {
             args.contains(&"--secret=id=GIT_AUTH_TOKEN.github.com,env=OPNGW_GIT_TOKEN".to_owned())
         );
         assert!(args.contains(&"--local=dockerfile=/w/df".to_owned()));
+        assert!(args.contains(&"--opt=dockerfilekey=dockerfile".to_owned()));
         assert!(!args.iter().any(|a| a.contains("ghs_secret")), "{args:?}");
         assert!(!args.iter().any(|a| a.starts_with("--opt=filename")));
     }
