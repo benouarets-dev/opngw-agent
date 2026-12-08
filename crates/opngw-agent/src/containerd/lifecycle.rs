@@ -45,6 +45,65 @@ impl Layout {
     fn logs(&self, id: &str) -> PathBuf {
         self.root.join("logs").join(id)
     }
+    /// The container's `resolv.conf` and `hosts`.
+    fn etc(&self, id: &str) -> PathBuf {
+        self.root.join("etc").join(id)
+    }
+}
+
+/// The host's name servers for containers without their own, as Docker takes them: the host's
+/// `resolv.conf` (systemd-resolved's upstream file instead of its stub) without loopback
+/// addresses, Google's public servers when none is left.
+fn host_name_servers() -> Vec<String> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let mut text = read("/etc/resolv.conf");
+    if text.contains("127.0.0.53") {
+        let upstream = read("/run/systemd/resolve/resolv.conf");
+        if !upstream.is_empty() {
+            text = upstream;
+        }
+    }
+    let servers: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .map(str::trim)
+        .filter(|s| !s.starts_with("127.") && *s != "::1" && !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if servers.is_empty() {
+        vec!["8.8.8.8".into(), "8.8.4.4".into()]
+    } else {
+        servers
+    }
+}
+
+/// Writes the container's `resolv.conf` (its DNS servers, else the host's) and `hosts`.
+fn write_etc(
+    dir: &std::path::Path,
+    dns: Option<&[String]>,
+    hostname: &str,
+    address: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    use std::fmt::Write as _;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let servers = match dns {
+        Some(servers) if !servers.is_empty() => servers.to_vec(),
+        _ => host_name_servers(),
+    };
+    let mut resolv = String::new();
+    for server in &servers {
+        let _ = writeln!(resolv, "nameserver {server}");
+    }
+    resolv.push_str("options ndots:0\n");
+    let mut hosts =
+        String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    if !address.is_empty() {
+        let _ = writeln!(hosts, "{address}\t{hostname}");
+    }
+    let (resolv_path, hosts_path) = (dir.join("resolv.conf"), dir.join("hosts"));
+    std::fs::write(&resolv_path, resolv).map_err(|e| format!("{}: {e}", resolv_path.display()))?;
+    std::fs::write(&hosts_path, hosts).map_err(|e| format!("{}: {e}", hosts_path.display()))?;
+    Ok((resolv_path, hosts_path))
 }
 
 /// Settings of a create body this step of the engine does not run yet; an error, never dropped.
@@ -122,19 +181,39 @@ pub async fn create(
             .networks
             .attach(id, &network, &aliases, &ports)
             .await?;
-        Some(PathBuf::from(attachment.netns))
+        Some(attachment)
+    };
+    let hostname: String = id.chars().take(63).collect();
+    let files = match &netns {
+        Some(attachment) => {
+            let address = attachment
+                .endpoints
+                .values()
+                .next()
+                .map_or_default(|e| e.address.split('/').next().unwrap_or_default().to_owned());
+            match write_etc(&layout.etc(id), host.dns.as_deref(), &hostname, &address) {
+                Ok(files) => Some(files),
+                Err(error) => {
+                    let _ = layout.networks.detach(id).await;
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
     };
     let prepared = Prepared {
         id: id.to_owned(),
-        hostname: id.chars().take(63).collect(),
-        netns,
-        resolv_conf: None,
+        hostname,
+        netns: netns.map(|a| PathBuf::from(a.netns)),
+        resolv_conf: files.as_ref().map(|f| f.0.clone()),
+        hosts: files.map(|f| f.1),
         init: layout.init.is_file().then(|| layout.init.clone()),
         volumes: layout.volumes(),
     };
     let created = create_record(client, id, spec, &host, &image, &chain, &prepared).await;
     if created.is_err() {
         let _ = layout.networks.detach(id).await;
+        let _ = std::fs::remove_dir_all(layout.etc(id));
     }
     created
 }
@@ -420,6 +499,7 @@ pub async fn remove(client: &Client, layout: &Layout, id: &str, kill: bool) -> R
     stop(client, id, (!kill).then_some(STOP_GRACE)).await?;
     delete_container(client, id).await?;
     layout.networks.detach(id).await?;
+    let _ = std::fs::remove_dir_all(layout.etc(id));
     let logs = layout.logs(id);
     if logs.starts_with(&layout.root) {
         let _ = std::fs::remove_dir_all(logs);

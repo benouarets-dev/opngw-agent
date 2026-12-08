@@ -47,6 +47,8 @@ pub struct Prepared {
     pub netns: Option<PathBuf>,
     /// The `resolv.conf` written for the container's DNS servers.
     pub resolv_conf: Option<PathBuf>,
+    /// The `/etc/hosts` written for the container (its name and address, as Docker does).
+    pub hosts: Option<PathBuf>,
     /// The host's minimal init (tini), bind-mounted for `Init: true`.
     pub init: Option<PathBuf>,
     /// Where the engine keeps its named volumes (`<volumes>/<name>`).
@@ -139,6 +141,9 @@ pub fn oci_spec(
     if let Some(resolv) = &prepared.resolv_conf {
         mounts.push(bind(&resolv.to_string_lossy(), "/etc/resolv.conf", true));
     }
+    if let Some(hosts) = &prepared.hosts {
+        mounts.push(bind(&hosts.to_string_lossy(), "/etc/hosts", true));
+    }
     if let (Some(true), Some(init)) = (host.init, &prepared.init) {
         mounts.push(bind(&init.to_string_lossy(), INIT_PATH, true));
     }
@@ -196,6 +201,9 @@ pub fn oci_spec(
             "resources": resources,
             // Every container of the runner below one parent (cgroup v2).
             "cgroupsPath": format!("/opngw/{}", prepared.id),
+            // What the Docker Engine sets in a container's own network namespace: ports below
+            // 1024 and ping without privileges.
+            "sysctl": sysctls(prepared),
             "maskedPaths": MASKED_PATHS,
             "readonlyPaths": READONLY_PATHS,
         },
@@ -231,6 +239,15 @@ fn resources(host: &crate::engine::HostSpec) -> Value {
         json!([{ "allow": false, "access": "rwm" }]),
     );
     Value::Object(resources)
+}
+
+/// The Docker Engine's sysctls of a container with a network namespace of its own.
+fn sysctls(prepared: &Prepared) -> BTreeMap<&'static str, &'static str> {
+    let _ = prepared;
+    BTreeMap::from([
+        ("net.ipv4.ip_unprivileged_port_start", "0"),
+        ("net.ipv4.ping_group_range", "0 2147483647"),
+    ])
 }
 
 /// Entrypoint and command with Docker's rules: a spec's entrypoint replaces the image's command
@@ -457,6 +474,8 @@ pub fn runtime_type(runtime: Option<&str>) -> Result<&'static str, String> {
 pub struct Containerd {
     socket: PathBuf,
     layout: lifecycle::Layout,
+    /// The runner's pool of application networks (isolated networks take theirs from it too).
+    pool: Option<SubnetPool>,
     /// One network change at a time (two networks never take one subnet).
     network_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Directories searched for shims.
@@ -482,8 +501,16 @@ impl Containerd {
                 },
             },
             network_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            pool: None,
             shim_dirs: vec!["/usr/local/bin".into(), "/usr/bin".into()],
         }
+    }
+
+    /// The runner's pool of application networks (`--tenant-subnets`).
+    #[must_use]
+    pub fn with_pool(mut self, pool: SubnetPool) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// The agent binary containerd's shim starts as the log driver.
@@ -618,13 +645,24 @@ impl ContainerEngine for Containerd {
     }
     async fn ensure_internal_network(
         &self,
-        _name: &str,
-        _label: &str,
+        name: &str,
+        label: &str,
     ) -> Result<std::net::IpAddr, String> {
-        unsupported("create networks")
+        let _lock = self.network_lock.lock().await;
+        self.layout.networks.ensure_internal(name, label).await
     }
-    async fn ensure_isolated_network(&self, _name: &str) -> Result<(), String> {
-        unsupported("create networks")
+    async fn ensure_isolated_network(&self, name: &str) -> Result<(), String> {
+        let _lock = self.network_lock.lock().await;
+        self.layout
+            .networks
+            .ensure_kind(
+                name,
+                self.pool
+                    .ok_or("the runner has no pool of application networks")?,
+                network::Kind::Isolated,
+                None,
+            )
+            .map(drop)
     }
     async fn networks(&self) -> Result<Vec<String>, String> {
         Ok(self
@@ -635,27 +673,40 @@ impl ContainerEngine for Containerd {
             .map(|n| n.name)
             .collect())
     }
-    async fn network(&self, _name: &str) -> Result<Value, String> {
-        unsupported("describe networks")
+    async fn network(&self, name: &str) -> Result<Value, String> {
+        self.layout
+            .networks
+            .get(name)?
+            .map(|n| network::describe(&n))
+            .ok_or_else(|| format!("network {name} not found"))
     }
     async fn connect(
         &self,
-        _network: &str,
-        _container: &str,
-        _aliases: &[String],
+        network: &str,
+        container: &str,
+        aliases: &[String],
     ) -> Result<(), String> {
-        unsupported("connect containers")
+        let _lock = self.network_lock.lock().await;
+        self.layout
+            .networks
+            .connect(container, network, aliases, None)
+            .await
     }
     async fn connect_at(
         &self,
-        _network: &str,
-        _container: &str,
-        _address: std::net::Ipv4Addr,
+        network: &str,
+        container: &str,
+        address: std::net::Ipv4Addr,
     ) -> Result<(), String> {
-        unsupported("connect containers")
+        let _lock = self.network_lock.lock().await;
+        self.layout
+            .networks
+            .connect(container, network, &[], Some(address))
+            .await
     }
-    async fn disconnect(&self, _network: &str, _container: &str) -> Result<(), String> {
-        unsupported("disconnect containers")
+    async fn disconnect(&self, network: &str, container: &str) -> Result<(), String> {
+        let _lock = self.network_lock.lock().await;
+        self.layout.networks.disconnect(container, network).await
     }
     async fn attachments(
         &self,

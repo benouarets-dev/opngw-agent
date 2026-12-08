@@ -10,6 +10,7 @@ fn prepared() -> Prepared {
         hostname: "web-0".into(),
         netns: Some("/run/netns/opngw-web-0".into()),
         resolv_conf: None,
+        hosts: None,
         init: Some("/usr/libexec/opngw/tini".into()),
         volumes: "/var/lib/opngw/volumes".into(),
     }
@@ -97,6 +98,7 @@ fn an_application_container_keeps_dockers_hardening() {
     );
     assert!(strings(&linux["maskedPaths"]).contains(&"/proc/kcore"));
     assert_eq!(linux["cgroupsPath"], "/opngw/opngw-web-0");
+    assert_eq!(linux["sysctl"]["net.ipv4.ip_unprivileged_port_start"], "0");
     assert!(strings(&linux["readonlyPaths"]).contains(&"/proc/sys"));
     let network = linux["namespaces"]
         .as_array()

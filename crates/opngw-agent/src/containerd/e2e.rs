@@ -21,6 +21,7 @@ fn engine() -> Containerd {
         Path::new("/var/lib/opngw-e2e"),
     )
     .with_logger(Path::new("/e2e/opngw-agent"))
+    .with_pool(SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap())
 }
 
 /// The public test image, pulled once.
@@ -335,13 +336,10 @@ async fn networks_connect_within_an_environment_and_isolate_the_rest() {
     );
     engine.remove_network("e2e-a").await.unwrap();
     engine.remove_network("e2e-b").await.unwrap();
+    let left = engine.networks().await.unwrap();
     assert!(
-        engine
-            .networks()
-            .await
-            .unwrap()
-            .iter()
-            .all(|n| !n.starts_with("e2e-"))
+        !left.iter().any(|n| n == "e2e-a" || n == "e2e-b"),
+        "{left:?}"
     );
 }
 
@@ -398,4 +396,270 @@ async fn publishes_a_port_on_the_runners_address() {
         "the port is closed again"
     );
     engine.remove_network("e2e-web").await.unwrap();
+}
+
+/// Starts a container and waits until it runs.
+async fn started(engine: &Containerd, id: &str, spec: &ContainerSpec) {
+    engine.create(id, spec).await.unwrap();
+    engine.start(id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+/// The output of a container once it printed something.
+async fn output(engine: &Containerd, id: &str) -> Vec<String> {
+    for _ in 0..50 {
+        let logs = engine.logs(id, 20).await.unwrap();
+        if !logs.is_empty() {
+            return logs.into_iter().map(|e| e.text).collect();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Vec::new()
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn the_resolver_joins_a_network_at_its_address_and_containers_use_it() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let pool = SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap();
+    engine.ensure_network("e2e-dns-home", &pool).await.unwrap();
+    engine.ensure_network("e2e-dns-env", &pool).await.unwrap();
+    // The resolver lives in its own network and joins the environment's at .254 (ADR-0118).
+    let resolver = networked(&image, "e2e-dns-home", "nc -l -p 53", None);
+    started(&engine, "opngw-e2e-resolver", &resolver).await;
+    let described = engine.network("e2e-dns-env").await.unwrap();
+    let subnet = described["IPAM"]["Config"][0]["Subnet"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let base = subnet
+        .split('/')
+        .next()
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap()
+        .0
+        .to_owned();
+    let address: std::net::Ipv4Addr = format!("{base}.254").parse().unwrap();
+    engine
+        .connect_at("e2e-dns-env", "opngw-e2e-resolver", address)
+        .await
+        .unwrap();
+    let attached = engine.attachments("opngw-e2e-resolver").await.unwrap();
+    assert_eq!(attached["e2e-dns-env"].0, format!("{address}/24"));
+    engine
+        .connect_at("e2e-dns-env", "opngw-e2e-resolver", address)
+        .await
+        .unwrap();
+
+    // An application container with that server, and an alias in its network.
+    let mut app = networked(
+        &image,
+        "e2e-dns-env",
+        &format!(
+            "cat /etc/resolv.conf; grep -c \"$(hostname)\" /etc/hosts; echo query | nc -w 3 {address} 53"
+        ),
+        None,
+    );
+    app.host_config.as_mut().unwrap().dns = Some(vec![address.to_string()]);
+    app.networking_config = Some(crate::engine::NetworkingSpec {
+        endpoints_config: BTreeMap::from([(
+            "e2e-dns-env".to_owned(),
+            crate::engine::EndpointSpec {
+                aliases: Some(vec!["web".into()]),
+                ipam_config: None,
+            },
+        )]),
+    });
+    engine.create("opngw-e2e-app", &app).await.unwrap();
+    assert_eq!(
+        engine.attachments("opngw-e2e-app").await.unwrap()["e2e-dns-env"].1,
+        ["web"]
+    );
+    engine.start("opngw-e2e-app").await.unwrap();
+    let printed = output(&engine, "opngw-e2e-app").await;
+    assert!(
+        printed.contains(&format!("nameserver {address}")),
+        "{printed:?}"
+    );
+    assert!(
+        printed.contains(&"1".to_owned()),
+        "its own name in /etc/hosts: {printed:?}"
+    );
+    assert_eq!(output(&engine, "opngw-e2e-resolver").await, ["query"]);
+
+    engine
+        .disconnect("e2e-dns-env", "opngw-e2e-resolver")
+        .await
+        .unwrap();
+    assert!(
+        !engine
+            .attachments("opngw-e2e-resolver")
+            .await
+            .unwrap()
+            .contains_key("e2e-dns-env")
+    );
+    engine
+        .disconnect("e2e-dns-env", "opngw-e2e-resolver")
+        .await
+        .unwrap();
+    engine.kill_remove("opngw-e2e-app").await.unwrap();
+    engine.kill_remove("opngw-e2e-resolver").await.unwrap();
+    engine.remove_network("e2e-dns-env").await.unwrap();
+    engine.remove_network("e2e-dns-home").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn an_internal_network_reaches_the_host_only() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let gateway = engine
+        .ensure_internal_network("e2e-internal", "com.opngw.e2e")
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .ensure_internal_network("e2e-internal", "com.opngw.e2e")
+            .await
+            .unwrap(),
+        gateway
+    );
+    assert_eq!(
+        engine.network("e2e-internal").await.unwrap()["Internal"],
+        true
+    );
+    // A service of the host on the gateway address (the browsers' egress proxy).
+    let listener = match tokio::net::TcpListener::bind((gateway, 0)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            let addresses = std::process::Command::new("ip")
+                .args(["-4", "-o", "addr"])
+                .output()
+                .unwrap();
+            panic!(
+                "{gateway}: {error}\n{}",
+                String::from_utf8_lossy(&addresses.stdout)
+            );
+        }
+    };
+    let port = listener.local_addr().unwrap().port();
+    let accepted = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+    let peer = networked(&image, "e2e-internal", "nc -l -p 8080", None);
+    started(&engine, "opngw-e2e-peer", &peer).await;
+    let peer_ip = address(
+        &engine.attachments("opngw-e2e-peer").await.unwrap(),
+        "e2e-internal",
+    );
+    let probe = networked(
+        &image,
+        "e2e-internal",
+        &format!(
+            "echo host | nc -w 3 {gateway} {port} && echo host-ok; \
+             echo peer | nc -w 3 {peer_ip} 8080 && echo peer-ok; \
+             echo out | nc -w 3 1.1.1.1 443 && echo out-ok; true"
+        ),
+        None,
+    );
+    let (_, printed) = run(&engine, "opngw-e2e-probe", &probe).await;
+    assert!(
+        printed.contains(&"host-ok".to_owned()),
+        "the host: {printed:?}"
+    );
+    assert!(
+        !printed.contains(&"peer-ok".to_owned()),
+        "another container: {printed:?}"
+    );
+    assert!(
+        !printed.contains(&"out-ok".to_owned()),
+        "the outside: {printed:?}"
+    );
+    assert!(accepted.await.unwrap());
+    engine.kill_remove("opngw-e2e-peer").await.unwrap();
+    engine.remove_network("e2e-internal").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn an_isolated_network_keeps_its_containers_apart() {
+    let engine = engine();
+    let image = public(&engine).await;
+    engine
+        .ensure_isolated_network("e2e-isolated")
+        .await
+        .unwrap();
+    let peer = networked(&image, "e2e-isolated", "nc -l -p 8080", None);
+    started(&engine, "opngw-e2e-ipeer", &peer).await;
+    let peer_ip = address(
+        &engine.attachments("opngw-e2e-ipeer").await.unwrap(),
+        "e2e-isolated",
+    );
+    let probe = networked(
+        &image,
+        "e2e-isolated",
+        &format!("echo x | nc -w 3 {peer_ip} 8080"),
+        None,
+    );
+    let (code, _) = run(&engine, "opngw-e2e-iprobe", &probe).await;
+    assert_ne!(
+        code, 0,
+        "containers of an isolated network reached each other"
+    );
+    engine.kill_remove("opngw-e2e-ipeer").await.unwrap();
+    engine.remove_network("e2e-isolated").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs containerd: scripts/e2e-containerd.sh"]
+async fn masquerading_adds_no_accept_rule_ahead_of_the_firewall() {
+    let engine = engine();
+    let image = public(&engine).await;
+    let pool = SubnetPool::parse(&env("OPNGW_E2E_POOL")).unwrap();
+    engine.ensure_network("e2e-masq", &pool).await.unwrap();
+    let web = networked(
+        &image,
+        "e2e-masq",
+        "sleep 30",
+        Some(&env("OPNGW_E2E_HOST_IP")),
+    );
+    started(&engine, "opngw-e2e-masq", &web).await;
+    let network = engine.layout.networks.get("e2e-masq").unwrap().unwrap();
+    let filter = std::process::Command::new("iptables-save")
+        .args(["-t", "filter"])
+        .output()
+        .unwrap();
+    let filter = String::from_utf8_lossy(&filter.stdout);
+    let prefix = network.subnet.rsplit_once('.').unwrap().0.to_owned();
+    let accepts: Vec<&str> = filter
+        .lines()
+        .filter(|l| l.contains("-j ACCEPT"))
+        .filter(|l| l.contains(&prefix) || l.contains(&network.bridge) || l.contains("10.234."))
+        .collect();
+    assert_eq!(
+        accepts,
+        Vec::<&str>::new(),
+        "filter rules that let the pool's traffic past opngw-firewall"
+    );
+    let forward: Vec<&str> = filter
+        .lines()
+        .filter(|l| l.starts_with("-A FORWARD"))
+        .collect();
+    assert!(
+        forward
+            .first()
+            .is_some_and(|l| l.contains("-j OPNGW-TENANT")),
+        "opngw-firewall's chain first in FORWARD: {forward:?}"
+    );
+    let nat = std::process::Command::new("iptables-save")
+        .args(["-t", "nat"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&nat.stdout).contains("MASQUERADE"),
+        "masquerading is NAT only"
+    );
+    engine.kill_remove("opngw-e2e-masq").await.unwrap();
+    engine.remove_network("e2e-masq").await.unwrap();
 }
